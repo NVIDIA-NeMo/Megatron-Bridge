@@ -272,3 +272,42 @@ def test_recipes_pin_the_hub_revision_unless_given_a_local_path() -> None:
 def test_recipes_are_exported_from_the_package() -> None:
     for recipe in (PRETRAIN, SFT, PEFT):
         assert getattr(recipes_package, recipe.__name__) is recipe
+
+
+NVFP4_PEFT = beam_recipes.beam_peft_8gpu_h200_nvfp4_config
+
+
+def test_nvfp4_peft_recipe_keeps_the_experts_packed_on_one_node() -> None:
+    cfg = NVFP4_PEFT(hf_path="/checkpoints/beam-nvfp4")
+    layout = _layout(cfg)
+    assert (layout["tensor"], layout["pipeline"], layout["expert"], layout["expert_tensor"]) == (1, 1, 8, 1)
+    assert _field(cfg.model, "expert_weight_format") == "nvfp4"
+    assert cfg.model.transformer.expert_weight_format == "nvfp4"
+    assert _field(cfg.model, "moe_grouped_gemm") is True
+    assert _BeamAutoBridge.calls[-1] == ("/checkpoints/beam-nvfp4", {})
+    assert cfg.checkpoint.pretrained_checkpoint == "/checkpoints/beam-nvfp4"
+    assert cfg.tokenizer.tokenizer_model == "/checkpoints/beam-nvfp4"
+    assert cfg.checkpoint.also_save_hf_checkpoint is True
+
+    assert isinstance(cfg.peft, LoRA)
+    assert (cfg.peft.dim, cfg.peft.alpha, cfg.peft.dropout) == (128, 256, 0.0)
+    assert cfg.peft.target_modules == ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"]
+    assert cfg.peft.share_expert_adapters is False
+
+    assert _field(cfg.model, "seq_length") == cfg.dataset.seq_length == 2048
+    assert (cfg.train.global_batch_size, cfg.train.micro_batch_size, cfg.train.train_iters) == (64, 1, 100)
+    assert cfg.train.global_batch_size % (WORLD_SIZE[PEFT] // 2) == 0
+    assert (cfg.optimizer.lr, cfg.scheduler.lr_warmup_iters, cfg.scheduler.lr_decay_style) == (1e-4, 0, "constant")
+    assert cfg.optimizer.main_params_dtype == cfg.optimizer.exp_avg_dtype == torch.float32
+    assert cfg.optimizer.use_distributed_optimizer is True and cfg.ddp.use_distributed_optimizer is True
+
+    # The packed-expert layer spec is what the builder will construct.
+    cfg.model.finalize()
+    grouped = beam_hybrid_stack_spec(cfg.model).submodules.moe_layer.submodules.mlp.keywords["submodules"]
+    assert grouped.experts.keywords["submodules"].linear_fc1.__name__ == "NVFP4ColumnParallelGroupedLinear"
+    assert grouped.experts.keywords["submodules"].linear_fc2.__name__ == "NVFP4RowParallelGroupedLinear"
+
+    default = NVFP4_PEFT()
+    assert _BeamAutoBridge.calls[-1] == (beam_recipes.BEAM_NVFP4_HF_MODEL_ID, {})
+    assert default.checkpoint.pretrained_checkpoint == beam_recipes.BEAM_NVFP4_HF_MODEL_ID
+    assert getattr(recipes_package, NVFP4_PEFT.__name__) is NVFP4_PEFT

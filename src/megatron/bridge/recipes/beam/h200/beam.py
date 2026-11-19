@@ -36,6 +36,8 @@ from megatron.bridge.training.mixed_precision import bf16_mixed
 
 BEAM_HF_MODEL_ID = "reflection/Beam-1.0-501B-A23B"
 BEAM_HF_MODEL_REVISION = "06641076793dad51b8907f7eb2a14f4e08fd3ec8"  # pragma: allowlist secret
+# Experts-only ModelOpt NVFP4 export of the same checkpoint (hf_quant_config.json: quant_algo NVFP4, group_size 16).
+BEAM_NVFP4_HF_MODEL_ID = "reflection/Beam-1.0-501B-A23B-NVFP4"
 
 # qwen3_30b_a3b_convergence_v2 data selection: Tulu 3 train[:10000] at a pinned dataset revision.
 TULU3_SPLIT = "train[:10000]"
@@ -258,6 +260,91 @@ def beam_peft_16gpu_h200_bf16_config(
     # lcm(CP multiple 1, sequence-parallel multiple CP*TP = 2)
     _set_convergence_v2_dataset(cfg, pad_seq_to_mult=2)
     _set_convergence_v2_optimizer(cfg, lr=1e-4)
+
+    cfg.env_vars = {**COMMON_RECIPE_ENV_VARS}
+    return cfg
+
+
+def beam_peft_8gpu_h200_nvfp4_config(
+    hf_path: str | None = None,
+    peft_scheme: str | PEFT = "lora",
+) -> ConfigContainer:
+    """Return a PEFT config for Beam on one H200 node with the routed experts kept in NVFP4.
+
+    Mirrors Automodel's ``beam_1_0_501b_a23b_tulu3_lora_nvfp4_ep8`` recipe: the frozen experts load packed from an
+    experts-only ModelOpt NVFP4 export (``expert_weight_format="nvfp4"``, about 0.56 bytes per expert parameter
+    instead of 2, 32 GiB instead of 115 GiB per GPU at EP=8) and are dequantized inside the grouped GEMMs, so a
+    rank-128 per-expert LoRA (alpha 256, no dropout) on the attention projections, the dense MLPs and every routed
+    expert trains on 8 GPUs. Tulu 3 at 2K packed tokens, GBS 64, constant LR 1e-4 without warmup, fp32 optimizer
+    state (Megatron's TE FusedAdam with fp32 master weights and moments) and bf16 mixed precision. The adapters are
+    saved as Megatron checkpoints and, with ``also_save_hf_checkpoint``, as a HuggingFace PEFT adapter; a merged or
+    full export of the packed base is refused.
+
+    Parallelism: TP=1, PP=1, EP=8, ETP=1 (DP=8). Every data-parallel rank holds one eighth of the packed experts.
+
+    Args:
+        peft_scheme: PEFT scheme - 'lora', 'dora', or a PEFT instance. Default: 'lora'.
+        hf_path: Local directory of the NVFP4 export; the Hub id :data:`BEAM_NVFP4_HF_MODEL_ID` when omitted.
+
+    Returns:
+        ConfigContainer for Beam parameter-efficient fine-tuning on NVFP4-resident experts.
+    """
+    hf_source = hf_path if hf_path is not None else BEAM_NVFP4_HF_MODEL_ID
+    seq_length = 2048
+
+    cfg = _peft_common()
+    cfg.model = _beam_model_config(hf_source)
+    cfg.model.expert_weight_format = "nvfp4"
+    cfg.tokenizer.tokenizer_model = hf_source
+    _set_beam_parallelism(cfg, tensor_parallel=1, pipeline_parallel=1, expert_parallel=8, seq_length=seq_length)
+
+    peft_cfg = default_peft_config(peft_scheme)
+    if isinstance(peft_scheme, str) and peft_scheme.lower() in ["lora", "dora"]:
+        peft_cfg.dim = 128
+        peft_cfg.alpha = 256
+        peft_cfg.dropout = 0.0
+        peft_cfg.target_modules = ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"]
+        # One adapter per routed expert, as in the Automodel recipe (Bridge shares one per EP rank by default).
+        peft_cfg.share_expert_adapters = False
+    cfg.peft = peft_cfg
+
+    cfg.dataset = default_tulu3_config(seq_length=seq_length, enable_offline_packing=True, pad_seq_to_mult=1)
+    cfg.dataset.hf_dataset.split = "train[:100000]"
+    cfg.dataset.hf_dataset.load_kwargs = {"revision": TULU3_REVISION}
+    cfg.dataset.seed = 42
+
+    cfg.mixed_precision = bf16_mixed()
+    cfg.train.train_iters = 100
+    cfg.train.global_batch_size = 64
+    cfg.train.micro_batch_size = 1
+    cfg.validation.eval_interval = 10
+    cfg.validation.eval_iters = 4
+    cfg.rng.seed = 42
+
+    cfg.scheduler.lr_warmup_iters = 0
+    cfg.scheduler.lr_decay_iters = 100
+    cfg.scheduler.lr_decay_style = "constant"
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.min_lr = 1e-4
+    cfg.optimizer.adam_beta1 = 0.9
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.adam_eps = 1e-8
+    cfg.optimizer.weight_decay = 0.0
+    cfg.optimizer.clip_grad = 1.0
+    cfg.optimizer.use_distributed_optimizer = True
+    cfg.optimizer.use_precision_aware_optimizer = False
+    cfg.optimizer.main_grads_dtype = torch.float32
+    cfg.optimizer.main_params_dtype = torch.float32
+    cfg.optimizer.exp_avg_dtype = torch.float32
+    cfg.optimizer.exp_avg_sq_dtype = torch.float32
+    cfg.ddp.use_distributed_optimizer = True
+    cfg.ddp.grad_reduce_in_fp32 = True
+    cfg.ddp.check_for_nan_in_grad = True
+
+    cfg.checkpoint.pretrained_checkpoint = hf_source
+    cfg.checkpoint.save_interval = 50
+    cfg.checkpoint.also_save_hf_checkpoint = True  # adapter-only HF PEFT export next to the Megatron checkpoint
+    cfg.logger.log_interval = 1
 
     cfg.env_vars = {**COMMON_RECIPE_ENV_VARS}
     return cfg
