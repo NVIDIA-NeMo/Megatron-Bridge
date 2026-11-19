@@ -1984,6 +1984,8 @@ class ConfigContainer(Container):
         if self.peft is not None:
             assert self.checkpoint.pretrained_checkpoint is not None, "PEFT requires a pretrained checkpoint path"
 
+        self._validate_packed_expert_config()
+
         if self.dataset is not None:
             # Only validate sequence length for canonical dataset configs.
             # DatasetProvider instances may not have sequence_length attributes
@@ -2019,6 +2021,60 @@ class ConfigContainer(Container):
                     stacklevel=2,
                 )
                 setattr(self.validation, f.name, train_val)
+
+    def _validate_packed_expert_config(self) -> None:
+        """Enforce the contract of packed NVFP4 experts (``expert_weight_format="nvfp4"`` on the model config).
+
+        The packed experts stay frozen and are loaded from an experts-only ModelOpt NVFP4 export through the HF
+        import, so the run must be a PEFT run initialized from that HF directory, wrapped with plain DDP (no
+        Megatron-FSDP, no Torch FSDP2), with ``expert_tensor_parallel_size=1`` and a bf16 recipe without fp8/fp4.
+        Megatron-native checkpoints of the packed base are not supported in this version; resume uses the HF base
+        load plus the adapter-only training checkpoints.
+        """
+        model_cfg = self.model
+        transformer = getattr(model_cfg, "transformer", model_cfg)
+        if getattr(transformer, "expert_weight_format", "bf16") != "nvfp4":
+            return
+        prefix = "expert_weight_format='nvfp4'"
+        if self.peft is None:
+            raise ValueError(
+                f"{prefix} keeps the routed experts frozen and packed; it requires a PEFT config (cfg.peft)."
+            )
+        if self.ddp.use_megatron_fsdp or self.dist.use_torch_fsdp2:
+            raise ValueError(f"{prefix} supports plain DDP only (no Megatron-FSDP, no Torch FSDP2).")
+        if (transformer.expert_tensor_parallel_size or 1) != 1:
+            raise ValueError(f"{prefix} requires expert_tensor_parallel_size=1.")
+        if getattr(transformer, "fp8", None) or getattr(transformer, "fp4", None):
+            raise ValueError(
+                f"{prefix} runs bf16 grouped GEMMs on dequantized experts; use a mixed-precision recipe without fp8/fp4."
+            )
+        if not getattr(transformer, "bf16", False):
+            raise ValueError(f"{prefix} expects bf16 execution (model.bf16=True).")
+        from megatron.bridge.training.utils.checkpoint_utils import is_hf_checkpoint_dir
+
+        pretrained = self.checkpoint.pretrained_checkpoint
+        if pretrained is None or not is_hf_checkpoint_dir(pretrained):
+            raise ValueError(
+                f"{prefix} loads the packed experts from an experts-only ModelOpt NVFP4 export; "
+                "checkpoint.pretrained_checkpoint must be that HuggingFace directory (Megatron-native checkpoints "
+                f"of the packed base are not supported), got {pretrained!r}."
+            )
+        world_size = get_world_size_safe()
+        model_parallel = (
+            (transformer.tensor_model_parallel_size or 1)
+            * (transformer.pipeline_model_parallel_size or 1)
+            * (transformer.context_parallel_size or 1)
+        )
+        if world_size % model_parallel == 0:
+            data_parallel = world_size // model_parallel
+            expert_parallel = transformer.expert_model_parallel_size or 1
+            if expert_parallel < data_parallel:
+                warn_rank_0(
+                    f"{prefix}: expert_model_parallel_size={expert_parallel} is smaller than the data-parallel size "
+                    f"{data_parallel}, so every expert-data-parallel rank holds a replica of its packed experts "
+                    f"({data_parallel // expert_parallel} replicas per expert). Raise expert_model_parallel_size "
+                    "to spread the packed experts over more GPUs."
+                )
 
     def _validate_cp_comm_type(self) -> None:
         """Validate cp_comm_type and hierarchical_context_parallel_sizes consistency."""
