@@ -311,3 +311,27 @@ def test_nvfp4_peft_recipe_keeps_the_experts_packed_on_one_node() -> None:
     assert _BeamAutoBridge.calls[-1] == (beam_recipes.BEAM_NVFP4_HF_MODEL_ID, {})
     assert default.checkpoint.pretrained_checkpoint == beam_recipes.BEAM_NVFP4_HF_MODEL_ID
     assert getattr(recipes_package, NVFP4_PEFT.__name__) is NVFP4_PEFT
+
+
+NVFP4_PEFT_4NODE = beam_recipes.beam_peft_32gpu_h200_nvfp4_config
+
+
+@pytest.mark.parametrize("arm", ["nvfp4", "bf16"])
+def test_nvfp4_four_node_recipe_mirrors_the_pr_arms(arm) -> None:
+    cfg = NVFP4_PEFT_4NODE(hf_path="/checkpoints/beam", expert_weight_format=arm)
+    layout = _layout(cfg)
+    assert (layout["tensor"], layout["pipeline"], layout["expert"], layout["expert_tensor"]) == (1, 1, 32, 1)
+    assert _field(cfg.model, "expert_weight_format") == arm
+    assert _field(cfg.model, "moe_token_dispatcher_type") == "alltoall"
+    assert _field(cfg.model, "seq_length") == cfg.dataset.seq_length == 4096
+    assert (cfg.train.global_batch_size, cfg.train.micro_batch_size, cfg.train.train_iters) == (64, 1, 100)
+    assert cfg.train.global_batch_size % 32 == 0  # DP=32 on 32 GPUs
+    assert (cfg.validation.eval_interval, cfg.checkpoint.save_interval) == (25, 50)
+    assert cfg.dataset.hf_dataset.split == beam_recipes.NVFP4_LORA_TULU3_TRAIN_SPLIT
+    assert cfg.dataset.hf_validation_dataset.split == beam_recipes.NVFP4_LORA_TULU3_VALIDATION_SPLIT
+    assert cfg.dataset.hf_validation_proportion is None
+    assert (cfg.dataset.seed, cfg.rng.seed) == (42, 42)
+    assert (cfg.peft.dim, cfg.peft.alpha, cfg.peft.share_expert_adapters) == (128, 256, False)
+    assert (cfg.optimizer.lr, cfg.scheduler.lr_decay_style) == (1e-4, "constant")
+    with pytest.raises(ValueError, match="nvfp4"):
+        NVFP4_PEFT_4NODE(hf_path="/checkpoints/beam", expert_weight_format="mxfp4")

@@ -25,6 +25,7 @@ FP32 optimizer state). The pretrain recipe keeps Beam's own bounded settings.
 import torch
 
 from megatron.bridge import AutoBridge
+from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.bridge.models.common import ModelConfig
 from megatron.bridge.peft.base import PEFT
 from megatron.bridge.recipes.common import _peft_common, _pretrain_common, _sft_common
@@ -265,6 +266,11 @@ def beam_peft_16gpu_h200_bf16_config(
     return cfg
 
 
+# Automodel PR 4657 Tulu-3 selection: 100k training samples, the next 2,048 for validation, shuffle seed 42.
+NVFP4_LORA_TULU3_TRAIN_SPLIT = "train[:100000]"
+NVFP4_LORA_TULU3_VALIDATION_SPLIT = "train[100000:102048]"
+
+
 def beam_peft_8gpu_h200_nvfp4_config(
     hf_path: str | None = None,
     peft_scheme: str | PEFT = "lora",
@@ -347,4 +353,51 @@ def beam_peft_8gpu_h200_nvfp4_config(
     cfg.logger.log_interval = 1
 
     cfg.env_vars = {**COMMON_RECIPE_ENV_VARS}
+    return cfg
+
+
+def beam_peft_32gpu_h200_nvfp4_config(
+    hf_path: str | None = None,
+    peft_scheme: str | PEFT = "lora",
+    expert_weight_format: str = "nvfp4",
+) -> ConfigContainer:
+    """Return the four-node PEFT config that mirrors the LoRA arms of Automodel PR 4657.
+
+    Same adapters and optimizer as :func:`beam_peft_8gpu_h200_nvfp4_config` (rank-128 per-expert LoRA, alpha 256, no
+    dropout, constant LR 1e-4, fp32 optimizer state, bf16 mixed precision) on 4 H200 nodes with TP=1, PP=1, EP=32,
+    ETP=1 (DP=32), the torch (all-to-all) expert dispatcher and the PR's Tulu 3 setup: 4K packed tokens, GBS 64,
+    100 steps, validation every 25 steps on ``train[100000:102048]``, checkpoints every 50 steps, shuffle seed 42.
+
+    Args:
+        hf_path: Local directory of the checkpoint; the NVFP4 export's Hub id when omitted.
+        peft_scheme: PEFT scheme - 'lora', 'dora', or a PEFT instance. Default: 'lora'.
+        expert_weight_format: ``"nvfp4"`` for the packed experts (``hf_path`` is an experts-only NVFP4 export) or
+            ``"bf16"`` for the control arm on bf16 experts (``hf_path`` is the bf16 checkpoint).
+
+    Returns:
+        ConfigContainer for Beam parameter-efficient fine-tuning on 32 GPUs.
+    """
+    if expert_weight_format not in ("nvfp4", "bf16"):
+        raise ValueError(f"expert_weight_format must be 'nvfp4' or 'bf16', got {expert_weight_format!r}")
+    seq_length = 4096
+    cfg = beam_peft_8gpu_h200_nvfp4_config(hf_path=hf_path, peft_scheme=peft_scheme)
+    cfg.model.expert_weight_format = expert_weight_format
+    _set_beam_parallelism(cfg, tensor_parallel=1, pipeline_parallel=1, expert_parallel=32, seq_length=seq_length)
+
+    cfg.dataset = default_tulu3_config(seq_length=seq_length, enable_offline_packing=True, pad_seq_to_mult=1)
+    cfg.dataset.hf_dataset.split = NVFP4_LORA_TULU3_TRAIN_SPLIT
+    cfg.dataset.hf_dataset.load_kwargs = {"revision": TULU3_REVISION}
+    cfg.dataset.hf_validation_dataset = HFDatasetSourceConfig(
+        dataset_name="tulu3", split=NVFP4_LORA_TULU3_VALIDATION_SPLIT, load_kwargs={"revision": TULU3_REVISION}
+    )
+    cfg.dataset.hf_validation_proportion = None
+    cfg.dataset.seed = 42
+
+    cfg.train.train_iters = 100
+    cfg.train.global_batch_size = 64
+    cfg.train.micro_batch_size = 1
+    cfg.validation.eval_interval = 25
+    cfg.validation.eval_iters = 4
+    cfg.scheduler.lr_decay_iters = 100
+    cfg.checkpoint.save_interval = 50
     return cfg
