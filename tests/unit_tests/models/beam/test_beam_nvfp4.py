@@ -1,5 +1,6 @@
 """Beam with NVFP4-resident experts: config switch, layer spec, ModelOpt mappings, refusals."""
 
+import re
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,7 @@ from megatron.bridge.models.beam.modeling_beam import (
 from megatron.bridge.models.common.nvfp4_grouped_linear import (
     NVFP4ColumnParallelGroupedLinear,
     NVFP4RowParallelGroupedLinear,
+    has_packed_experts,
 )
 from megatron.bridge.models.conversion.model_bridge import _megatron_local_name_to_global
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping
@@ -396,3 +398,160 @@ class TestTrainingConfig:
             ConfigContainer._validate_packed_expert_config(
                 self._cfg(tmp_path, **{"checkpoint.pretrained_checkpoint": str(megatron_dir)})
             )
+
+
+# ---------------------------------------------------------------------------
+# End to end on one GPU: build a tiny Beam with packed experts, load a synthetic ModelOpt export bit for bit,
+# match the logits of a bf16 Beam holding the dequantized experts, train per-expert LoRA on top, save the adapter.
+# ---------------------------------------------------------------------------
+
+
+def _write_hf_checkpoint(directory, hf_config_dict, state, *, nvfp4: bool):
+    import json
+
+    from safetensors.torch import save_file
+
+    directory.mkdir(parents=True, exist_ok=True)
+    save_file({k: v.contiguous() for k, v in state.items()}, str(directory / "model.safetensors"))
+    (directory / "config.json").write_text(json.dumps(hf_config_dict))
+    if nvfp4:
+        (directory / "hf_quant_config.json").write_text(
+            json.dumps({"producer": {"name": "test"}, "quantization": {"quant_algo": "NVFP4", "group_size": 16}})
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA model construction (Transformer Engine)")
+def test_end_to_end_packed_experts_on_one_gpu(tmp_path):
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    from megatron.bridge.models.beam.beam_builder import BeamModelBuilder
+    from megatron.bridge.models.conversion.auto_bridge import AutoBridge
+    from megatron.bridge.models.conversion.quantization_utils import dequantize_nvfp4, quantize_nvfp4_modelopt
+    from megatron.bridge.peft.lora import LoRA
+    from megatron.bridge.peft.utils import GroupedExpertLinearAdapter
+    from tests.unit_tests.models.beam.test_beam_bridge import _model_parallel_context
+
+    hf_config_dict = {k: v for k, v in BEAM_CFG.items() if k != "default_theta"}
+    hf_config_dict["torch_dtype"] = "bfloat16"
+    expert_re = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+
+    teardown = _model_parallel_context()
+    try:
+        model_parallel_cuda_manual_seed(42)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+
+        def build(hf_dir, expert_weight_format):
+            bridge = AutoBridge.from_hf_pretrained(str(hf_dir))
+            cfg = bridge.get_model_config()
+            cfg.expert_weight_format = expert_weight_format
+            cfg.gradient_accumulation_fusion = False
+            cfg.bf16 = True
+            cfg.params_dtype = torch.bfloat16
+            cfg.finalize()
+            return bridge, BeamModelBuilder(cfg).build_model(groups)
+
+        # 1. A randomly initialized bf16 Beam provides the full HF state (attention, norms, router, dense MLP, experts).
+        config_only = tmp_path / "config_only"
+        config_only.mkdir()
+        (config_only / "config.json").write_text(__import__("json").dumps(hf_config_dict))
+        _, reference = build(config_only, "bf16")
+        bf16_state = {
+            name: tensor.detach().cpu()
+            for name, tensor in AutoBridge.from_hf_pretrained(str(config_only)).export_hf_weights(
+                [reference], show_progress=False
+            )
+        }
+        assert any(expert_re.match(name) for name in bf16_state)
+
+        # 2. The experts-only NVFP4 export: ModelOpt per-tensor scales per projection, everything else bf16.
+        nvfp4_state, dequantized_state = {}, {}
+        for name, tensor in bf16_state.items():
+            if expert_re.match(name):
+                packed, scale, scale_2 = quantize_nvfp4_modelopt(tensor.float())
+                nvfp4_state[name] = packed
+                nvfp4_state[name[: -len(".weight")] + ".weight_scale"] = scale
+                nvfp4_state[name[: -len(".weight")] + ".weight_scale_2"] = scale_2
+                dequantized_state[name] = dequantize_nvfp4(
+                    packed, scale, scale_2.expand(packed.shape[0]), dtype=torch.bfloat16
+                )
+            else:
+                nvfp4_state[name] = tensor
+                dequantized_state[name] = tensor
+        _write_hf_checkpoint(tmp_path / "nvfp4", hf_config_dict, nvfp4_state, nvfp4=True)
+        _write_hf_checkpoint(tmp_path / "dequantized", hf_config_dict, dequantized_state, nvfp4=False)
+
+        # 3. The packed model loads the export bit for bit.
+        bridge, model = build(tmp_path / "nvfp4", "nvfp4")
+        assert has_packed_experts(model)
+        bridge.load_hf_weights([model])
+        inter = BEAM_CFG["moe_intermediate_size"]
+        for name, module in model.named_modules():
+            if not isinstance(module, (NVFP4ColumnParallelGroupedLinear, NVFP4RowParallelGroupedLinear)):
+                continue
+            layer = int(name.split("decoder.layers.")[1].split(".")[0])
+            hf_layer = f"model.layers.{(layer - 1) // 2}.mlp.experts"
+            for expert in range(module.num_gemms):
+                if module.parallel_mode == "column":
+                    parts = [f"{hf_layer}.{expert}.gate_proj", f"{hf_layer}.{expert}.up_proj"]
+                else:
+                    parts = [f"{hf_layer}.{expert}.down_proj"]
+                codes = torch.cat([nvfp4_state[f"{p}.weight"] for p in parts]).to(module.weight_packed0.device)
+                scales = torch.cat([nvfp4_state[f"{p}.weight_scale"] for p in parts]).to(codes.device)
+                rows = torch.cat(
+                    [
+                        nvfp4_state[f"{p}.weight_scale_2"].expand(inter if len(parts) == 2 else codes.shape[0])
+                        for p in parts
+                    ]
+                ).to(codes.device)
+                assert torch.equal(getattr(module, f"weight_packed{expert}"), codes)
+                assert torch.equal(
+                    getattr(module, f"weight_block_scale{expert}").view(torch.uint8), scales.view(torch.uint8)
+                )
+                assert torch.equal(getattr(module, f"weight_global_scale{expert}"), rows)
+                assert getattr(module, f"weight_block_scale{expert}").dtype == FP8
+
+        # 4. Same logits as a bf16 Beam holding the dequantized experts (identical GEMM operands).
+        bridge_dq, dequantized = build(tmp_path / "dequantized", "bf16")
+        bridge_dq.load_hf_weights([dequantized])
+        torch.manual_seed(0)
+        tokens = torch.randint(0, BEAM_CFG["vocab_size"], (2, 16), device="cuda")
+        position_ids = torch.arange(16, device="cuda").unsqueeze(0).expand(2, -1)
+        attention_mask = None
+        with torch.no_grad():
+            packed_logits = model(tokens, position_ids, attention_mask).float()
+            reference_logits = dequantized(tokens, position_ids, attention_mask).float()
+        torch.testing.assert_close(packed_logits, reference_logits, rtol=2e-2, atol=2e-2)
+        assert not torch.isnan(packed_logits).any()
+
+        # 5. Per-expert LoRA trains on top; the packed base stays frozen.
+        lora = LoRA(
+            target_modules=["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"],
+            dim=4,
+            alpha=8,
+            share_expert_adapters=False,
+        )
+        model = lora([model], training=True)[0]
+        adapters = [m for m in model.modules() if isinstance(m, GroupedExpertLinearAdapter)]
+        assert adapters and all(a.linear_in.weight.dtype == torch.bfloat16 for a in adapters)
+        loss = model(tokens, position_ids, attention_mask).float().logsumexp(-1).mean()
+        loss.backward()
+        assert all(a.linear_in.weight.grad is not None for a in adapters)
+        for _, module in model.named_modules():
+            if isinstance(module, (NVFP4ColumnParallelGroupedLinear, NVFP4RowParallelGroupedLinear)):
+                assert all(p.grad is None and not p.requires_grad for p in module.parameters())
+
+        # 6. Adapter-only export works and names the ModelOpt base tensors; full exports are refused.
+        bridge.save_hf_adapter([model], tmp_path / "adapter", peft_config=lora, show_progress=False)
+        from safetensors.torch import load_file
+
+        adapter_state = load_file(str(tmp_path / "adapter" / "adapter_model.safetensors"))
+        expert_keys = [k for k in adapter_state if ".experts." in k]
+        assert any(k.endswith("gate_proj.lora_A.weight") for k in expert_keys)
+        assert any(k.endswith("down_proj.lora_B.weight") for k in expert_keys)
+        with pytest.raises(NotImplementedError, match="packed"):
+            list(bridge.export_hf_weights([model], show_progress=False))
+        with pytest.raises(NotImplementedError, match="packed"):
+            bridge.save_hf_pretrained([model], tmp_path / "merged", show_progress=False)
+    finally:
+        teardown()
