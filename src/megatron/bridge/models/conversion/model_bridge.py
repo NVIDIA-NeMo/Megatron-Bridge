@@ -55,6 +55,7 @@ from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_utils import PreTrainedModel
 
 from megatron.bridge.models.common import ModelConfigOverrideMixin
+from megatron.bridge.models.common.nvfp4_grouped_linear import PACKED_EXPERT_PARAM_PREFIXES
 from megatron.bridge.models.conversion import quantization_utils
 from megatron.bridge.models.conversion.fp8_export import (
     FP8ExportLayout,
@@ -417,6 +418,9 @@ def _get_ep_group(megatron_model: MegatronModule | List[MegatronModule] | None):
     return parallel_state.get_expert_model_parallel_group()
 
 
+_PACKED_EXPERT_PARAM_RE = re.compile(r"\.(" + "|".join(PACKED_EXPERT_PARAM_PREFIXES) + r")\d+(?=$|\.)")
+
+
 def _megatron_local_name_to_global(
     models: MegatronModule | List[MegatronModule],
     config: TransformerConfig,
@@ -477,6 +481,10 @@ def _megatron_local_name_to_global(
             param_name = _update_grouped_expert_number(param_name, "weight")
         elif re.search(r"\.bias\d+(?=$|\.)", param_name):
             param_name = _update_grouped_expert_number(param_name, "bias")
+        # Packed NVFP4 experts keep three numbered parameters per expert
+        # (weight_packed0, weight_block_scale0, weight_global_scale0).
+        elif packed_match := _PACKED_EXPERT_PARAM_RE.search(param_name):
+            param_name = _update_grouped_expert_number(param_name, packed_match.group(1))
 
     return param_name
 

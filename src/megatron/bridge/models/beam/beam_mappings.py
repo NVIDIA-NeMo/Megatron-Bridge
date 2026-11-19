@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Beam full-width attention-gate packing.
+"""Beam parameter mappings: full-width attention-gate packing and packed NVFP4 expert scales.
 
 Each query group contains ``[Q, gate, K, V]``. Q and gate each have
 ``heads_per_group * head_dim`` rows; K and V each have ``head_dim`` rows.
@@ -24,8 +24,8 @@ from typing import Tuple
 
 import torch
 
-from megatron.bridge.models.conversion.param_mapping import QKVGMapping
-from megatron.bridge.models.conversion.utils import remove_non_pickleables
+from megatron.bridge.models.conversion.param_mapping import MegatronParamMapping, QKVGMapping
+from megatron.bridge.models.conversion.utils import get_module_and_param_from_name, remove_non_pickleables
 
 
 def _geometry(config) -> Tuple[int, int, int, int]:
@@ -102,3 +102,70 @@ class BeamQKVGateMapping(QKVGMapping):
             self.hf_param["v"]: v,
             self.hf_param["g"]: g,
         }
+
+
+class NVFP4GlobalScaleMapping(MegatronParamMapping[dict[str, torch.Tensor]]):
+    """Map ModelOpt per-tensor NVFP4 scales (``weight_scale_2``, 0-dim fp32) onto a per-row fp32 parameter.
+
+    Packed NVFP4 experts keep the checkpoint's per-tensor scale once per output row
+    (``weight_global_scale{i}``, ``[out]``). ``hf_param`` lists the projections whose rows the Megatron parameter
+    concatenates, in order: ``{"gate": ..., "up": ...}`` for the fused ``linear_fc1`` (gate rows before up rows)
+    and ``{"down": ...}`` for ``linear_fc2``. Every row of a projection carries that projection's scalar, so the
+    import expands each scalar over its rows and the export collapses uniform rows back to the scalar. The codes
+    and block scales of the same experts go through ``GatedMLPMapping`` / ``AutoMapping`` unchanged.
+
+    The per-row scale is the same scalar on every expert-TP rank of a projection, so no TP scatter or gather is
+    needed; expert parallelism is handled like every other expert parameter.
+    """
+
+    def __init__(self, megatron_param: str, hf_param: dict[str, str]):
+        if not isinstance(hf_param, dict) or not hf_param:
+            raise ValueError("NVFP4GlobalScaleMapping needs an ordered dict of projection -> HF weight_scale_2 name.")
+        super().__init__(megatron_param, dict(hf_param))
+
+    def _rows_per_projection(self, total_rows: int) -> int:
+        if total_rows % len(self.hf_param):
+            raise ValueError(
+                f"{self.megatron_param}: {total_rows} rows cannot be split evenly over {len(self.hf_param)} projections"
+            )
+        return total_rows // len(self.hf_param)
+
+    def hf_to_megatron(self, hf_weights: dict[str, torch.Tensor], megatron_module: torch.nn.Module) -> torch.Tensor:
+        """Expand each projection's scalar over its rows of the local parameter."""
+        normalized_param = self._normalize_expert_param_name(self.megatron_param)
+        _, target_param = get_module_and_param_from_name(megatron_module, normalized_param)
+        rows = self._rows_per_projection(target_param.shape[0])
+        parts = []
+        for key, hf_name in self.hf_param.items():
+            scale = hf_weights[key]
+            if scale.numel() != 1:
+                raise ValueError(f"{hf_name}: expected a scalar per-tensor scale, got shape {tuple(scale.shape)}")
+            scale = scale.reshape(()).to(torch.float32)
+            if not torch.isfinite(scale) or scale <= 0:
+                raise ValueError(f"{hf_name}: the per-tensor scale must be finite and positive, got {scale.item()}")
+            parts.append(scale.expand(rows))
+        return torch.cat(parts, dim=0).to(device=target_param.device)
+
+    def megatron_to_hf(
+        self, megatron_weights: torch.Tensor | None, megatron_module: torch.nn.Module | None
+    ) -> dict[str, torch.Tensor]:
+        """Collapse each projection's rows to the scalar ModelOpt stores; uniform rows are required."""
+        megatron_weights = self.broadcast_from_pp_rank(megatron_weights, cache_key=str(self.hf_param))
+        if megatron_weights is None:
+            return {}
+        rows = self._rows_per_projection(megatron_weights.shape[0])
+        result: dict[str, torch.Tensor] = {}
+        for index, (_, hf_name) in enumerate(self.hf_param.items()):
+            block = megatron_weights[index * rows : (index + 1) * rows]
+            if not torch.equal(block, block[:1].expand_as(block)):
+                raise ValueError(
+                    f"{hf_name}: the per-row tensor scales differ, so this projection has no single ModelOpt "
+                    "weight_scale_2 (only experts loaded from a ModelOpt NVFP4 checkpoint can be exported)"
+                )
+            scalar = block[:1].clone()
+            if self.is_expert:
+                gathered = self.gather_from_ep_ranks(scalar, megatron_module, hf_name)
+                result.update({name: value.reshape(()) for name, value in gathered.items()})
+            else:
+                result[hf_name] = scalar.reshape(())
+        return result
