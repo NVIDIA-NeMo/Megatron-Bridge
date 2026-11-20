@@ -307,10 +307,51 @@ def test_nvfp4_peft_recipe_keeps_the_experts_packed_on_one_node() -> None:
     assert grouped.experts.keywords["submodules"].linear_fc1.__name__ == "NVFP4ColumnParallelGroupedLinear"
     assert grouped.experts.keywords["submodules"].linear_fc2.__name__ == "NVFP4RowParallelGroupedLinear"
 
+    # Without a local path the model config comes from the pinned Hub revision and no checkpoint is set: the
+    # Hub id is never a checkpoint path (checkpoint finalization requires a path on disk).
     default = NVFP4_PEFT()
-    assert _BeamAutoBridge.calls[-1] == (beam_recipes.BEAM_NVFP4_HF_MODEL_ID, {})
-    assert default.checkpoint.pretrained_checkpoint == beam_recipes.BEAM_NVFP4_HF_MODEL_ID
+    assert _BeamAutoBridge.calls[-1] == (
+        beam_recipes.BEAM_HF_MODEL_ID,
+        {"revision": beam_recipes.BEAM_HF_MODEL_REVISION},
+    )
+    assert default.checkpoint.pretrained_checkpoint is None
+    assert default.tokenizer.tokenizer_model == beam_recipes.BEAM_HF_MODEL_ID
+    assert default.tokenizer.hf_tokenizer_kwargs == {"revision": beam_recipes.BEAM_HF_MODEL_REVISION}
+    default.checkpoint.finalize()
     assert getattr(recipes_package, NVFP4_PEFT.__name__) is NVFP4_PEFT
+
+
+def _write_checkpoints(tmp_path):
+    """A synthetic experts-only NVFP4 export and a bf16 checkpoint directory."""
+    from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
+
+    nvfp4_dir, bf16_dir = tmp_path / "nvfp4", tmp_path / "bf16"
+    write_nvfp4_export(nvfp4_dir)
+    write_nvfp4_export(bf16_dir, quant_algo=None, expert_dtype=torch.bfloat16)
+    return str(nvfp4_dir), str(bf16_dir)
+
+
+def test_nvfp4_recipes_take_a_local_checkpoint_per_expert_format(tmp_path) -> None:
+    nvfp4_dir, bf16_dir = _write_checkpoints(tmp_path)
+
+    cfg = NVFP4_PEFT(hf_path=nvfp4_dir)
+    assert cfg.checkpoint.pretrained_checkpoint == cfg.tokenizer.tokenizer_model == nvfp4_dir
+    cfg.checkpoint.finalize()
+    with pytest.raises(ValueError, match="not an NVFP4 export"):
+        NVFP4_PEFT(hf_path=bf16_dir)
+
+    control = NVFP4_PEFT_4NODE(hf_path=bf16_dir, expert_weight_format="bf16")
+    assert control.checkpoint.pretrained_checkpoint == bf16_dir
+    control.checkpoint.finalize()
+    with pytest.raises(ValueError, match="is an NVFP4 export"):
+        NVFP4_PEFT_4NODE(hf_path=nvfp4_dir, expert_weight_format="bf16")
+    assert NVFP4_PEFT_4NODE(hf_path=nvfp4_dir).checkpoint.pretrained_checkpoint == nvfp4_dir
+
+    # A path that does not exist is left to checkpoint finalization.
+    missing = NVFP4_PEFT(hf_path=str(tmp_path / "missing"))
+    assert missing.checkpoint.pretrained_checkpoint == str(tmp_path / "missing")
+    with pytest.raises(AssertionError, match="does not exist"):
+        missing.checkpoint.finalize()
 
 
 NVFP4_PEFT_4NODE = beam_recipes.beam_peft_32gpu_h200_nvfp4_config

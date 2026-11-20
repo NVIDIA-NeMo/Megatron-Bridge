@@ -415,6 +415,20 @@ class BeamBridge(MegatronModelBridge):
             )
         validated.add(str(source))
 
+    @staticmethod
+    def _source_holds_nvfp4_experts(hf_pretrained: Any) -> bool:
+        """Return whether the HF source carries ModelOpt NVFP4 expert tensors (a local export or any state source)."""
+        source = getattr(hf_pretrained, "model_name_or_path", None)
+        if source is not None and os.path.isdir(str(source)) and quantization_utils.is_nvfp4_export(str(source)):
+            return True
+        state_source = getattr(getattr(hf_pretrained, "state", None), "source", None)
+        if state_source is None:
+            return False
+        return any(
+            quantization_utils.is_nvfp4_expert_tensor_name(key, suffix="weight_scale_2")
+            for key in state_source.get_all_keys()
+        )
+
     def build_conversion_tasks(
         self,
         hf_pretrained: Any,
@@ -424,9 +438,20 @@ class BeamBridge(MegatronModelBridge):
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> List[WeightConversionTask]:
-        """Validate the NVFP4 export before mapping it onto packed experts, then build the tasks."""
-        if has_packed_experts(unwrap_model(megatron_model)):
+        """Validate the NVFP4 export before mapping it onto packed experts, then build the tasks.
+
+        Whether the experts are packed is decided from the model config, so every pipeline stage (dense-only ones
+        included) takes the same path before the task build's cross-pipeline collective.
+        """
+        if keeps_experts_packed(unwrap_model(megatron_model)):
             self._validate_packed_expert_source(hf_pretrained)
+        elif self._source_holds_nvfp4_experts(hf_pretrained):
+            raise ValueError(
+                f"{getattr(hf_pretrained, 'model_name_or_path', 'the checkpoint')} holds NVFP4-packed routed experts "
+                "(ModelOpt weight / weight_scale / weight_scale_2 tensors), but this Beam model keeps its experts in "
+                "floating point. Set expert_weight_format='nvfp4' to load them packed, or start from the bf16 "
+                "checkpoint: the packed experts are not dequantized on load."
+            )
         return super().build_conversion_tasks(
             hf_pretrained,
             megatron_model,

@@ -848,6 +848,17 @@ _NVFP4_EXPERT_TENSOR = re.compile(
 _NVFP4_EXPERT_TENSOR_DTYPES = {"weight": ("U8", "I8"), "weight_scale": ("F8_E4M3",), "weight_scale_2": ("F32",)}
 
 
+def is_nvfp4_expert_tensor_name(key: str, *, suffix: str | None = None) -> bool:
+    """Return whether ``key`` names a routed-expert ModelOpt tensor (``...experts.{E}.{proj}.{suffix}``).
+
+    Args:
+        key: HF tensor name.
+        suffix: Restrict the match to ``weight``, ``weight_scale`` or ``weight_scale_2``; any of them when ``None``.
+    """
+    match = _NVFP4_EXPERT_TENSOR.search(key)
+    return match is not None and (suffix is None or match.group(1) == suffix)
+
+
 def read_nvfp4_quant_config(checkpoint_dir: str) -> tuple[str | None, int | None]:
     """Return ``(quant_algo, group_size)`` of a checkpoint directory, or ``(None, None)`` without metadata.
 
@@ -870,6 +881,12 @@ def read_nvfp4_quant_config(checkpoint_dir: str) -> tuple[str | None, int | None
         group_size = sizes.pop() if len(sizes) == 1 else q.get("group_size")
         return q.get("quant_algo"), (int(group_size) if group_size is not None else None)
     return None, None
+
+
+def is_nvfp4_export(checkpoint_dir: str) -> bool:
+    """Return whether a checkpoint directory declares ModelOpt NVFP4 quantization (any group size)."""
+    quant_algo, _ = read_nvfp4_quant_config(checkpoint_dir)
+    return quant_algo is not None and str(quant_algo).upper() == "NVFP4"
 
 
 def validate_nvfp4_export(checkpoint_dir: str) -> None:

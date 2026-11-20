@@ -450,6 +450,37 @@ class TestRefusals:
             BeamBridge().build_conversion_tasks(SimpleNamespace(model_name_or_path=str(tmp_path)), [model])
             parent.assert_called_once()
 
+    def test_bf16_models_refuse_an_nvfp4_source(self, tmp_path):
+        """bf16 experts cannot start from an NVFP4 export, whatever the source type (no dequantize-on-load)."""
+        from megatron.bridge.models.hf_pretrained.state import DictStateSource
+        from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
+
+        model = nn.Module()
+        model.linear = nn.Linear(2, 2)
+        model.config = SimpleNamespace(expert_weight_format="bf16")
+        bridge = BeamBridge()
+        state = write_nvfp4_export(tmp_path / "export")
+        with pytest.raises(ValueError, match="NVFP4-packed routed experts"):
+            bridge.build_conversion_tasks(SimpleNamespace(model_name_or_path=str(tmp_path / "export")), [model])
+        # An in-memory source with a Hub-style id is recognized by its tensor names.
+        in_memory = SimpleNamespace(
+            model_name_or_path="org/model", state=SimpleNamespace(source=DictStateSource(state))
+        )
+        with pytest.raises(ValueError, match="NVFP4-packed routed experts"):
+            bridge.build_conversion_tasks(in_memory, [model])
+        bf16_state = write_nvfp4_export(tmp_path / "bf16", quant_algo=None, expert_dtype=torch.bfloat16)
+        bf16_source = SimpleNamespace(
+            model_name_or_path="org/model", state=SimpleNamespace(source=DictStateSource(bf16_state))
+        )
+        with patch.object(type(bridge).__mro__[1], "build_conversion_tasks", return_value=[], autospec=True) as parent:
+            bridge.build_conversion_tasks(bf16_source, [model])
+            parent.assert_called_once()
+        # The packed model of a dense-only pipeline stage validates the export like the expert stages.
+        with patch.object(type(bridge).__mro__[1], "build_conversion_tasks", return_value=[], autospec=True):
+            model.config = SimpleNamespace(expert_weight_format="nvfp4")
+            bridge.build_conversion_tasks(SimpleNamespace(model_name_or_path=str(tmp_path / "export")), [model])
+            assert bridge._validated_nvfp4_sources == {str(tmp_path / "export")}
+
 
 class TestTrainingConfig:
     @staticmethod
@@ -486,8 +517,29 @@ class TestTrainingConfig:
         ConfigContainer._validate_packed_expert_config(self._cfg(tmp_path))
 
     def test_bf16_experts_are_unconstrained(self, tmp_path):
-        cfg = self._cfg(tmp_path, **{"model.transformer.expert_weight_format": "bf16", "peft": None})
+        from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
+
+        bf16_dir = tmp_path / "bf16"
+        write_nvfp4_export(bf16_dir, quant_algo=None, expert_dtype=torch.bfloat16)
+        for pretrained in (str(bf16_dir), None):
+            cfg = self._cfg(
+                tmp_path,
+                **{
+                    "model.transformer.expert_weight_format": "bf16",
+                    "peft": None,
+                    "checkpoint.pretrained_checkpoint": pretrained,
+                },
+            )
+            ConfigContainer._validate_packed_expert_config(cfg)
+        # Models without the Beam field are untouched.
+        del cfg.model.transformer.expert_weight_format
         ConfigContainer._validate_packed_expert_config(cfg)
+
+    def test_bf16_experts_refuse_an_nvfp4_export(self, tmp_path):
+        """The bf16 control arm cannot run against the NVFP4 export (no dequantize-on-load)."""
+        cfg = self._cfg(tmp_path, **{"model.transformer.expert_weight_format": "bf16", "peft": None})
+        with pytest.raises(ValueError, match="is an NVFP4 export"):
+            ConfigContainer._validate_packed_expert_config(cfg)
 
     @pytest.mark.parametrize(
         "override,match",

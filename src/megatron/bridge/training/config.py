@@ -2029,11 +2029,27 @@ class ConfigContainer(Container):
         import, so the run must be a PEFT run initialized from that HF directory, wrapped with plain DDP (no
         Megatron-FSDP, no Torch FSDP2), with ``expert_tensor_parallel_size=1`` and a bf16 recipe without fp8/fp4.
         Megatron-native checkpoints of the packed base are not supported in this version; resume uses the HF base
-        load plus the adapter-only training checkpoints.
+        load plus the adapter-only training checkpoints. Conversely, a model with bf16 experts cannot start from an
+        NVFP4 export: the packed experts are not dequantized on load.
         """
         model_cfg = self.model
         transformer = getattr(model_cfg, "transformer", model_cfg)
-        if getattr(transformer, "expert_weight_format", "bf16") != "nvfp4":
+        expert_weight_format = getattr(transformer, "expert_weight_format", None)
+        if expert_weight_format is None:
+            return
+        from megatron.bridge.training.utils.checkpoint_utils import is_hf_checkpoint_dir
+
+        if expert_weight_format != "nvfp4":
+            pretrained = self.checkpoint.pretrained_checkpoint
+            if pretrained is not None and is_hf_checkpoint_dir(pretrained):
+                from megatron.bridge.models.conversion.quantization_utils import is_nvfp4_export
+
+                if is_nvfp4_export(pretrained):
+                    raise ValueError(
+                        f"checkpoint.pretrained_checkpoint={pretrained!r} is an NVFP4 export, but the model keeps its "
+                        f"experts in {expert_weight_format}; set expert_weight_format='nvfp4' to load the packed "
+                        "experts or start from the bf16 checkpoint (an NVFP4 export is not dequantized on load)."
+                    )
             return
         prefix = "expert_weight_format='nvfp4'"
         if self.peft is None:
@@ -2050,8 +2066,6 @@ class ConfigContainer(Container):
             )
         if not getattr(transformer, "bf16", False):
             raise ValueError(f"{prefix} expects bf16 execution (model.bf16=True).")
-        from megatron.bridge.training.utils.checkpoint_utils import is_hf_checkpoint_dir
-
         pretrained = self.checkpoint.pretrained_checkpoint
         if pretrained is None or not is_hf_checkpoint_dir(pretrained):
             raise ValueError(

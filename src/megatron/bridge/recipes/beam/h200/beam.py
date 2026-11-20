@@ -22,11 +22,14 @@ The SFT and PEFT recipes own the ``qwen3_30b_a3b_convergence_v2`` contract (8K p
 FP32 optimizer state). The pretrain recipe keeps Beam's own bounded settings.
 """
 
+import os
+
 import torch
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.bridge.models.common import ModelConfig
+from megatron.bridge.models.conversion.quantization_utils import is_nvfp4_export
 from megatron.bridge.peft.base import PEFT
 from megatron.bridge.recipes.common import _peft_common, _pretrain_common, _sft_common
 from megatron.bridge.recipes.utils.dataset_utils import default_peft_config, default_tulu3_config
@@ -37,8 +40,6 @@ from megatron.bridge.training.mixed_precision import bf16_mixed
 
 BEAM_HF_MODEL_ID = "reflection/Beam-1.0-501B-A23B"
 BEAM_HF_MODEL_REVISION = "06641076793dad51b8907f7eb2a14f4e08fd3ec8"  # pragma: allowlist secret
-# Experts-only ModelOpt NVFP4 export of the same checkpoint (hf_quant_config.json: quant_algo NVFP4, group_size 16).
-BEAM_NVFP4_HF_MODEL_ID = "reflection/Beam-1.0-501B-A23B-NVFP4"
 
 # qwen3_30b_a3b_convergence_v2 data selection: Tulu 3 train[:10000] at a pinned dataset revision.
 TULU3_SPLIT = "train[:10000]"
@@ -271,38 +272,40 @@ NVFP4_LORA_TULU3_TRAIN_SPLIT = "train[:100000]"
 NVFP4_LORA_TULU3_VALIDATION_SPLIT = "train[100000:102048]"
 
 
-def beam_peft_8gpu_h200_nvfp4_config(
-    hf_path: str | None = None,
-    peft_scheme: str | PEFT = "lora",
-) -> ConfigContainer:
-    """Return a PEFT config for Beam on one H200 node with the routed experts kept in NVFP4.
+def _check_expert_checkpoint_format(hf_path: str | None, expert_weight_format: str) -> None:
+    """Refuse a local checkpoint whose expert storage does not match ``expert_weight_format``.
 
-    Mirrors Automodel's ``beam_1_0_501b_a23b_tulu3_lora_nvfp4_ep8`` recipe: the frozen experts load packed from an
-    experts-only ModelOpt NVFP4 export (``expert_weight_format="nvfp4"``, about 0.56 bytes per expert parameter
-    instead of 2, 32 GiB instead of 115 GiB per GPU at EP=8) and are dequantized inside the grouped GEMMs, so a
-    rank-128 per-expert LoRA (alpha 256, no dropout) on the attention projections, the dense MLPs and every routed
-    expert trains on 8 GPUs. Tulu 3 at 2K packed tokens, GBS 64, constant LR 1e-4 without warmup, fp32 optimizer
-    state (Megatron's TE FusedAdam with fp32 master weights and moments) and bf16 mixed precision. The adapters are
-    saved as Megatron checkpoints and, with ``also_save_hf_checkpoint``, as a HuggingFace PEFT adapter; a merged or
-    full export of the packed base is refused.
-
-    Parallelism: TP=1, PP=1, EP=8, ETP=1 (DP=8). Every data-parallel rank holds one eighth of the packed experts.
-
-    Args:
-        peft_scheme: PEFT scheme - 'lora', 'dora', or a PEFT instance. Default: 'lora'.
-        hf_path: Local directory of the NVFP4 export; the Hub id :data:`BEAM_NVFP4_HF_MODEL_ID` when omitted.
-
-    Returns:
-        ConfigContainer for Beam parameter-efficient fine-tuning on NVFP4-resident experts.
+    Packed experts load an experts-only ModelOpt NVFP4 export; bf16 experts load a bf16 checkpoint (an NVFP4
+    export cannot be dequantized on load). Missing or remote paths are left to checkpoint finalization and setup.
     """
-    hf_source = hf_path if hf_path is not None else BEAM_NVFP4_HF_MODEL_ID
+    if hf_path is None or not os.path.isdir(hf_path):
+        return
+    nvfp4_export = is_nvfp4_export(hf_path)
+    if expert_weight_format == "nvfp4" and not nvfp4_export:
+        raise ValueError(
+            f"{hf_path} is not an NVFP4 export (no hf_quant_config.json / quantization_config with quant_algo "
+            "NVFP4); expert_weight_format='nvfp4' loads the packed experts from the experts-only ModelOpt export."
+        )
+    if expert_weight_format == "bf16" and nvfp4_export:
+        raise ValueError(
+            f"{hf_path} is an NVFP4 export; expert_weight_format='bf16' (the control arm) needs the bf16 "
+            "checkpoint, as the packed experts are not dequantized on load."
+        )
+
+
+def _beam_nvfp4_lora_config(
+    hf_path: str | None, peft_scheme: str | PEFT, expert_weight_format: str
+) -> ConfigContainer:
+    """Shared body of the NVFP4 LoRA recipes: PEFT, data, optimizer and checkpoint settings before the layout."""
+    if expert_weight_format not in ("nvfp4", "bf16"):
+        raise ValueError(f"expert_weight_format must be 'nvfp4' or 'bf16', got {expert_weight_format!r}")
+    _check_expert_checkpoint_format(hf_path, expert_weight_format)
     seq_length = 2048
 
     cfg = _peft_common()
-    cfg.model = _beam_model_config(hf_source)
-    cfg.model.expert_weight_format = "nvfp4"
-    cfg.tokenizer.tokenizer_model = hf_source
-    _set_beam_parallelism(cfg, tensor_parallel=1, pipeline_parallel=1, expert_parallel=8, seq_length=seq_length)
+    cfg.model = _beam_model_config(hf_path)
+    cfg.model.expert_weight_format = expert_weight_format
+    _set_beam_tokenizer(cfg, hf_path)
 
     peft_cfg = default_peft_config(peft_scheme)
     if isinstance(peft_scheme, str) and peft_scheme.lower() in ["lora", "dora"]:
@@ -347,12 +350,45 @@ def beam_peft_8gpu_h200_nvfp4_config(
     cfg.ddp.grad_reduce_in_fp32 = True
     cfg.ddp.check_for_nan_in_grad = True
 
-    cfg.checkpoint.pretrained_checkpoint = hf_source
+    # The local checkpoint is the pretrained base; the Hub id is never a checkpoint path.
+    cfg.checkpoint.pretrained_checkpoint = hf_path
     cfg.checkpoint.save_interval = 50
     cfg.checkpoint.also_save_hf_checkpoint = True  # adapter-only HF PEFT export next to the Megatron checkpoint
     cfg.logger.log_interval = 1
 
     cfg.env_vars = {**COMMON_RECIPE_ENV_VARS}
+    return cfg
+
+
+def beam_peft_8gpu_h200_nvfp4_config(
+    hf_path: str | None = None,
+    peft_scheme: str | PEFT = "lora",
+) -> ConfigContainer:
+    """Return a PEFT config for Beam on one H200 node with the routed experts kept in NVFP4.
+
+    Mirrors Automodel's ``beam_1_0_501b_a23b_tulu3_lora_nvfp4_ep8`` recipe: the frozen experts load packed from an
+    experts-only ModelOpt NVFP4 export (``expert_weight_format="nvfp4"``, about 0.56 bytes per expert parameter
+    instead of 2, 32 GiB instead of 115 GiB per GPU at EP=8) and are dequantized inside the grouped GEMMs, so a
+    rank-128 per-expert LoRA (alpha 256, no dropout) on the attention projections, the dense MLPs and every routed
+    expert trains on 8 GPUs. Tulu 3 at 2K packed tokens, GBS 64, constant LR 1e-4 without warmup, fp32 optimizer
+    state (Megatron's TE FusedAdam with fp32 master weights and moments) and bf16 mixed precision. The adapters are
+    saved as Megatron checkpoints and, with ``also_save_hf_checkpoint``, as a HuggingFace PEFT adapter; a merged or
+    full export of the packed base is refused.
+
+    Parallelism: TP=1, PP=1, EP=8, ETP=1 (DP=8). Every data-parallel rank holds one eighth of the packed experts.
+
+    Args:
+        hf_path: Local directory of the experts-only NVFP4 export (``reflection/Beam-1.0-501B-A23B-NVFP4`` on the
+            Hub, downloaded): the pretrained checkpoint and the tokenizer source. Required to train; without it the
+            model config comes from the pinned bf16 Hub revision (the same architecture) and
+            ``checkpoint.pretrained_checkpoint`` stays unset, so setup stops until it is given.
+        peft_scheme: PEFT scheme - 'lora', 'dora', or a PEFT instance. Default: 'lora'.
+
+    Returns:
+        ConfigContainer for Beam parameter-efficient fine-tuning on NVFP4-resident experts.
+    """
+    cfg = _beam_nvfp4_lora_config(hf_path, peft_scheme, "nvfp4")
+    _set_beam_parallelism(cfg, tensor_parallel=1, pipeline_parallel=1, expert_parallel=8, seq_length=2048)
     return cfg
 
 
@@ -369,19 +405,17 @@ def beam_peft_32gpu_h200_nvfp4_config(
     100 steps, validation every 25 steps on ``train[100000:102048]``, checkpoints every 50 steps, shuffle seed 42.
 
     Args:
-        hf_path: Local directory of the checkpoint; the NVFP4 export's Hub id when omitted.
+        hf_path: Local directory of the checkpoint matching ``expert_weight_format``: the experts-only NVFP4 export
+            for ``"nvfp4"``, the bf16 checkpoint for ``"bf16"``; a mismatch is refused. Required to train, as in
+            :func:`beam_peft_8gpu_h200_nvfp4_config`.
         peft_scheme: PEFT scheme - 'lora', 'dora', or a PEFT instance. Default: 'lora'.
-        expert_weight_format: ``"nvfp4"`` for the packed experts (``hf_path`` is an experts-only NVFP4 export) or
-            ``"bf16"`` for the control arm on bf16 experts (``hf_path`` is the bf16 checkpoint).
+        expert_weight_format: ``"nvfp4"`` for the packed experts or ``"bf16"`` for the control arm on bf16 experts.
 
     Returns:
         ConfigContainer for Beam parameter-efficient fine-tuning on 32 GPUs.
     """
-    if expert_weight_format not in ("nvfp4", "bf16"):
-        raise ValueError(f"expert_weight_format must be 'nvfp4' or 'bf16', got {expert_weight_format!r}")
     seq_length = 4096
-    cfg = beam_peft_8gpu_h200_nvfp4_config(hf_path=hf_path, peft_scheme=peft_scheme)
-    cfg.model.expert_weight_format = expert_weight_format
+    cfg = _beam_nvfp4_lora_config(hf_path, peft_scheme, expert_weight_format)
     _set_beam_parallelism(cfg, tensor_parallel=1, pipeline_parallel=1, expert_parallel=32, seq_length=seq_length)
 
     cfg.dataset = default_tulu3_config(seq_length=seq_length, enable_offline_packing=True, pad_seq_to_mult=1)
