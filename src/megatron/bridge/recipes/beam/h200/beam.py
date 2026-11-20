@@ -339,6 +339,11 @@ def _beam_nvfp4_lora_config(
     cfg.optimizer.adam_beta2 = 0.95
     cfg.optimizer.adam_eps = 1e-8
     cfg.optimizer.weight_decay = 0.0
+    # The scheduler writes its own weight decay into the parameter groups every step, and _peft_common's scheduler
+    # carries the convergence anchor's constant 0.033; the PR trains the adapters without weight decay.
+    cfg.scheduler.start_weight_decay = 0.0
+    cfg.scheduler.end_weight_decay = 0.0
+    cfg.scheduler.weight_decay_incr_style = "constant"
     cfg.optimizer.clip_grad = 1.0
     cfg.optimizer.use_distributed_optimizer = True
     cfg.optimizer.use_precision_aware_optimizer = False

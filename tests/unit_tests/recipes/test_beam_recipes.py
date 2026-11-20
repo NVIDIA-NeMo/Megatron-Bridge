@@ -321,6 +321,28 @@ def test_nvfp4_peft_recipe_keeps_the_experts_packed_on_one_node() -> None:
     assert getattr(recipes_package, NVFP4_PEFT.__name__) is NVFP4_PEFT
 
 
+def test_beam_nvfp4_recipe_effective_adapter_weight_decay() -> None:
+    """The scheduler, not optimizer.weight_decay, sets the live weight decay: both endpoints must be zero."""
+    from megatron.bridge.training.optim import _get_scheduler
+
+    for cfg in (NVFP4_PEFT(), NVFP4_PEFT_4NODE(), NVFP4_PEFT_4NODE(expert_weight_format="bf16")):
+        assert cfg.optimizer.weight_decay == 0.0
+        assert (cfg.scheduler.start_weight_decay, cfg.scheduler.end_weight_decay) == (0.0, 0.0)
+        cfg._calculate_scheduler_steps()  # lr_decay_steps / wd_incr_steps as ConfigContainer.validate derives them
+        adapter = torch.nn.Parameter(torch.zeros(2))
+        optimizer = torch.optim.AdamW(
+            [{"params": [adapter], "weight_decay": cfg.optimizer.weight_decay}], lr=cfg.optimizer.lr
+        )
+        scheduler = _get_scheduler(cfg.optimizer, cfg.scheduler, optimizer)
+        assert optimizer.param_groups[0]["weight_decay"] == 0.0
+        scheduler.step(cfg.train.global_batch_size)
+        assert optimizer.param_groups[0]["weight_decay"] == 0.0
+        assert optimizer.param_groups[0]["lr"] == cfg.optimizer.lr
+    # The upstream bf16 PEFT recipe keeps the convergence contract's 0.033.
+    anchor = PEFT()
+    assert (anchor.scheduler.start_weight_decay, anchor.scheduler.end_weight_decay) == (0.033, 0.033)
+
+
 def _write_checkpoints(tmp_path):
     """A synthetic experts-only NVFP4 export and a bf16 checkpoint directory."""
     from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
