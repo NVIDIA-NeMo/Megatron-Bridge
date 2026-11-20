@@ -28,7 +28,7 @@ attention at ``decoder.layers.{2i}`` and the dense MLP or MoE at ``decoder.layer
 import logging
 import os
 import warnings
-from typing import Any, Collection, Iterable, List, Mapping, Optional, Union
+from typing import Any, Collection, Iterable, List, Mapping, Optional
 
 import torch
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
@@ -45,12 +45,7 @@ from megatron.bridge.models.beam.beam_provider import BeamModelProvider
 from megatron.bridge.models.common.nvfp4_grouped_linear import has_packed_experts
 from megatron.bridge.models.conversion import quantization_utils
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import (
-    HFSourcedWeightTuple,
-    HFWeightTuple,
-    MegatronModelBridge,
-    WeightConversionTask,
-)
+from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping
 from megatron.bridge.models.conversion.peft_bridge import _split_hf_lora_weight_name
 
@@ -70,6 +65,21 @@ AutoMapping.register_module_type("BeamTopKRouter", "replicated")
 # Packed NVFP4 experts (expert_weight_format="nvfp4") shard like the TE grouped linears they replace.
 AutoMapping.register_module_type("NVFP4ColumnParallelGroupedLinear", "column")
 AutoMapping.register_module_type("NVFP4RowParallelGroupedLinear", "row")
+
+
+def keeps_experts_packed(megatron_model: torch.nn.Module | Iterable[torch.nn.Module]) -> bool:
+    """Return whether a Beam model keeps its routed experts packed (``expert_weight_format="nvfp4"``).
+
+    The answer comes from the model config, which is identical on every rank of the model, so all pipeline
+    stages (including dense-only ones) take the same decision. Models built without a Beam config fall back to
+    inspecting their modules.
+    """
+    chunks = [megatron_model] if isinstance(megatron_model, torch.nn.Module) else list(megatron_model)
+    for chunk in chunks:
+        expert_weight_format = getattr(getattr(chunk, "config", None), "expert_weight_format", None)
+        if expert_weight_format is not None:
+            return expert_weight_format == "nvfp4"
+    return has_packed_experts(chunks)
 
 
 def _per_layer_types(hf_config, name: str, allowed: Collection[str]) -> list[str]:
@@ -425,37 +435,19 @@ class BeamBridge(MegatronModelBridge):
             exclude_param_patterns=exclude_param_patterns,
         )
 
-    @torch.no_grad()
-    def stream_weights_megatron_to_hf(
-        self,
-        megatron_model: Union[HybridModel, List[HybridModel]],
-        hf_pretrained: Any,
-        cpu: bool = True,
-        show_progress: bool = True,
-        conversion_tasks: Optional[List[WeightConversionTask]] = None,
-        merge_adapter_weights: bool = True,
-        weight_dtype: Optional[torch.dtype] = None,
-        with_megatron_names: bool = False,
-        current_pp_stage_only: bool = False,
-    ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
-        """Refuse full-model exports of packed experts; adapter-only exports take the adapter streamer."""
-        if has_packed_experts(unwrap_model(megatron_model)):
+    def validate_hf_export(self, megatron_model: List[HybridModel]) -> None:
+        """Refuse full-model exports of packed experts; adapter-only exports take the adapter streamer.
+
+        The decision is taken from the model config (``expert_weight_format``), which every pipeline stage
+        shares, so a dense-only stage refuses together with the expert stages instead of waiting in the base
+        streamer's cross-pipeline gather for a stage that has already raised.
+        """
+        if keeps_experts_packed(megatron_model):
             raise NotImplementedError(
                 "This Beam model keeps its routed experts packed (expert_weight_format='nvfp4'); a full HF export "
                 "(merged or base weights) is not supported. Save the adapters only (AutoBridge.save_hf_adapter, "
                 "the PEFT checkpoint export) and merge them onto the bf16 or the dequantized base for serving."
             )
-        return super().stream_weights_megatron_to_hf(
-            megatron_model,
-            hf_pretrained,
-            cpu=cpu,
-            show_progress=show_progress,
-            conversion_tasks=conversion_tasks,
-            merge_adapter_weights=merge_adapter_weights,
-            weight_dtype=weight_dtype,
-            with_megatron_names=with_megatron_names,
-            current_pp_stage_only=current_pp_stage_only,
-        )
 
     def hf_config_to_model_config_kwargs(self, hf_config) -> dict[str, Any]:
         """Flat kwargs for :class:`BeamModelConfig` (builder-backed path)."""

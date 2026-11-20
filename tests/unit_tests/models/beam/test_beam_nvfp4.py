@@ -8,7 +8,7 @@ import pytest
 import torch
 from torch import nn
 
-from megatron.bridge.models.beam.beam_bridge import BeamBridge, _nvfp4_expert_mappings
+from megatron.bridge.models.beam.beam_bridge import BeamBridge, _nvfp4_expert_mappings, keeps_experts_packed
 from megatron.bridge.models.beam.beam_config import BeamTransformerConfig
 from megatron.bridge.models.beam.beam_mappings import NVFP4GlobalScaleMapping
 from megatron.bridge.models.beam.modeling_beam import (
@@ -26,6 +26,7 @@ from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedML
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 from tests.unit_tests.models.beam.test_beam_bridge import BEAM_CFG
+from tests.unit_tests.models.common.test_nvfp4_grouped_linear import single_rank_parallel_state  # noqa: F401
 
 
 pytestmark = pytest.mark.unit
@@ -298,13 +299,126 @@ def _packed_model():
     return model
 
 
+class _Bf16GroupedLinear(nn.Module):
+    """Stand-in for a TE grouped linear: one frozen bf16 ``weight{i}`` per local expert."""
+
+    def __init__(self, num_experts, out_features, in_features, partition_dim):
+        super().__init__()
+        self.num_gemms = num_experts
+        self.tensor_model_parallel = True
+        self.partition_dim = partition_dim
+        for expert in range(num_experts):
+            weight = torch.randn(out_features, in_features, dtype=torch.bfloat16)
+            self.register_parameter(f"weight{expert}", nn.Parameter(weight, requires_grad=False))
+
+
+def _bf16_expert_model(num_experts, quantized_proj):
+    """Beam's first MoE layer (``decoder.layers.3``) with bf16 experts, its attention output projection
+    (``decoder.layers.2``) quantized by ModelOpt, and a Beam config."""
+    from tests.unit_tests.models.common.test_nvfp4_grouped_linear import HIDDEN, INTER
+
+    torch.manual_seed(0)
+    experts = nn.Module()
+    experts.linear_fc1 = _Bf16GroupedLinear(num_experts, 2 * INTER, HIDDEN, partition_dim=0)
+    experts.linear_fc2 = _Bf16GroupedLinear(num_experts, HIDDEN, INTER, partition_dim=1)
+    mlp = nn.Module()
+    mlp.experts = experts
+    moe_layer = nn.Module()
+    moe_layer.mlp = mlp
+    quantized_proj.tensor_model_parallel = True
+    quantized_proj.partition_dim = 1
+    attention_layer = nn.Module()
+    attention_layer.self_attention = nn.Module()
+    attention_layer.self_attention.linear_proj = quantized_proj
+    model = nn.Module()
+    model.decoder = nn.Module()
+    model.decoder.layers = nn.ModuleDict({"2": attention_layer, "3": moe_layer})
+    model.config = SimpleNamespace(
+        expert_weight_format="bf16",
+        num_moe_experts=num_experts,
+        pipeline_model_parallel_size=1,
+        share_embeddings_and_output_weights=False,
+    )
+    return model
+
+
 class TestRefusals:
     def test_full_export_is_refused_for_packed_experts(self):
-        model = _packed_model()
+        model = _packed_model()  # no Beam config: the modules decide
+        assert keeps_experts_packed(model) and keeps_experts_packed([model])
         with pytest.raises(NotImplementedError, match="packed"):
             list(BeamBridge().stream_weights_megatron_to_hf(model, hf_pretrained=None))
         with pytest.raises(NotImplementedError, match="packed"):
             list(BeamBridge().stream_weights_megatron_to_hf([model], hf_pretrained=None, merge_adapter_weights=False))
+
+    def test_beam_nvfp4_full_export_refused_on_every_pipeline_stage(self, monkeypatch):
+        """A dense-only stage refuses like the expert stage, before the task build's cross-pipeline gather."""
+        config = SimpleNamespace(expert_weight_format="nvfp4")
+        dense_stage = nn.Module()
+        dense_stage.linear = nn.Linear(2, 2)
+        dense_stage.config = config
+        expert_stage = _packed_model()
+        expert_stage.config = config
+        assert not has_packed_experts(dense_stage) and has_packed_experts(expert_stage)
+        assert keeps_experts_packed([dense_stage]) and keeps_experts_packed([expert_stage])
+
+        def entered_collective(*_args, **_kwargs):
+            raise AssertionError("the export entered the cross-pipeline parameter gather")
+
+        monkeypatch.setattr(BeamBridge, "_megatron_global_param_names_all_pp_ranks", entered_collective)
+        monkeypatch.setattr(BeamBridge, "build_conversion_tasks", entered_collective)
+        bridge = BeamBridge()
+        for stage in (dense_stage, expert_stage):
+            with pytest.raises(NotImplementedError, match="packed"):
+                list(bridge.stream_weights_megatron_to_hf([stage], hf_pretrained=None))
+            # The grouped ModelOpt export shares the hook.
+            with pytest.raises(NotImplementedError, match="packed"):
+                list(bridge._stream_weight_groups_megatron_to_hf([stage], hf_pretrained=None))
+        # With bf16 experts the hook lets the base streamer proceed (into the patched task build).
+        dense_stage.config = SimpleNamespace(expert_weight_format="bf16")
+        with pytest.raises(AssertionError, match="cross-pipeline"):
+            list(bridge.stream_weights_megatron_to_hf([dense_stage], hf_pretrained=SimpleNamespace()))
+
+    def test_beam_bf16_grouped_modelopt_export(self, single_rank_parallel_state):
+        """Ordinary bf16 Beam experts export through AutoBridge's grouped ModelOpt path (no custom streamer)."""
+        mtq = pytest.importorskip("modelopt.torch.quantization")
+        try:
+            import modelopt.torch.quantization.plugins.megatron  # noqa: F401  (calibration imports it)
+        except Exception as error:  # a Transformer Engine stub without nn.Module classes
+            pytest.skip(f"ModelOpt's Megatron plugin is unavailable: {error}")
+        from transformers import PretrainedConfig
+
+        from megatron.bridge.models.conversion.auto_bridge import AutoBridge
+        from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+
+        assert BeamBridge.stream_weights_megatron_to_hf is MegatronModelBridge.stream_weights_megatron_to_hf
+        num_experts = BEAM_CFG["num_experts"]
+        hidden = BEAM_CFG["hidden_size"]
+        pretrained = PretrainedConfig()
+        pretrained.update(dict(BEAM_CFG))
+        proj = mtq.quantize(
+            nn.Linear(hidden, hidden, bias=False),
+            mtq.FP8_DEFAULT_CFG,
+            lambda candidate: candidate(torch.ones(2, hidden)),
+        )
+        model = _bf16_expert_model(num_experts, proj)
+        bridge = AutoBridge(pretrained)
+        assert isinstance(bridge._model_bridge, BeamBridge)
+
+        groups = list(bridge.export_hf_weight_groups_modelopt([model], cpu=True, show_progress=False))
+        exported = {name: weight for group in groups for name, weight in group}
+        experts = model.decoder.layers["3"].mlp.experts
+        hf = "model.layers.1.mlp.experts"
+        for expert in range(num_experts):
+            gate, up = torch.chunk(getattr(experts.linear_fc1, f"weight{expert}"), 2, dim=0)
+            assert torch.equal(exported[f"{hf}.{expert}.gate_proj.weight"], gate)
+            assert torch.equal(exported[f"{hf}.{expert}.up_proj.weight"], up)
+            assert torch.equal(
+                exported[f"{hf}.{expert}.down_proj.weight"], getattr(experts.linear_fc2, f"weight{expert}")
+            )
+        assert exported["model.layers.1.self_attn.o_proj.weight"].dtype == torch.float8_e4m3fn
+        assert "model.layers.1.self_attn.o_proj.weight_scale" in exported
+        assert len(groups) == 2 * num_experts + 1
 
     def test_import_validates_the_export_once(self, tmp_path):
         from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
