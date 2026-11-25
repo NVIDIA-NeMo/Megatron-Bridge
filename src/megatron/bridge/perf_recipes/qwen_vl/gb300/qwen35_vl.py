@@ -134,31 +134,38 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_config() -> ConfigContainer:
     # recipe keeps). MoK replaces the expert MLP that the CuTe DSL path fuses, Megatron-Core rejects MoK with the op
     # fuser, and MoK reads non-interleaved FC1 weights, so neither the op fuser nor the GLU interleaving is set here.
     #
-    # Each rank routes MBS 4 x 4096 = 16,384 tokens to 8 of 256 experts and holds 32 experts (EP 8). The mock data
-    # carries no padding mask, so every position is routed: under forced load balancing a rank receives on average
-    # 16,384 x 8 = 131,072 rows per MoE layer, plus up to 255 rows of padding per local expert (32 x 255 = 8,160).
+    # Padding mask: the mock samples are padded to 4,096 positions. The dataset passes a padding mask to the MoE
+    # layers, which then route no padding token, as the real-data runs that tuned these settings did. It also lets
+    # Megatron-Core keep the MoE layers in the CUDA graph without forced load balancing (see _enable_mok_megakernel).
+    cfg.dataset.return_padding_mask = True
+    #
+    # Each rank routes MBS 4 x 4096 = 16,384 positions to 8 of 256 experts and holds 32 experts (EP 8). Only the
+    # real tokens are routed. The schedule and buffers below are sized for every position (16,384 x 8 = 131,072
+    # rows on average, plus up to 255 rows of padding per local expert, 32 x 255 = 8,160), so they also hold with
+    # the mask off.
     _enable_mok_megakernel(
         cfg,
         {
-            # Schedule capacity: max(2, ceil(EP x 1.25)) = 10 times the mean, 1,310,720 rows. MoK never drops
-            # tokens, and a rank that receives more rows than this traps on the device. Holding every route of the
-            # EP group on one rank, plus its padding, needs 9 times the mean, so no routing can trap: this also
-            # covers real routing (forced load balancing off, MoE layers out of the CUDA graph). 1.25 is the
+            # Schedule capacity: max(2, ceil(EP x 1.25)) = 10 times the every-position mean, 1,310,720 rows. MoK
+            # never drops tokens, and a rank that receives more rows than this traps on the device. Holding every
+            # route of the EP group on one rank, plus its padding, needs 9 times that mean, so no routing can trap,
+            # with or without the mask: this also covers real routing (forced load balancing off). 1.25 is the
             # multiplier of the validated 35B-A3B runs, which ran EP 4, where it gives 5 times the mean. At EP 8 the
             # schedule is twice as large, which grows MoK's launch grids and a few small flag arrays and costs a
-            # little speed. Forced load balancing alone fits MoK's default of 0.5 (4 times the mean, 3.8 times the
-            # most a rank holds).
+            # little speed.
             "schedule_capacity_multiplier": 1.25,
-            # Routed rows that MoK buffers per pass. The rows above (at most 131,072 + 8,160) exceed MoK's default
-            # of 131,072, which would replay the backward in a second pass. 163,840 = 1.25 x 131,072 holds them in
-            # one pass, also at EP 4 (at most 131,072 + 64 x 255).
+            # Routed rows that MoK buffers per pass. 163,840 = 1.25 x 131,072 holds every position's rows (at most
+            # 131,072 + 8,160) in one pass, also at EP 4 (at most 131,072 + 64 x 255), so the backward never replays.
             "macrobatch_size": 163840,
             # Rows per communication/compute overlap step, and the SMs that move tokens in the forward and backward
-            # (MoK's defaults: 4,096 rows, 40 and 28 SMs). The fastest values of a GB300 sweep at this token shape
-            # with every position routed, measured at EP 4. They change speed only, not results.
+            # (MoK's defaults: 4,096 rows, 40 and 28 SMs). The fastest values of a sweep of the MoE layer at this
+            # token shape with the padding positions masked (EP 4, on GB300), and the values of the validated
+            # 35B-A3B runs with padding masked. With every position routed, 64 and 52 SMs were fastest instead: the
+            # mask leaves a rank far fewer rows to move, and fewer communication SMs leave more SMs to the expert
+            # GEMMs. They change speed only, not results.
             "minibatch_size": 8192,
-            "fwd_num_comm_sms": 64,
-            "bwd_num_comm_sms": 52,
+            "fwd_num_comm_sms": 36,
+            "bwd_num_comm_sms": 36,
         },
     )
 
@@ -395,29 +402,34 @@ def qwen35_vl_397b_a17b_pretrain_64gpu_gb300_fp8mx_config() -> ConfigContainer:
     # why the CuTe DSL grouped MLP is not set). The VRNVL72 recipe builds on _build_qwen35_vl_397b_a17b_gb300_fp8mx
     # and keeps its own dispatcher and grouped MLP.
     #
-    # Each rank routes MBS 1 x 4096 tokens to 10 of 512 experts and holds 16 experts (EP 32). Every position is
-    # routed (the mock data carries no padding mask): under forced load balancing a rank receives on average
-    # 4,096 x 10 = 40,960 rows per MoE layer, plus up to 16 x 255 = 4,080 rows of expert padding.
+    # Padding mask: the MoE layers route no padding token, as in the real-data runs that tuned these settings; see
+    # the 35B MXFP8 recipe above.
+    cfg.dataset.return_padding_mask = True
+    #
+    # Each rank routes MBS 1 x 4096 positions to 10 of 512 experts and holds 16 experts (EP 32). Only the real
+    # tokens are routed. With every position routed (mask off) a rank would receive 4,096 x 10 = 40,960 rows on
+    # average, plus up to 16 x 255 = 4,080 rows of expert padding; the schedule and buffers hold that too.
     _enable_mok_megakernel(
         cfg,
         {
-            # Schedule capacity: max(2, ceil(EP x 0.125)) = 4 times the mean, 163,840 rows, about 3.6 times the most
-            # a rank holds under forced load balancing. A rank that receives more traps on the device, so real routing
-            # on this data needs a multiplier above 1.0 (33 times the mean). With a padding mask on real data, 0.125
-            # holds while at most 15,976 positions of the EP group's microbatch are unmasked.
+            # Schedule capacity: max(2, ceil(EP x 0.125)) = 4 times the every-position mean, 163,840 rows. A rank
+            # that receives more traps on the device. That holds forced load balancing with or without the mask
+            # (3.6 times the most a rank holds with every position routed), and real routing with the mask while
+            # at most 15,976 positions of the EP group's microbatch are unmasked. Real routing without the mask needs
+            # a multiplier above 1.0 (33 times the mean).
             "schedule_capacity_multiplier": 0.125,
-            # Routed rows that MoK buffers per pass: 49,152 holds the 40,960 + 4,080 rows in one pass. MoK sizes every
-            # routed buffer of a MoE layer, and the routed activations it keeps for the backward, by this value, so
-            # its default of 131,072 would only make them 2.7 times larger.
+            # Routed rows that MoK buffers per pass: 49,152 holds even every position's 40,960 + 4,080 rows in one
+            # pass. MoK sizes every routed buffer of a MoE layer, and the routed activations it keeps for the
+            # backward, by this value, so its default of 131,072 would only make them 2.7 times larger.
             "macrobatch_size": 49152,
             # Rows per communication/compute overlap step, and the SMs that move tokens in the forward and backward
             # (MoK's defaults: 4,096 rows, 40 and 28 SMs). The fastest joint values of a sweep of the MoE layer at
-            # this shape (EP 32, every position routed, forced load balancing, on GB200): 27% less MoE-layer time
-            # than the defaults. With padding masked on real data a rank routes far fewer rows, and 4,096 rows with
-            # 40 and 36 SMs were fastest instead. They change speed only, not results.
-            "minibatch_size": 8192,
-            "fwd_num_comm_sms": 64,
-            "bwd_num_comm_sms": 60,
+            # this shape with the padding positions masked (EP 32, on GB200), and the values of the validated
+            # 397B-A17B GB300 runs with padding masked. With every position routed, 8,192 rows with 64 and 60 SMs
+            # were fastest instead. They change speed only, not results.
+            "minibatch_size": 4096,
+            "fwd_num_comm_sms": 40,
+            "bwd_num_comm_sms": 36,
         },
     )
 

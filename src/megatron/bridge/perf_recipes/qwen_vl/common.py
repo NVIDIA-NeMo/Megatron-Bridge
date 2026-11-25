@@ -206,9 +206,10 @@ def _enable_mok_megakernel(cfg: ConfigContainer, backend_config: dict[str, int |
     # attention graphs. MoK rejects the moe_router and moe_preprocess modules, whose graphs end between the router and
     # the megakernel. Megatron-Core captures MoK only if a padding_mask reached the layer in the eager warm-up steps,
     # because the capture warm-up's identical inputs would otherwise route every token to the same experts, past MoK's
-    # schedule capacity. The mock VLM data carries no padding_mask; forced load balancing, which these benchmarks use,
-    # replaces the router logits with random ones and is exempt. For real routing on this data, keep the MoE layers
-    # out of the graph with cuda_graph_modules=[attn].
+    # schedule capacity. The GB300 recipes ask their mock VLM data for that mask (dataset.return_padding_mask), which
+    # also keeps the padding positions out of MoE routing; forced load balancing, which these benchmarks use, replaces
+    # the router logits with random ones and is exempt as well. With neither, keep the MoE layers out of the graph
+    # with cuda_graph_modules=[attn].
     set_cuda_graph_modules(model, ["attn", "moe"])
     # One graph per Hybrid position. cuda_graph_pair_hybrid_layers, which _enable_partial_cuda_graphs turns on where
     # Megatron-Core has it, never pairs a MoE layer whose graph contains the megakernel; with MoK it would only start

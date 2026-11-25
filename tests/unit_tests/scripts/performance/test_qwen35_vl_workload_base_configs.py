@@ -930,15 +930,15 @@ _MOK_BACKEND_CONFIGS = {
         "schedule_capacity_multiplier": 1.25,
         "macrobatch_size": 163840,
         "minibatch_size": 8192,
-        "fwd_num_comm_sms": 64,
-        "bwd_num_comm_sms": 52,
+        "fwd_num_comm_sms": 36,
+        "bwd_num_comm_sms": 36,
     },
     qwen35_vl_397b_a17b_pretrain_64gpu_gb300_fp8mx_config: {
         "schedule_capacity_multiplier": 0.125,
         "macrobatch_size": 49152,
-        "minibatch_size": 8192,
-        "fwd_num_comm_sms": 64,
-        "bwd_num_comm_sms": 60,
+        "minibatch_size": 4096,
+        "fwd_num_comm_sms": 40,
+        "bwd_num_comm_sms": 36,
     },
 }
 # Whether the recipe's schedule holds any routing at its EP size, not only forced load balancing.
@@ -987,8 +987,13 @@ def test_qwen35_vl_gb300_fp8mx_runs_moe_on_mok(recipe_fn: Callable, monkeypatch:
     assert model.pipeline_model_parallel_size == 1
     assert model.expert_model_parallel_size in {1, 4, 8, 16, 32, 64}
 
-    # The whole MoE layer (router and MoK) in one TE graph per layer. The mock data carries no padding_mask, which
-    # Megatron-Core requires for that capture unless the router's load balancing is forced.
+    # The MoE layers route no padding token: the padded mock batches carry a padding mask, as real-data runs do.
+    assert config.dataset.return_padding_mask is True
+    assert config.dataset.pad_to_max_length is True
+    assert config.dataset.enable_in_batch_packing is False
+
+    # The whole MoE layer (router and MoK) in one TE graph per layer. Megatron-Core captures it with the padding
+    # mask that reaches the layer in the eager warm-up steps (forced load balancing is exempt from that requirement).
     assert model.cuda_graph_impl == "transformer_engine"
     assert set(cuda_graph_module_names(model)) == {"attn", "moe"}
     assert model.use_te_rng_tracker is True
@@ -1009,8 +1014,9 @@ def test_qwen35_vl_mok_backend_config_fits_the_benchmark_routing(
 ) -> None:
     """MoK's schedule and buffers hold every routed row of the benchmark's mock data under forced load balancing.
 
-    The mock data carries no padding mask, so every position is routed. A rank then receives on average
-    tokens x top-k rows per MoE layer, plus up to 255 rows of padding per local expert. MoK traps on the device when a
+    The recipes mask the padding positions, so a rank routes far fewer rows; the bounds here hold even with every
+    position routed (mask off). A rank then receives on average tokens x top-k rows per MoE layer, plus up to 255
+    rows of padding per local expert. MoK traps on the device when a
     rank receives more rows than its schedule capacity, tokens x top-k x max(2, ceil(EP x multiplier)), and replays
     the backward once per extra macrobatch. Change the MoK options together with the batch, sequence or EP size.
     """
@@ -1049,16 +1055,22 @@ def test_qwen35_vl_mok_backend_config_fits_the_benchmark_routing(
 def test_qwen35_vl_mok_is_limited_to_the_gb300_mxfp8_recipes(
     recipe_fn: Callable, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only the GB300 MXFP8 35B/397B benchmarks run MoK; every other recipe, VRNVL72 included, keeps its dispatcher."""
+    """Only the GB300 MXFP8 35B/397B benchmarks run MoK; every other recipe, VRNVL72 included, keeps its dispatcher.
+
+    The padding mask that the MoK recipes request from their mock data is limited to them as well.
+    """
     patch_recipe_construction_dependencies(monkeypatch)
 
-    model = recipe_fn().model
+    config = recipe_fn()
+    model = config.model
 
     if recipe_fn in _MOK_RECIPES:
         assert model.moe_megakernel_backend == "mok"
+        assert config.dataset.return_padding_mask is True
     else:
         assert getattr(model, "moe_megakernel_backend", None) is None
         assert getattr(model, "moe_megakernel_backend_config", None) is None
+        assert getattr(config.dataset, "return_padding_mask", False) is False
 
 
 def test_megatron_core_mok_contract() -> None:
