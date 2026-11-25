@@ -10,6 +10,8 @@ recipe runs on 16 nodes with four GB300 GPUs per node.
 A second recipe runs the same fine-tuning on 16 nodes with four GB200 GPUs per node.
 A recipe for H100 runs on 16 nodes with eight GPUs per node.
 
+For the 64-GB300 packed 256K MoK/MoonEP BF16 benchmark, follow the [step-by-step reproduction](README-256k.md).
+
 ## Requirements
 
 * **Megatron-Core**: Use Megatron-Core from the `dev` branch at commit `f78809f6d` or later. Prepend the
