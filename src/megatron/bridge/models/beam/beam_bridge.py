@@ -39,6 +39,8 @@ from megatron.bridge.models.beam.beam_config import BeamModelConfig
 from megatron.bridge.models.beam.beam_mappings import (
     BeamQKVGateMapping,
     NVFP4GlobalScaleMapping,
+    NVFP4PackedExpertMapping,
+    NVFP4PackedGatedMLPMapping,
     split_qkv_gate_weights,
 )
 from megatron.bridge.models.beam.beam_provider import BeamModelProvider
@@ -663,18 +665,20 @@ def _nvfp4_expert_mappings(layer: str, hf: str) -> list:
     ``weight_scale_2`` per expert and projection).
 
     The fused ``linear_fc1`` keeps gate rows before up rows for codes, block scales and per-row scales alike;
-    ``linear_fc2`` maps ``down_proj`` directly. The 0-dim ``weight_scale_2`` is expanded per output row.
+    ``linear_fc2`` maps ``down_proj`` directly. The 0-dim ``weight_scale_2`` is expanded per output row. Every
+    mapping checks the dtype and the shape of its source tensors against the packed parameter before the copy,
+    whatever the source (local export, Hub download or in-memory state).
     """
     experts = f"{hf}.mlp.experts.*"
     fc1 = f"{layer}.mlp.experts.linear_fc1"
     fc2 = f"{layer}.mlp.experts.linear_fc2"
     return [
-        GatedMLPMapping(
+        NVFP4PackedGatedMLPMapping(
             megatron_param=f"{fc1}.weight_packed*",
             gate=f"{experts}.gate_proj.weight",
             up=f"{experts}.up_proj.weight",
         ),
-        GatedMLPMapping(
+        NVFP4PackedGatedMLPMapping(
             megatron_param=f"{fc1}.weight_block_scale*",
             gate=f"{experts}.gate_proj.weight_scale",
             up=f"{experts}.up_proj.weight_scale",
@@ -683,8 +687,10 @@ def _nvfp4_expert_mappings(layer: str, hf: str) -> list:
             megatron_param=f"{fc1}.weight_global_scale*",
             hf_param={"gate": f"{experts}.gate_proj.weight_scale_2", "up": f"{experts}.up_proj.weight_scale_2"},
         ),
-        AutoMapping(megatron_param=f"{fc2}.weight_packed*", hf_param=f"{experts}.down_proj.weight"),
-        AutoMapping(megatron_param=f"{fc2}.weight_block_scale*", hf_param=f"{experts}.down_proj.weight_scale"),
+        NVFP4PackedExpertMapping(megatron_param=f"{fc2}.weight_packed*", hf_param=f"{experts}.down_proj.weight"),
+        NVFP4PackedExpertMapping(
+            megatron_param=f"{fc2}.weight_block_scale*", hf_param=f"{experts}.down_proj.weight_scale"
+        ),
         NVFP4GlobalScaleMapping(
             megatron_param=f"{fc2}.weight_global_scale*",
             hf_param={"down": f"{experts}.down_proj.weight_scale_2"},

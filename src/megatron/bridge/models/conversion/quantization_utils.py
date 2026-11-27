@@ -976,3 +976,32 @@ def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str) -> None:
             )
         if math.prod(tensor_scale) != 1:
             raise ValueError(f"{name}: weight_scale_2 must be a scalar, found shape {tensor_scale}")
+    # One geometry for every routed expert: equal gate and up projections (they are fused row-wise), a down
+    # projection that inverts them, and the same shapes in every expert of every layer.
+    experts: dict[str, dict[str, list[int]]] = {}
+    for name, shapes in projections.items():
+        expert, _, projection = name.rpartition(".")
+        experts.setdefault(expert, {})[projection] = shapes["weight"]
+    geometry = None
+    for expert, weights in sorted(experts.items()):
+        missing = [projection for projection in ("gate_proj", "up_proj", "down_proj") if projection not in weights]
+        if missing:
+            raise ValueError(f"{expert}: missing projections {missing} in the checkpoint (ModelOpt NVFP4 layout)")
+        gate, up, down = weights["gate_proj"], weights["up_proj"], weights["down_proj"]
+        if gate != up:
+            raise ValueError(
+                f"{expert}: gate_proj.weight {gate} and up_proj.weight {up} differ; the fused linear_fc1 needs "
+                "equal gate and up projections"
+            )
+        if down != [gate[1] * 2, gate[0] // 2]:
+            raise ValueError(
+                f"{expert}: down_proj.weight {down} does not invert gate_proj.weight {gate} "
+                f"(expected {[gate[1] * 2, gate[0] // 2]}: [hidden, inter / 2] packed codes for [inter, hidden / 2])"
+            )
+        if geometry is None:
+            geometry = (gate, down)
+        elif (gate, down) != geometry:
+            raise ValueError(
+                f"{expert}: projection shapes {gate} / {down} differ from {geometry[0]} / {geometry[1]} of the first "
+                "expert; all routed experts share one geometry"
+            )

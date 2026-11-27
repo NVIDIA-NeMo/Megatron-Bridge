@@ -10,7 +10,11 @@ from torch import nn
 
 from megatron.bridge.models.beam.beam_bridge import BeamBridge, _nvfp4_expert_mappings, keeps_experts_packed
 from megatron.bridge.models.beam.beam_config import BeamTransformerConfig
-from megatron.bridge.models.beam.beam_mappings import NVFP4GlobalScaleMapping
+from megatron.bridge.models.beam.beam_mappings import (
+    NVFP4GlobalScaleMapping,
+    NVFP4PackedExpertMapping,
+    NVFP4PackedGatedMLPMapping,
+)
 from megatron.bridge.models.beam.modeling_beam import (
     BEAM_FEATURE_FIELDS,
     beam_hybrid_stack_spec,
@@ -152,16 +156,18 @@ class TestMappings:
         hf = "model.layers.1.mlp.experts.5"
 
         codes = registry.megatron_to_hf_lookup(f"{fc1}.weight_packed5")
-        assert isinstance(codes, GatedMLPMapping)
+        assert isinstance(codes, NVFP4PackedGatedMLPMapping) and isinstance(codes, GatedMLPMapping)
         assert codes.hf_param == {"gate": f"{hf}.gate_proj.weight", "up": f"{hf}.up_proj.weight"}
         scales = registry.megatron_to_hf_lookup(f"{fc1}.weight_block_scale5")
-        assert isinstance(scales, GatedMLPMapping)
+        assert isinstance(scales, NVFP4PackedGatedMLPMapping)
         assert scales.hf_param == {"gate": f"{hf}.gate_proj.weight_scale", "up": f"{hf}.up_proj.weight_scale"}
         rows = registry.megatron_to_hf_lookup(f"{fc1}.weight_global_scale5")
         assert isinstance(rows, NVFP4GlobalScaleMapping) and rows.is_expert
         assert rows.hf_param == {"gate": f"{hf}.gate_proj.weight_scale_2", "up": f"{hf}.up_proj.weight_scale_2"}
 
+        assert isinstance(registry.megatron_to_hf_lookup(f"{fc2}.weight_packed5"), NVFP4PackedExpertMapping)
         assert isinstance(registry.megatron_to_hf_lookup(f"{fc2}.weight_packed5"), AutoMapping)
+        assert isinstance(registry.megatron_to_hf_lookup(f"{fc2}.weight_block_scale5"), NVFP4PackedExpertMapping)
         assert registry.megatron_to_hf_lookup(f"{fc2}.weight_packed5").hf_param == f"{hf}.down_proj.weight"
         assert registry.megatron_to_hf_lookup(f"{fc2}.weight_block_scale5").hf_param == f"{hf}.down_proj.weight_scale"
         down = registry.megatron_to_hf_lookup(f"{fc2}.weight_global_scale5")
@@ -480,6 +486,154 @@ class TestRefusals:
             model.config = SimpleNamespace(expert_weight_format="nvfp4")
             bridge.build_conversion_tasks(SimpleNamespace(model_name_or_path=str(tmp_path / "export")), [model])
             assert bridge._validated_nvfp4_sources == {str(tmp_path / "export")}
+
+
+def _packed_expert_model(num_experts=2):
+    """``decoder.layers.3.mlp.experts.linear_fc{1,2}`` (Beam's first MoE layer) with packed experts and a Beam config."""
+    from tests.unit_tests.models.common.test_nvfp4_grouped_linear import _config, _fc1, _fc2
+
+    config = _config(num_moe_experts=num_experts)
+    experts = nn.Module()
+    experts.linear_fc1 = _fc1(config, num_experts)
+    experts.linear_fc2 = _fc2(config, num_experts)
+    mlp = nn.Module()
+    mlp.experts = experts
+    layer = nn.Module()
+    layer.mlp = mlp
+    model = nn.Module()
+    model.decoder = nn.Module()
+    model.decoder.layers = nn.ModuleDict({"3": layer})
+    model.config = SimpleNamespace(
+        expert_weight_format="nvfp4",
+        num_moe_experts=num_experts,
+        pipeline_model_parallel_size=1,
+        share_embeddings_and_output_weights=False,
+    )
+    return model
+
+
+def _modelopt_expert_state(num_experts=2, hf_layer=1):
+    """ModelOpt NVFP4 tensors of ``num_experts`` routed experts of one HF layer, from random bf16 weights."""
+    from megatron.bridge.models.conversion.quantization_utils import quantize_nvfp4_modelopt
+    from tests.unit_tests.models.common.test_nvfp4_grouped_linear import HIDDEN, INTER
+
+    torch.manual_seed(1)
+    state = {}
+    for expert in range(num_experts):
+        for projection, (out_dim, in_dim) in (
+            ("gate_proj", (INTER, HIDDEN)),
+            ("up_proj", (INTER, HIDDEN)),
+            ("down_proj", (HIDDEN, INTER)),
+        ):
+            prefix = f"model.layers.{hf_layer}.mlp.experts.{expert}.{projection}"
+            packed, scale, scale_2 = quantize_nvfp4_modelopt(torch.randn(out_dim, in_dim))
+            state[f"{prefix}.weight"] = packed
+            state[f"{prefix}.weight_scale"] = scale
+            state[f"{prefix}.weight_scale_2"] = scale_2
+    return state
+
+
+def _in_memory_source(state, model_name_or_path="org/model"):
+    """An HF source with a Hub-style id whose tensors live in memory (never a local directory)."""
+    from transformers import PretrainedConfig
+
+    from megatron.bridge.models.hf_pretrained.state import StateDict
+
+    config = PretrainedConfig()
+    config.update(dict(BEAM_CFG))
+    return SimpleNamespace(model_name_or_path=model_name_or_path, state=StateDict(dict(state)), config=config)
+
+
+class TestImportValidation:
+    def test_beam_nvfp4_import_rejects_wrong_dtype_and_asymmetric_gate_up(self, single_rank_parallel_state, tmp_path):
+        """Every expert tensor is checked for dtype and shape before fusion or conversion, for every source type."""
+        from tests.unit_tests.models.common.test_nvfp4_grouped_linear import HIDDEN, INTER
+        from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
+
+        hf = "model.layers.1.mlp.experts"
+        state = _modelopt_expert_state()
+        bridge = BeamBridge()
+
+        # 1. A Hub-style in-memory source loads bit for bit when every tensor has the ModelOpt dtype and shape.
+        model = _packed_expert_model()
+        bridge.load_weights_hf_to_megatron(_in_memory_source(state), [model])
+        experts = model.decoder.layers["3"].mlp.experts
+        for expert in range(2):
+            fused = torch.cat([state[f"{hf}.{expert}.gate_proj.weight"], state[f"{hf}.{expert}.up_proj.weight"]])
+            assert torch.equal(getattr(experts.linear_fc1, f"weight_packed{expert}"), fused)
+            assert torch.equal(
+                getattr(experts.linear_fc2, f"weight_packed{expert}"), state[f"{hf}.{expert}.down_proj.weight"]
+            )
+            assert torch.equal(
+                getattr(experts.linear_fc1, f"weight_global_scale{expert}"),
+                torch.cat(
+                    [
+                        state[f"{hf}.{expert}.gate_proj.weight_scale_2"].expand(INTER),
+                        state[f"{hf}.{expert}.up_proj.weight_scale_2"].expand(INTER),
+                    ]
+                ),
+            )
+
+        # 2. The same source with fp32 codes: previously 1.75 landed as the byte 1; now the import refuses.
+        model = _packed_expert_model()
+        before = experts_before = getattr(model.decoder.layers["3"].mlp.experts.linear_fc1, "weight_packed0").clone()
+        fp32_codes = {**state, f"{hf}.0.gate_proj.weight": torch.full((INTER, HIDDEN // 2), 1.75)}
+        with pytest.raises(ValueError, match=r"gate_proj.weight: expected a torch.uint8 tensor.*found torch.float32"):
+            bridge.load_weights_hf_to_megatron(_in_memory_source(fp32_codes), [model])
+        assert torch.equal(getattr(model.decoder.layers["3"].mlp.experts.linear_fc1, "weight_packed0"), before)
+        del experts_before
+
+        # 3. 47 gate rows and 49 up rows still make a 96-row fused tensor; the per-projection shape check refuses.
+        gate_47 = state[f"{hf}.0.gate_proj.weight"][:-1]
+        up_49 = torch.cat([state[f"{hf}.0.up_proj.weight"], state[f"{hf}.0.up_proj.weight"][:1]])
+        assert gate_47.shape[0] + up_49.shape[0] == 2 * INTER
+        asymmetric = {**state, f"{hf}.0.gate_proj.weight": gate_47, f"{hf}.0.up_proj.weight": up_49}
+        with pytest.raises(ValueError, match=rf"gate_proj.weight: expected shape \({INTER}, {HIDDEN // 2}\)"):
+            bridge.load_weights_hf_to_megatron(_in_memory_source(asymmetric), [_packed_expert_model()])
+
+        # 4. Per mapping: block scales, down projections and per-tensor scales are checked the same way.
+        bridge.hf_config = _in_memory_source(state).config
+        registry = bridge.mapping_registry()
+        fc1 = "decoder.layers.3.mlp.experts.linear_fc1"
+        fc2 = "decoder.layers.3.mlp.experts.linear_fc2"
+        experts = _packed_expert_model().decoder.layers["3"].mlp.experts
+        scales = registry.megatron_to_hf_lookup(f"{fc1}.weight_block_scale0")
+        good = {"gate": state[f"{hf}.0.gate_proj.weight_scale"], "up": state[f"{hf}.0.up_proj.weight_scale"]}
+        assert scales.hf_to_megatron(good, experts.linear_fc1).dtype == FP8
+        with pytest.raises(ValueError, match="expected a torch.float8_e4m3fn tensor"):
+            scales.hf_to_megatron({**good, "up": good["up"].to(torch.bfloat16)}, experts.linear_fc1)
+        down = registry.megatron_to_hf_lookup(f"{fc2}.weight_packed0")
+        codes = state[f"{hf}.0.down_proj.weight"]
+        assert torch.equal(down.hf_to_megatron(codes, experts.linear_fc2), codes)
+        assert torch.equal(down.hf_to_megatron(codes.view(torch.int8), experts.linear_fc2), codes)  # I8 exports
+        with pytest.raises(ValueError, match=rf"expected shape \({HIDDEN}, {INTER // 2}\)"):
+            down.hf_to_megatron(codes.t().contiguous(), experts.linear_fc2)  # a transposed layout is not guessed
+        with pytest.raises(ValueError, match="expected a torch.uint8 tensor"):
+            down.hf_to_megatron(codes.to(torch.float32), experts.linear_fc2)
+        rows = registry.megatron_to_hf_lookup(f"{fc1}.weight_global_scale0")
+        with pytest.raises(ValueError, match="expected the float32 per-tensor scale"):
+            rows.hf_to_megatron(
+                {"gate": state[f"{hf}.0.gate_proj.weight_scale_2"].to(torch.bfloat16), "up": torch.tensor(1.0)},
+                experts.linear_fc1,
+            )
+
+        # 5. A local export with the same asymmetry is refused by the header validation before any tensor loads.
+        from megatron.bridge.models.conversion.quantization_utils import quantize_nvfp4_modelopt
+
+        packed_47, scale_47, _ = quantize_nvfp4_modelopt(torch.randn(INTER - 1, HIDDEN))
+        packed_49, scale_49, _ = quantize_nvfp4_modelopt(torch.randn(INTER + 1, HIDDEN))
+        export = write_nvfp4_export(
+            tmp_path / "asymmetric",
+            tensors={
+                "model.layers.0.mlp.experts.0.gate_proj.weight": packed_47,
+                "model.layers.0.mlp.experts.0.gate_proj.weight_scale": scale_47,
+                "model.layers.0.mlp.experts.0.up_proj.weight": packed_49,
+                "model.layers.0.mlp.experts.0.up_proj.weight_scale": scale_49,
+            },
+        )
+        assert export["model.layers.0.mlp.experts.0.gate_proj.weight"].shape[0] == INTER - 1
+        with pytest.raises(ValueError, match="gate_proj.weight .* and up_proj.weight .* differ"):
+            bridge.build_conversion_tasks(SimpleNamespace(model_name_or_path=str(tmp_path / "asymmetric")), [model])
 
 
 class TestTrainingConfig:
