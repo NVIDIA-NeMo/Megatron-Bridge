@@ -715,6 +715,33 @@ class TestTrainingConfig:
         with pytest.raises(ValueError, match=match):
             ConfigContainer._validate_packed_expert_config(self._cfg(tmp_path, **override))
 
+    def test_replica_warning_follows_the_expert_grid(self, tmp_path, monkeypatch):
+        """Replicas come from the expert grid (ETP x EP x PP), not from the dense data-parallel size."""
+        import megatron.bridge.training.config as config_module
+
+        warnings_seen: list[str] = []
+        monkeypatch.setattr(config_module, "warn_rank_0", warnings_seen.append)
+
+        def check(world_size, **layout):
+            warnings_seen.clear()
+            monkeypatch.setattr(config_module, "get_world_size_safe", lambda: world_size)
+            overrides = {f"model.transformer.{name}": value for name, value in layout.items()}
+            ConfigContainer._validate_packed_expert_config(self._cfg(tmp_path, **overrides))
+            return warnings_seen
+
+        # 16 ranks, TP2, EP8, ETP1, PP1: the dense DP size equals EP, yet every expert has two replicas.
+        assert len(check(16, tensor_model_parallel_size=2, expert_model_parallel_size=8)) == 1
+        assert "replicated on 2 expert-data-parallel ranks" in warnings_seen[0]
+        assert "expert_model_parallel_size=8" in warnings_seen[0]
+        # EP spanning the ranks of each pipeline stage: no replica.
+        assert check(8, expert_model_parallel_size=8) == []
+        assert check(32, expert_model_parallel_size=32) == []
+        assert check(32, expert_model_parallel_size=16, pipeline_model_parallel_size=2) == []
+        # Pipeline stages count once: 32 ranks, EP8, PP2 leave two replicas.
+        assert "replicated on 2" in check(32, expert_model_parallel_size=8, pipeline_model_parallel_size=2)[0]
+        # A world size the expert grid does not divide is left to Megatron-Core's own check.
+        assert check(12, expert_model_parallel_size=8) == []
+
     def test_megatron_checkpoint_as_base_is_rejected(self, tmp_path):
         megatron_dir = tmp_path / "iter_0000010"
         megatron_dir.mkdir()

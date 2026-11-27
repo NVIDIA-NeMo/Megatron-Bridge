@@ -2080,22 +2080,22 @@ class ConfigContainer(Container):
                 "checkpoint.pretrained_checkpoint must be that HuggingFace directory (Megatron-native checkpoints "
                 f"of the packed base are not supported), got {pretrained!r}."
             )
+        # Megatron-Core lays the experts out on their own grid (ETP x EP x PP); the ranks left over are the
+        # expert-data-parallel replicas of every packed expert, whatever the dense TP/CP layout.
         world_size = get_world_size_safe()
-        model_parallel = (
-            (transformer.tensor_model_parallel_size or 1)
-            * (transformer.pipeline_model_parallel_size or 1)
-            * (transformer.context_parallel_size or 1)
-        )
-        if world_size % model_parallel == 0:
-            data_parallel = world_size // model_parallel
-            expert_parallel = transformer.expert_model_parallel_size or 1
-            if expert_parallel < data_parallel:
-                warn_rank_0(
-                    f"{prefix}: expert_model_parallel_size={expert_parallel} is smaller than the data-parallel size "
-                    f"{data_parallel}, so every expert-data-parallel rank holds a replica of its packed experts "
-                    f"({data_parallel // expert_parallel} replicas per expert). Raise expert_model_parallel_size "
-                    "to spread the packed experts over more GPUs."
-                )
+        expert_parallel = transformer.expert_model_parallel_size or 1
+        expert_tensor_parallel = transformer.expert_tensor_parallel_size or 1
+        pipeline_parallel = transformer.pipeline_model_parallel_size or 1
+        expert_grid = expert_tensor_parallel * expert_parallel * pipeline_parallel
+        if world_size % expert_grid == 0 and world_size // expert_grid > 1:
+            replicas = world_size // expert_grid
+            warn_rank_0(
+                f"{prefix}: with {world_size} ranks, expert_model_parallel_size={expert_parallel}, "
+                f"expert_tensor_parallel_size={expert_tensor_parallel} and "
+                f"pipeline_model_parallel_size={pipeline_parallel}, every packed expert is replicated on {replicas} "
+                "expert-data-parallel ranks. Raise expert_model_parallel_size to spread the packed experts over "
+                "more GPUs."
+            )
 
     def _validate_cp_comm_type(self) -> None:
         """Validate cp_comm_type and hierarchical_context_parallel_sizes consistency."""
