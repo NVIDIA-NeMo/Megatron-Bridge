@@ -419,17 +419,23 @@ class BeamBridge(MegatronModelBridge):
 
     @staticmethod
     def _source_holds_nvfp4_experts(hf_pretrained: Any) -> bool:
-        """Return whether the HF source carries ModelOpt NVFP4 expert tensors (a local export or any state source)."""
+        """Return whether the HF source carries ModelOpt NVFP4 expert tensors.
+
+        A local directory is judged by its quantization metadata; any other source (a Hub id, an in-memory state)
+        by its tensor names. A source without listable tensors (a configuration-only directory used to export
+        a randomly initialized model) holds no experts.
+        """
         source = getattr(hf_pretrained, "model_name_or_path", None)
-        if source is not None and os.path.isdir(str(source)) and quantization_utils.is_nvfp4_export(str(source)):
-            return True
+        if source is not None and os.path.isdir(str(source)):
+            return quantization_utils.is_nvfp4_export(str(source))
         state_source = getattr(getattr(hf_pretrained, "state", None), "source", None)
         if state_source is None:
             return False
-        return any(
-            quantization_utils.is_nvfp4_expert_tensor_name(key, suffix="weight_scale_2")
-            for key in state_source.get_all_keys()
-        )
+        try:
+            keys = state_source.get_all_keys()
+        except FileNotFoundError:
+            return False
+        return any(quantization_utils.is_nvfp4_expert_tensor_name(key, suffix="weight_scale_2") for key in keys)
 
     def build_conversion_tasks(
         self,
