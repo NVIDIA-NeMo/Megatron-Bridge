@@ -200,10 +200,11 @@ which fits a rank-128 per-expert LoRA on one 8xH200 node
 
 Constraints of this version:
 
-- A PEFT run with plain DDP (no Megatron-FSDP, no Torch FSDP2), `moe_grouped_gemm=True`,
+- A LoRA run with plain DDP (no Megatron-FSDP, no Torch FSDP2), `moe_grouped_gemm=True`,
   `expert_tensor_parallel_size=1`, bf16 mixed precision without an fp8/fp4 recipe, and without
-  the TE op fuser, grouped tensors or virtual expert slots. Every Megatron-Core token dispatcher
-  works; the packed linears take the expert token counts as given.
+  the TE op fuser, grouped tensors, GLU interleaving or virtual expert slots. DoRA is refused:
+  its magnitude is initialized from the base weight, which packed experts do not hold. Every
+  Megatron-Core token dispatcher works; the packed linears take the expert token counts as given.
 - `pretrained_checkpoint` must be the HF directory of the export; its quantization metadata and
   the safetensors headers of every routed-expert projection are validated before the import. A
   bf16 checkpoint is refused, and so is quantize-on-load.

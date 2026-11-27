@@ -507,6 +507,11 @@ def _packed_expert_linear_parallel_mode(module: nn.Module) -> str | None:
     return None
 
 
+def is_packed_expert_linear(module: nn.Module) -> bool:
+    """Return whether ``module`` is a packed NVFP4 grouped expert linear (codes and scales instead of a weight)."""
+    return _packed_expert_linear_parallel_mode(module) is not None
+
+
 def adapter_params_dtype(module: nn.Module) -> torch.dtype:
     """Return the dtype a LoRA adapter on ``module`` trains in.
 

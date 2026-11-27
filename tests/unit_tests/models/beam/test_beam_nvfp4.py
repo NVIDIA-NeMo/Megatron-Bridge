@@ -27,6 +27,7 @@ from megatron.bridge.models.common.nvfp4_grouped_linear import (
 )
 from megatron.bridge.models.conversion.model_bridge import _megatron_local_name_to_global
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping
+from megatron.bridge.peft.dora import DoRA
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 from tests.unit_tests.models.beam.test_beam_bridge import BEAM_CFG
@@ -701,6 +702,7 @@ class TestTrainingConfig:
         "override,match",
         [
             ({"peft": None}, "requires a PEFT config"),
+            ({"peft": DoRA()}, "does not support DoRA"),
             ({"ddp.use_megatron_fsdp": True}, "plain DDP"),
             ({"dist.use_torch_fsdp2": True}, "plain DDP"),
             ({"model.transformer.expert_tensor_parallel_size": 2}, "expert_tensor_parallel_size=1"),

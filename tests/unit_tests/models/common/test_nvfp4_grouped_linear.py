@@ -311,6 +311,18 @@ class _ExpertModel(nn.Module):
         self.decoder.layers = nn.ModuleList([layer])
 
 
+def test_dora_refuses_packed_experts():
+    """DoRA reads ``to_wrap.weight`` for its magnitude; packed experts hold codes and scales instead."""
+    from megatron.bridge.peft.dora import DoRA
+    from megatron.bridge.peft.utils import is_packed_expert_linear
+
+    model = _ExpertModel(_config())
+    assert is_packed_expert_linear(model.decoder.layers[0].mlp.experts.linear_fc1)
+    assert not is_packed_expert_linear(nn.Linear(2, 2))
+    with pytest.raises(NotImplementedError, match="DoRA cannot wrap .*linear_fc1"):
+        DoRA(target_modules=["linear_fc1", "linear_fc2"], dim=4, alpha=8)(model, training=True)
+
+
 @pytest.mark.parametrize("params_dtype", [torch.float32, torch.bfloat16])
 def test_lora_wraps_packed_experts_with_per_expert_adapters(params_dtype):
     from megatron.bridge.peft.lora import LoRA

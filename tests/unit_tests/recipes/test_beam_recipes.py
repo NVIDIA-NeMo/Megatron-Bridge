@@ -323,6 +323,19 @@ def test_nvfp4_peft_recipe_keeps_the_experts_packed_on_one_node() -> None:
     assert getattr(recipes_package, NVFP4_PEFT.__name__) is NVFP4_PEFT
 
 
+def test_nvfp4_recipes_refuse_dora_on_packed_experts() -> None:
+    """DoRA initializes its magnitude from the base weight, which packed experts do not hold."""
+    for scheme in ("dora", DoRA(dim=4, alpha=8)):
+        with pytest.raises(ValueError, match="DoRA is not supported on packed NVFP4 experts"):
+            NVFP4_PEFT(peft_scheme=scheme)
+        with pytest.raises(ValueError, match="DoRA is not supported on packed NVFP4 experts"):
+            NVFP4_PEFT_4NODE(peft_scheme=scheme)
+    control = NVFP4_PEFT_4NODE(peft_scheme="dora", expert_weight_format="bf16")
+    assert isinstance(control.peft, DoRA) and (control.peft.dim, control.peft.alpha) == (128, 256)
+    custom = LoRA(dim=4, alpha=8, target_modules=["linear_proj"])
+    assert NVFP4_PEFT(peft_scheme=custom).peft is custom
+
+
 def test_beam_nvfp4_recipe_effective_adapter_weight_decay() -> None:
     """The scheduler, not optimizer.weight_decay, sets the live weight decay: both endpoints must be zero."""
     from megatron.bridge.training.optim import _get_scheduler

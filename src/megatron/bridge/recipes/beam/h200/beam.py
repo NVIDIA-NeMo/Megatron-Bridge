@@ -31,6 +31,7 @@ from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.bridge.models.common import ModelConfig
 from megatron.bridge.models.conversion.quantization_utils import is_nvfp4_export
 from megatron.bridge.peft.base import PEFT
+from megatron.bridge.peft.dora import DoRA
 from megatron.bridge.recipes.common import _peft_common, _pretrain_common, _sft_common
 from megatron.bridge.recipes.utils.dataset_utils import default_peft_config, default_tulu3_config
 from megatron.bridge.recipes.utils.environment_utils import COMMON_RECIPE_ENV_VARS
@@ -311,6 +312,11 @@ def _beam_nvfp4_lora_config(
     _set_beam_tokenizer(cfg, hf_path)
 
     peft_cfg = default_peft_config(peft_scheme)
+    if expert_weight_format == "nvfp4" and isinstance(peft_cfg, DoRA):
+        raise ValueError(
+            "DoRA is not supported on packed NVFP4 experts (its magnitude is initialized from the base weight, "
+            "which packed experts do not hold); use peft_scheme='lora' or expert_weight_format='bf16'."
+        )
     if isinstance(peft_scheme, str) and peft_scheme.lower() in ["lora", "dora"]:
         peft_cfg.dim = 128
         peft_cfg.alpha = 256
@@ -391,7 +397,8 @@ def beam_peft_8gpu_h200_nvfp4_config(
             Hub, downloaded): the pretrained checkpoint and the tokenizer source. Required to train; without it the
             model config comes from the pinned bf16 Hub revision (the same architecture) and
             ``checkpoint.pretrained_checkpoint`` stays unset, so setup stops until it is given.
-        peft_scheme: PEFT scheme - 'lora', 'dora', or a PEFT instance. Default: 'lora'.
+        peft_scheme: PEFT scheme - 'lora' or a PEFT instance. Default: 'lora'. DoRA is refused: its magnitude is
+            initialized from the base weight, which packed experts do not hold.
 
     Returns:
         ConfigContainer for Beam parameter-efficient fine-tuning on NVFP4-resident experts.
@@ -417,7 +424,7 @@ def beam_peft_32gpu_h200_nvfp4_config(
         hf_path: Local directory of the checkpoint matching ``expert_weight_format``: the experts-only NVFP4 export
             for ``"nvfp4"``, the bf16 checkpoint for ``"bf16"``; a mismatch is refused. Required to train, as in
             :func:`beam_peft_8gpu_h200_nvfp4_config`.
-        peft_scheme: PEFT scheme - 'lora', 'dora', or a PEFT instance. Default: 'lora'.
+        peft_scheme: PEFT scheme - 'lora' or a PEFT instance. Default: 'lora'. 'dora' only with bf16 experts.
         expert_weight_format: ``"nvfp4"`` for the packed experts or ``"bf16"`` for the control arm on bf16 experts.
 
     Returns:

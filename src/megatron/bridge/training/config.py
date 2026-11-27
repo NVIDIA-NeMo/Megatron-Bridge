@@ -2056,6 +2056,13 @@ class ConfigContainer(Container):
             raise ValueError(
                 f"{prefix} keeps the routed experts frozen and packed; it requires a PEFT config (cfg.peft)."
             )
+        from megatron.bridge.peft.dora import DoRA
+
+        if isinstance(self.peft, DoRA):
+            raise ValueError(
+                f"{prefix} does not support DoRA: its magnitude is initialized from the base weight, which packed "
+                "experts do not hold. Use LoRA."
+            )
         if self.ddp.use_megatron_fsdp or self.dist.use_torch_fsdp2:
             raise ValueError(f"{prefix} supports plain DDP only (no Megatron-FSDP, no Torch FSDP2).")
         if (transformer.expert_tensor_parallel_size or 1) != 1:
