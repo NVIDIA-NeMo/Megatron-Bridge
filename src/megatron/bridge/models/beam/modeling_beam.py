@@ -152,6 +152,10 @@ def validate_expert_weight_format(config) -> None:
         raise ValueError("expert_weight_format='nvfp4' does not support moe_latent_size.")
     if getattr(config, "moe_single_grouped_weight", False):
         raise ValueError("expert_weight_format='nvfp4' does not support moe_single_grouped_weight.")
+    if getattr(config, "moe_mlp_glu_interleave_size", None) is not None:
+        # The importer stores all gate rows before all up rows; Megatron-Core would reorder an interleaved
+        # fc1 output, which the packed codes, block scales and per-row scales do not follow.
+        raise ValueError("expert_weight_format='nvfp4' does not support moe_mlp_glu_interleave_size.")
     offload_modules = getattr(config, "offload_modules", None) or ()
     if getattr(config, "fine_grained_activation_offloading", False) and (
         "expert_fc1" in offload_modules or "fused_group_mlp" in offload_modules
