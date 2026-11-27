@@ -391,6 +391,7 @@ class TestRefusals:
     def test_beam_bf16_grouped_modelopt_export(self, single_rank_parallel_state):
         """Ordinary bf16 Beam experts export through AutoBridge's grouped ModelOpt path (no custom streamer)."""
         mtq = pytest.importorskip("modelopt.torch.quantization")
+        pytest.importorskip("modelopt.torch.export.quantized_weight_export")  # what the export plan captures
         try:
             import modelopt.torch.quantization.plugins.megatron  # noqa: F401  (calibration imports it)
         except Exception as error:  # a Transformer Engine stub without nn.Module classes
