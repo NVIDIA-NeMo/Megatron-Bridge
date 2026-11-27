@@ -300,6 +300,8 @@ def test_nvfp4_peft_recipe_keeps_the_experts_packed_on_one_node() -> None:
     assert (cfg.optimizer.lr, cfg.scheduler.lr_warmup_iters, cfg.scheduler.lr_decay_style) == (1e-4, 0, "constant")
     assert cfg.optimizer.main_params_dtype == cfg.optimizer.exp_avg_dtype == torch.float32
     assert cfg.optimizer.use_distributed_optimizer is True and cfg.ddp.use_distributed_optimizer is True
+    # Rank 0 packs the dataset while the other ranks wait: longer than the 10-minute default collective timeout.
+    assert cfg.dist.distributed_timeout_minutes == beam_recipes.NVFP4_LORA_DISTRIBUTED_TIMEOUT_MINUTES == 120
 
     # The packed-expert layer spec is what the builder will construct.
     cfg.model.finalize()
@@ -396,5 +398,6 @@ def test_nvfp4_four_node_recipe_mirrors_the_pr_arms(arm) -> None:
     assert (cfg.dataset.seed, cfg.rng.seed) == (42, 42)
     assert (cfg.peft.dim, cfg.peft.alpha, cfg.peft.share_expert_adapters) == (128, 256, False)
     assert (cfg.optimizer.lr, cfg.scheduler.lr_decay_style) == (1e-4, "constant")
+    assert cfg.dist.distributed_timeout_minutes == 120
     with pytest.raises(ValueError, match="nvfp4"):
         NVFP4_PEFT_4NODE(hf_path="/checkpoints/beam", expert_weight_format="mxfp4")

@@ -270,6 +270,9 @@ def beam_peft_16gpu_h200_bf16_config(
 # Automodel PR 4657 Tulu-3 selection: 100k training samples, the next 2,048 for validation, shuffle seed 42.
 NVFP4_LORA_TULU3_TRAIN_SPLIT = "train[:100000]"
 NVFP4_LORA_TULU3_VALIDATION_SPLIT = "train[100000:102048]"
+# Rank 0 packs the 100k-sample Tulu 3 slice while every other rank waits at the dataset barrier, which on a cold
+# cache takes longer than the 10-minute default collective timeout (the Automodel recipe sets 120 minutes).
+NVFP4_LORA_DISTRIBUTED_TIMEOUT_MINUTES = 120
 
 
 def _check_expert_checkpoint_format(hf_path: str | None, expert_weight_format: str) -> None:
@@ -354,6 +357,7 @@ def _beam_nvfp4_lora_config(
     cfg.ddp.use_distributed_optimizer = True
     cfg.ddp.grad_reduce_in_fp32 = True
     cfg.ddp.check_for_nan_in_grad = True
+    cfg.dist.distributed_timeout_minutes = NVFP4_LORA_DISTRIBUTED_TIMEOUT_MINUTES
 
     # The local checkpoint is the pretrained base; the Hub id is never a checkpoint path.
     cfg.checkpoint.pretrained_checkpoint = hf_path
