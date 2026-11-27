@@ -102,7 +102,9 @@ class NVFP4GroupedMM(torch.autograd.Function):
     The packed codes and scales are the only tensors kept for backward; the floating-point weight operand is a
     transient of both passes. The weights are stored as ``[E, out, in]``, the natural dequantization output and the
     operand the backward GEMM needs directly (``grad_x = grad_out @ W``); the forward consumes the transposed view.
-    No weight gradient is produced.
+    No weight gradient is produced. A rank whose local experts received no tokens returns empty outputs and input
+    gradients of the right shape without decoding its experts (at Beam EP8 dimensions, the fc1 operand alone would
+    be 1.56 GiB of bf16 per pass).
     """
 
     @staticmethod
@@ -126,18 +128,23 @@ class NVFP4GroupedMM(torch.autograd.Function):
         Returns:
             ``[tokens, out]`` in the activation dtype.
         """
-        weights = _dequantize_experts(packed, block_scales, global_scales, x.dtype)  # [E, out, in]
-        out = _grouped_mm(x.contiguous(), weights.transpose(-2, -1), offs)
         # Frozen parameters, not autograd inputs: stash them on the context instead of save_for_backward.
         ctx.offs = offs
         ctx.packed = packed
         ctx.block_scales = block_scales
         ctx.global_scales = global_scales
-        return out
+        ctx.in_features = packed[0].shape[1] * 2
+        if x.shape[0] == 0:
+            # No token routed to this rank's experts: nothing to decode.
+            return x.new_empty((0, packed[0].shape[0]))
+        weights = _dequantize_experts(packed, block_scales, global_scales, x.dtype)  # [E, out, in]
+        return _grouped_mm(x.contiguous(), weights.transpose(-2, -1), offs)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         """Backpropagate through the activations while keeping the packed base frozen."""
+        if grad_out.shape[0] == 0:
+            return grad_out.new_empty((0, ctx.in_features)), None, None, None, None
         weights = _dequantize_experts(ctx.packed, ctx.block_scales, ctx.global_scales, grad_out.dtype)
         grad_x = _grouped_mm(grad_out.contiguous(), weights, ctx.offs)
         return grad_x, None, None, None, None

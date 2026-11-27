@@ -202,14 +202,28 @@ def test_forward_backward_match_the_dequantized_reference(device):
         fc1(x, [10])
 
 
-def test_no_routed_tokens():
+def test_no_routed_tokens(monkeypatch):
+    """A rank without routed tokens returns empty tensors of the right shape without decoding its experts."""
+    import megatron.bridge.models.common.nvfp4_grouped_linear as module
+
+    decoded = []
+    original = module._dequantize_experts
+    monkeypatch.setattr(
+        module, "_dequantize_experts", lambda *args, **kwargs: decoded.append(1) or original(*args, **kwargs)
+    )
     fc2 = _fc2()
     fc2.pack_weights(_random_weights(fc2))
     x = torch.empty(0, INTER, requires_grad=True)
     out, _ = fc2(x, [0, 0])
-    assert out.shape == (0, HIDDEN)
+    assert out.shape == (0, HIDDEN) and out.dtype == x.dtype
     out.sum().backward()
-    assert x.grad is not None and x.grad.shape == (0, INTER)
+    assert x.grad is not None and x.grad.shape == (0, INTER) and x.grad.dtype == x.dtype
+    assert decoded == []  # neither forward nor backward dequantized an expert
+    # Tokens on one expert still decode once per pass.
+    x = torch.randn(3, INTER, requires_grad=True)
+    out, _ = fc2(x, [3, 0])
+    out.sum().backward()
+    assert decoded == [1, 1]
 
 
 def test_grouped_mm_function_handles_the_expert_tuple_arguments():
