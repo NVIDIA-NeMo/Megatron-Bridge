@@ -776,6 +776,7 @@ def _write_hf_checkpoint(directory, hf_config_dict, state, *, nvfp4: bool):
 def test_end_to_end_packed_experts_on_one_gpu(tmp_path):
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from transformers import AutoConfig
 
     from megatron.bridge.models.beam.beam_builder import BeamModelBuilder
     from megatron.bridge.models.conversion.auto_bridge import AutoBridge
@@ -804,15 +805,15 @@ def test_end_to_end_packed_experts_on_one_gpu(tmp_path):
             return bridge, BeamModelBuilder(cfg).build_model(groups)
 
         # 1. A randomly initialized bf16 Beam provides the full HF state (attention, norms, router, dense MLP, experts).
+        #    The export runs through a configuration-only bridge: a directory without weights has no state to order by.
         config_only = tmp_path / "config_only"
         config_only.mkdir()
         (config_only / "config.json").write_text(__import__("json").dumps(hf_config_dict))
         _, reference = build(config_only, "bf16")
+        config_bridge = AutoBridge.from_hf_config(AutoConfig.from_pretrained(str(config_only)))
         bf16_state = {
             name: tensor.detach().cpu()
-            for name, tensor in AutoBridge.from_hf_pretrained(str(config_only)).export_hf_weights(
-                [reference], show_progress=False
-            )
+            for name, tensor in config_bridge.export_hf_weights([reference], show_progress=False)
         }
         assert any(expert_re.match(name) for name in bf16_state)
 
