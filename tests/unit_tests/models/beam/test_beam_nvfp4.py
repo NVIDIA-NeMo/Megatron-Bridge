@@ -905,6 +905,7 @@ def test_end_to_end_packed_experts_on_one_gpu(tmp_path):
         with pytest.raises(NotImplementedError, match="packed"):
             list(bridge.export_hf_weights([model], show_progress=False))
         with pytest.raises(NotImplementedError, match="packed"):
-            bridge.save_hf_pretrained([model], tmp_path / "merged", show_progress=False)
+            bridge.save_hf_weights([model], tmp_path / "merged", show_progress=False)
+        assert not (tmp_path / "merged").exists() or not any((tmp_path / "merged").iterdir())
     finally:
         teardown()
