@@ -482,3 +482,57 @@ class TestGPTMLAModelConfig:
         assert model_config.original_max_position_embeddings == 4096
         assert model_config.mscale_all_dim == 1.0
         assert model_config.q_lora_rank == 32
+
+
+@pytest.mark.parametrize(
+    ("use_te_activation_func", "use_te_op_fuser", "expected"),
+    [
+        (True, False, True),
+        (False, False, False),
+        # TEFusedMLP builds its own TE activation op and does not accept a TE activation module.
+        (True, True, False),
+    ],
+)
+def test_gpt_builder_te_layer_spec_forwards_use_te_activation_func(
+    use_te_activation_func: bool, use_te_op_fuser: bool, expected: bool
+) -> None:
+    """The builder's TE layer spec must pass use_te_activation_func to the MCore spec builder."""
+    from megatron.bridge.models.gpt import gpt_builder
+
+    transformer = TransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        ffn_hidden_size=256,
+        use_cpu_initialization=True,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        use_te_activation_func=use_te_activation_func,
+        bias_activation_fusion=False,
+        use_transformer_engine_op_fuser=use_te_op_fuser,
+    )
+    config = BridgeGPTModelConfig(
+        transformer=transformer,
+        vocab_size=256,
+        seq_length=128,
+        position_embedding_type="rope",
+    )
+    captured: dict = {}
+
+    def fake_spec(
+        num_experts=None,
+        moe_grouped_gemm=False,
+        qk_layernorm=False,
+        fp8=False,
+        use_te_op_fuser=False,
+        use_te_activation_func=False,
+    ):
+        captured["use_te_op_fuser"] = use_te_op_fuser
+        captured["use_te_activation_func"] = use_te_activation_func
+        return "te_spec"
+
+    with patch.object(gpt_builder, "get_gpt_layer_with_transformer_engine_spec", new=fake_spec):
+        assert gpt_builder.transformer_engine_layer_spec(config) == "te_spec"
+
+    assert captured["use_te_op_fuser"] is use_te_op_fuser
+    assert captured["use_te_activation_func"] is expected
