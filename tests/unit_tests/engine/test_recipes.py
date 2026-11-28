@@ -244,6 +244,12 @@ def test_qwen35_text_recipe_builds_a_builder_backed_config(monkeypatch, tmp_path
     monkeypatch.setattr(qwen35, "AutoBridge", _BuilderOnlyBridge)
     recipe = qwen35.qwen35_text_35b_a3b_rl_16gpu_gb200_bf16(hf_path=str(tmp_path), seq_length=4096)
     _assert_35b_a3b_execution_settings(recipe.model, 4096)
+    # The MTP head is detached by default, with its loss left as a sum for the engine to divide.
+    assert recipe.model.mtp_detach_heads and recipe.model.mtp_normalize_loss_by_main_tokens
+    coupled = qwen35.qwen35_text_35b_a3b_rl_16gpu_gb200_bf16(
+        hf_path=str(tmp_path), seq_length=4096, mtp_detach_heads=False
+    )
+    assert not coupled.model.mtp_detach_heads and not coupled.model.mtp_normalize_loss_by_main_tokens
     assert not is_multimodal(recipe)
     assert not uses_mrope(recipe.model)
     # TrainingEngine.from_recipe deep-copies the recipe; the copy must keep the outer config.

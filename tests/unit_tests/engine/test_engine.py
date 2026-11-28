@@ -94,6 +94,9 @@ def test_check_supported_accepts_detached_mtp():
     recipe = _recipe_like()
     recipe.model.mtp_detach_heads = True
     recipe.model.mtp_num_layers = 1
+    with pytest.raises(ValueError, match="mtp_normalize_loss_by_main_tokens"):
+        check_supported(recipe)
+    recipe.model.mtp_normalize_loss_by_main_tokens = True
     check_supported(recipe)
 
 
@@ -362,8 +365,12 @@ def test_postprocess_forward_backward_keeps_large_token_counts_exact(monkeypatch
     metrics = {"b": torch.tensor(2.0), "a": torch.tensor(1.0)}
     out = engine.postprocess_forward_backward(foreign, torch.tensor(1.5), torch.tensor(4), metrics)
     assert out.metrics == {"a": 1.0, "b": 2.0} and out.num_loss_tokens == 4
+    # A coupled MTP head gets its count too.
+    engine._recipe.model = SimpleNamespace(mtp_num_layers=1, mtp_detach_heads=False)
+    out = engine.postprocess_forward_backward(foreign, torch.tensor(1.5), torch.tensor(4), metrics)
+    assert out.num_mtp_tokens == 4 and out.metrics == {"a": 1.0, "b": 2.0}
     assert out.num_samples is None
-    assert reduced == [torch.float64, torch.float64]
+    assert reduced == [torch.float64] * 3  # one float64 collective per call
 
 
 def test_local_sample_count_reads_the_default_mapping_only():
@@ -438,6 +445,58 @@ def test_unnormalized_step_with_aux_losses_warns_once_and_proceeds(monkeypatch, 
             engine.optim_step(AdamParams(1e-5))
     assert scales == [None, None]  # nothing normalized by the engine
     assert sum("mtp_grad_scale_func" in record.message for record in caplog.records) == 1
+
+
+def test_a_detached_mtp_head_is_divided_by_its_own_token_count(monkeypatch):
+    engine = _unbuilt_engine()
+    engine._recipe = SimpleNamespace(
+        model=SimpleNamespace(mtp_num_layers=1, mtp_detach_heads=True),
+        ddp=SimpleNamespace(overlap_grad_reduce=False),
+        mtp_target_scope="all_valid",
+    )
+    engine._runtime.pg_collection = SimpleNamespace(dp_cp=None, dp=None)
+    engine._model = []
+    engine._optimizer = SimpleNamespace(grad_norms_by_group={"mtp": 0.5})
+    engine._window = AccumulationWindow()
+    engine._warned_unscaled_aux = False
+    engine._finalize_model_grads_func = None
+    engine._step = 0
+    padded = _prepared(mapping=object())
+    padded.padding_mask[0, 3] = True
+    engine.preprocess = lambda data, training: [_prepared(mapping=object()), padded]
+    engine.check_microbatches = lambda microbatches: None
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: None)
+    monkeypatch.setattr(
+        "megatron.bridge.engine.engine.run_forward_backward",
+        lambda model, mbs, loss_method, **kwargs: (torch.tensor(6.0), torch.tensor(3), {"m": torch.tensor(2.0)}),
+    )
+    out = engine.forward_backward(_datums())
+    # Every non-padded position, not the 3 primary ones; the metric keeps its own slot.
+    assert out.num_mtp_tokens == 7 and out.metrics == {"m": 2.0}
+    assert engine._window.num_mtp_tokens == 7
+
+    head_factors = []
+    monkeypatch.setattr(
+        "megatron.bridge.engine.engine.scale_gradient_group",
+        lambda model, group, factor: head_factors.append((group, factor)),
+    )
+    monkeypatch.setattr(
+        "megatron.bridge.engine.engine.finalize_and_step",
+        lambda model, optimizer, *, finalize_model_grads_func, scale, adam_params: (True, 1.0, 0),
+    )
+    monkeypatch.setattr("megatron.bridge.engine.engine.zero_gradients", lambda model, optimizer: None)
+    result = engine.optim_step(AdamParams(1e-5))
+    # Everything is then scaled by 1/3 (primary tokens); the head ends at 1/7.
+    assert head_factors == [("mtp", pytest.approx(3 / 7))]
+    assert result["mtp_grad_norm"] == 0.5 and result["grad_norm"] == 1.0
+
+    # A custom postprocess that leaves the head's count out discards the window.
+    engine.postprocess_forward_backward = lambda mbs, loss_sum, tokens, metrics: ForwardBackwardOutput(
+        loss_sum=float(loss_sum), num_loss_tokens=int(tokens), num_samples=2
+    )
+    with pytest.raises(ValueError, match="num_mtp_tokens"):
+        engine.forward_backward(_datums())
+    assert not engine._window.is_open
 
 
 def test_optim_step_requires_open_window():

@@ -34,6 +34,7 @@ from megatron.core.config import set_experimental_flag
 from megatron.core.distributed import DistributedDataParallel
 from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
 from megatron.core.optimizer import get_megatron_optimizer, get_standard_config_overrides
+from megatron.core.optimizer.optimizer import MTP_GRAD_NORM_GROUP
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker, set_moe_metrics_tracker
@@ -71,11 +72,11 @@ from megatron.bridge.engine.datum import (
 from megatron.bridge.engine.export import ExportState, export_hf_adapter, export_hf_weights, make_export_state
 from megatron.bridge.engine.lora import build_lora
 from megatron.bridge.engine.offload import HostState, check_movable, offload_to_cpu, reload_to_cuda
-from megatron.bridge.engine.optim import finalize_and_step, zero_gradients
+from megatron.bridge.engine.optim import finalize_and_step, scale_gradient_group, zero_gradients
 from megatron.bridge.engine.recipes.base import TrainingRecipe, data_parallel_size, finalize_recipe, is_multimodal
 from megatron.bridge.engine.recipes.registry import apply_recipe_overrides, resolve_recipe
 from megatron.bridge.engine.router_replay import RouterReplayState
-from megatron.bridge.engine.schedule import run_forward_backward, run_forward_only, uses_mrope
+from megatron.bridge.engine.schedule import model_loss_mask, run_forward_backward, run_forward_only, uses_mrope
 from megatron.bridge.engine.value_head import apply_value_head_model_settings, make_value_head_hook
 from megatron.bridge.peft.lora import LoRA
 from megatron.bridge.peft.utils import create_peft_hook
@@ -596,6 +597,13 @@ class TrainingEngine:
     def _add_to_window(self, fwd_bwd_output: ForwardBackwardOutput) -> None:
         """Apply one call's output to the accumulation window, or abort the window when a count the
         normalization needs is unknown (the gradients of the whole window are discarded)."""
+        if fwd_bwd_output.num_mtp_tokens is None and self._has_detached_mtp():
+            zero_gradients(self._model, self._optimizer)
+            self._window.reset()
+            raise ValueError(
+                "A detached MTP head needs num_mtp_tokens, but postprocess_forward_backward returned None. "
+                "The accumulation window was discarded."
+            )
         if fwd_bwd_output.num_samples is None and self.normalization == NormalizationPolicy.SAMPLE_MEAN:
             zero_gradients(self._model, self._optimizer)
             self._window.reset()
@@ -608,6 +616,7 @@ class TrainingEngine:
             num_loss_tokens=fwd_bwd_output.num_loss_tokens,
             num_samples=fwd_bwd_output.num_samples or 0,
             loss_sum=fwd_bwd_output.loss_sum,
+            num_mtp_tokens=fwd_bwd_output.num_mtp_tokens or 0,
         )
 
     # ---- data pipeline extension points (override in a subclass) -------------------------------
@@ -665,24 +674,29 @@ class TrainingEngine:
         The summary is what the caller receives and what the engine adds to its accumulation window, so
         this method owns the normalization inputs: ``loss_sum``, ``num_loss_tokens`` and ``metrics`` are
         reduced over DP x CP, and ``num_samples`` (Datums across DP, for ``SAMPLE_MEAN``) is derived from
-        the default ``MicrobatchMapping`` and left ``None`` for any other mapping. Override together with
-        ``preprocess`` when the mapping differs; every field must be identical on every rank.
+        the default ``MicrobatchMapping`` and left ``None`` for any other mapping. ``num_mtp_tokens``
+        counts the positions ``mtp_target_scope`` hands to the MTP head, ``None`` without one. Override
+        together with ``preprocess`` when the mapping differs; every field must be identical on every rank.
 
         One float64 collective: counts stay exact (float32 would round above 2**24 tokens). Metric keys
         are sorted so every rank stacks them in the same order.
         """
         pg_collection = self._runtime.pg_collection
         keys = sorted(metrics or {})
-        values = [loss_sum.detach().double(), num_loss_tokens.double()]
+        scope = self._recipe.mtp_target_scope
+        mtp_tokens = sum(model_loss_mask(mb, scope).sum(dtype=torch.float64) for mb in microbatches)
+        values = [loss_sum.detach().double(), num_loss_tokens.double(), mtp_tokens]
         values += [metrics[key].detach().double() for key in keys]
         totals = torch.stack(values)
         torch.distributed.all_reduce(totals, group=pg_collection.dp_cp)
         reduced = totals.tolist()
+        has_mtp = (getattr(self._recipe.model, "mtp_num_layers", None) or 0) > 0
         return ForwardBackwardOutput(
             loss_sum=float(reduced[0]),
             num_loss_tokens=int(reduced[1]),
-            metrics={key: float(value) for key, value in zip(keys, reduced[2:])},
+            metrics={key: float(value) for key, value in zip(keys, reduced[3:])},
             num_samples=self._global_sample_count(microbatches),
+            num_mtp_tokens=int(reduced[2]) if has_mtp else None,
         )
 
     def _global_sample_count(self, microbatches: list[PreparedMicrobatch]) -> int | None:
@@ -749,7 +763,9 @@ class TrainingEngine:
         """Normalize the accumulated gradients once, finalize, and step the optimizer.
 
         The divisor follows ``self.normalization`` (active tokens ``D``, Datums ``N``, or none);
-        ``normalize_gradients=False`` bypasses it. The caller supplies the learning rate and the other
+        ``normalize_gradients=False`` bypasses it. A detached MTP head (``model.mtp_detach_heads``) is
+        always divided by the number of positions it trained on (``mtp_target_scope``), and its gradient
+        norm is returned as ``mtp_grad_norm`` when the optimizer clips. The caller supplies the learning rate and the other
         Adam hyperparameters for this step. An update is skipped (buffers zeroed, window closed) when
         the normalization domain is empty or the optimizer finds non-finite gradients.
         """
@@ -784,16 +800,13 @@ class TrainingEngine:
                 "losses as per-token sums. Scale them yourself with recipe.model.mtp_grad_scale_func / "
                 "moe_grad_scale_func, or they outweigh a normalized primary loss by the token count."
             )
-        # TODO(detached-mtp): the MTP head is divided by the primary token count N like every other parameter.
-        # Today, per depth k: MCore multiplies the head's loss by this rank's own ratio (targets before the
-        # shift / targets after the shift) before the backward, then we divide by N. The head therefore sees
-        # a rank-weighted average, not a true mean over its own targets. The goal is: head loss sum / M_k,
-        # where M_k counts depth-k targets pooled over DP x CP and the whole window. Two steps:
-        #   1. cancel MCore's per-rank ratio before the backward (an upstream option, or mtp_grad_scale_func
-        #      returning the inverse ratio per microbatch; exact only with one MTP depth, the scale is shared);
-        #   2. count M_k (active positions at least k places into their sequence, all-reduced, summed over
-        #      the window) and divide the parameters tagged grad_norm_group == "mtp" by M_k instead of N.
-        # Coupled heads keep today's formula on purpose: it is the SFT baseline's.
+        if self._has_detached_mtp() and self._window.num_mtp_tokens > 0:
+            # A detached head's loss reaches only its own parameters, as a per-token sum. Divide it by the
+            # head's own token count whatever the main gradients are divided by: finalize_and_step applies
+            # `scale` to every parameter, so the head gets the remaining factor here.
+            scale_gradient_group(
+                self._model, MTP_GRAD_NORM_GROUP, 1.0 / (self._window.num_mtp_tokens * (scale or 1.0))
+            )
         update_successful, grad_norm, num_zeros = finalize_and_step(
             self._model,
             self._optimizer,
@@ -810,6 +823,12 @@ class TrainingEngine:
             "loss_sum": self._window.loss_sum,
             "learning_rate": adam_params.learning_rate,
         }
+        if self._has_detached_mtp():
+            # Megatron clips a detached head on its own norm, which `grad_norm` leaves out. It is only
+            # computed when the optimizer clips.
+            mtp_grad_norm = self._optimizer.grad_norms_by_group.get(MTP_GRAD_NORM_GROUP)
+            if mtp_grad_norm is not None:
+                result["mtp_grad_norm"] = float(mtp_grad_norm)
         zero_gradients(self._model, self._optimizer)
         self._window.reset()
         if update_successful:
@@ -835,6 +854,10 @@ class TrainingEngine:
         aux_coeff = getattr(model, "moe_aux_loss_coeff", 0.0) or 0.0
         z_coeff = getattr(model, "moe_z_loss_coeff", None) or 0.0
         return bool(mtp or aux_coeff > 0 or z_coeff > 0)
+
+    def _has_detached_mtp(self) -> bool:
+        model = self._recipe.model
+        return (getattr(model, "mtp_num_layers", None) or 0) > 0 and bool(getattr(model, "mtp_detach_heads", False))
 
     # ---- loss extension points ----------------------------------------------------------------
 

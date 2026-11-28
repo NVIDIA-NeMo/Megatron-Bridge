@@ -32,20 +32,20 @@ class AccumulationWindow:
     num_loss_tokens: int = 0  # D: active target positions over the update
     num_samples: int = 0  # N: Datums over the update
     loss_sum: float = 0.0  # sum of the loss methods' returns over the update (reporting only)
-    # Detached MTP heads are divided by num_loss_tokens like everything else; see TODO(detached-mtp) in
-    # TrainingEngine.optim_step for the formula this gives and the pooled count that would replace it.
+    num_mtp_tokens: int = 0  # positions a detached MTP head trained on over the update (its own divisor)
 
     @property
     def is_open(self) -> bool:
         """Whether gradients from at least one call are pending."""
         return self.num_calls > 0
 
-    def add(self, *, num_loss_tokens: int, num_samples: int, loss_sum: float) -> None:
+    def add(self, *, num_loss_tokens: int, num_samples: int, loss_sum: float, num_mtp_tokens: int = 0) -> None:
         """Record one ``forward_backward`` call."""
         self.num_calls += 1
         self.num_loss_tokens += int(num_loss_tokens)
         self.num_samples += int(num_samples)
         self.loss_sum += float(loss_sum)
+        self.num_mtp_tokens += int(num_mtp_tokens)
 
     def denominator(self, policy: NormalizationPolicy) -> float | None:
         """Update-wide divisor for the primary gradients, or ``None`` when normalization is bypassed."""
@@ -63,3 +63,4 @@ class AccumulationWindow:
         self.num_loss_tokens = 0
         self.num_samples = 0
         self.loss_sum = 0.0
+        self.num_mtp_tokens = 0

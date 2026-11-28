@@ -216,8 +216,16 @@ def check_supported(recipe: TrainingRecipe) -> None:
         problems.append(f"batch_layout must be one of {SUPPORTED_BATCH_LAYOUTS}")
     if getattr(recipe, "mtp_target_scope", "primary") not in SUPPORTED_MTP_TARGET_SCOPES:
         problems.append(f"mtp_target_scope must be one of {SUPPORTED_MTP_TARGET_SCOPES}")
-    # model.mtp_detach_heads is accepted: the head trains on MCore's per-token MTP loss divided by the
-    # primary count; see TODO(detached-mtp) in TrainingEngine.optim_step for the exact pooled mean.
+    if (
+        (getattr(recipe.model, "mtp_num_layers", None) or 0) > 0
+        and getattr(recipe.model, "mtp_detach_heads", False)
+        and not getattr(recipe.model, "mtp_normalize_loss_by_main_tokens", False)
+    ):
+        # The engine divides a detached head's gradient by its own token count once, at optim_step.
+        problems.append(
+            "model.mtp_detach_heads needs model.mtp_normalize_loss_by_main_tokens=True, so the MTP loss "
+            "reaches the engine as a plain sum"
+        )
     if getattr(recipe, "router_replay", False):
         if not getattr(recipe.model, "num_moe_experts", None):
             problems.append("router_replay needs an MoE model (model.num_moe_experts)")
