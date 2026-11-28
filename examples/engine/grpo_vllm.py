@@ -300,6 +300,7 @@ def train_round(policy: TrainingEngine, datums: list[Datum], args, *, kl_beta: f
     tokens = clipped = truncated = kl = 0.0
     loss_sum = 0.0
     grad_norms = []
+    mtp_grad_norms = []  # the detached MTP head's own norm; empty when the head is coupled
     for step_datums in chunks(datums, args.steps_per_round):
         for call_datums in chunks(step_datums, args.calls_per_step):
             out = policy.forward_backward(call_datums, loss_fn="ppo_clip", loss_kwargs=loss_kwargs)
@@ -310,12 +311,15 @@ def train_round(policy: TrainingEngine, datums: list[Datum], args, *, kl_beta: f
             kl += out.metrics.get("kl_sum", 0.0)
         result = policy.optim_step(AdamParams(learning_rate=args.lr))
         grad_norms.append(result["grad_norm"] if result["update_successful"] else None)
+        if "mtp_grad_norm" in result:
+            mtp_grad_norms.append(result["mtp_grad_norm"])
     stats.update(
         {
             "loss_per_token": loss_sum / max(tokens, 1),
             "clipped_fraction": clipped / max(tokens, 1),
             "tis_truncated_fraction": truncated / max(tokens, 1),
             "grad_norms": grad_norms,
+            "mtp_grad_norms": mtp_grad_norms,
             "skipped_updates": sum(g is None for g in grad_norms),
             "train_seconds": time.perf_counter() - start,
         }

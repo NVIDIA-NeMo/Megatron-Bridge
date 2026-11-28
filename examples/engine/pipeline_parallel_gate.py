@@ -96,7 +96,8 @@ def _check_update(args: argparse.Namespace, recipe, datums: list) -> None:
     result = engine.optim_step(AdamParams(learning_rate=args.learning_rate, weight_decay=0.1))
     grad_norm = result["grad_norm"]
     print_rank_0(
-        f"[update] loss_sum {summary.loss_sum:.4f} tokens {summary.num_loss_tokens} grad_norm {grad_norm:.6f}"
+        f"[update] loss_sum {summary.loss_sum:.4f} tokens {summary.num_loss_tokens} grad_norm {grad_norm:.6f} "
+        f"mtp_grad_norm {result.get('mtp_grad_norm', float('nan')):.6f}"
     )
     samples: dict[str, torch.Tensor] = {}
     for name, tensor in engine.export(streaming=True):  # every rank drains the stream; rank 0 keeps the sample

@@ -54,9 +54,11 @@ sharing one runtime.
   `ModelOutput.logits` and `ForwardOutput.entropy` are always `None`. Needs the model called without
   labels, TP-sharded logits in `ModelOutput`, a chunked TP-aware entropy, and an input-aligned MTP mask.
   This is also what on-policy distillation with a teacher top-k distribution needs.
-- **Detached MTP heads** (`TODO(detached-mtp)`): accepted, but the head's gradient is divided by the
-  primary token count like every other parameter instead of the pooled MTP-target count. The exact
-  version needs a Megatron-LM option to skip the module's per-rank ratio.
+- **Detached MTP heads** (`model.mtp_detach_heads`, the default of the Qwen3.5 recipes) are divided at
+  `optim_step` by the number of positions `mtp_target_scope` hands to the head, whatever the main
+  gradients are divided by. That count is one target per sequence and MTP depth above the head's real
+  target count, because the last tokens of a sequence have nothing to predict. Not run: more than one
+  MTP depth, and detached heads on the vision-language recipe.
 
 ## Open investigations
 
@@ -91,6 +93,28 @@ sharing one runtime.
   bf16 weights of the two engines after the first update. `examples/engine/movement_gate.py` allows for
   this: a looser gradient limit, and the second engine takes the first one's weights before the second
   update. Comparisons between separate jobs (scoring, one update, resume) have reproduced exactly.
+- **The MoE load-balancing loss makes the gradient depend on the parallel layout.** On the same packs
+  (Qwen3.5 text recipe, CP 8, EP 8, 16 GPUs), the main gradient norm is 1.340354 with one data-parallel
+  replica (two pipeline stages) and 1.308964 with two replicas (one stage); the loss sum and the token
+  count are equal. With `model.moe_aux_loss_coeff=0` both layouts give 1.294082, and a detached MTP
+  head's own norm is also equal (0.223458). So the primary and MTP gradients do not depend on the
+  layout; the load-balancing term does, by about 2% of the total norm here. Not settled: which count or
+  scale in that loss changes with the replica count, and which layout's value is the intended one.
+  To do: compare the per-layer load-balancing loss values and their gradient norms between the two
+  layouts, and read how Megatron scales that loss under `calculate_per_token_loss`.
+- **With a coupled MTP head and two pipeline stages, two engines can differ by more than rounding**
+  (`TODO(coupled-mtp-variation)`; the accumulation check allows 5e-4 for a coupled head until this is
+  understood). The accumulation check of `examples/engine/sft_from_recipe.py` builds two engines from the same
+  checkpoint and gives one the data as 1 call and the other as 4 calls (Qwen3.5 text recipe,
+  `mtp_detach_heads=False`, PP 2, CP 8, EP 8, deterministic kernels). Their reduced gradient sums
+  differ either by about 2e-5 relative (the check passes) or by 1.5e-4 (largest entry off by 8.0; the
+  limit without a coupled head is 1e-4), and the gradient norm is 1.491987 or 1.491986. Which engine gets which
+  value is not tied to the number of calls: it has been the 1-call engine in one run and the 4-call
+  engine in another, and the larger difference has appeared on identical packs and on re-packed data.
+  With a detached head, or a coupled head with `mtp_loss_scaling_factor=0`, the difference stays near
+  2e-5. Not settled: what the two values come from, and whether this is the Gated DeltaNet variation
+  above made larger by the MTP term. To do: repeat the check several times to see how often each value
+  occurs, and compare the two engines' gradients per parameter to find where they part.
 - **Results are not repeatable on Triton 3.7.1.** The Gated DeltaNet kernel has a race on Triton 3.7.1
   that changes results from call to call; Triton 3.8.0 does not show it. An environment whose Triton is
   3.7.1 needs 3.8.0 ahead of it on the Python path.

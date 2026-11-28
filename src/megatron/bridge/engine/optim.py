@@ -54,6 +54,20 @@ def scale_gradients(model: list[MegatronModule], factor: float) -> None:
         chunk.scale_gradients(torch.tensor(factor, dtype=torch.float32, device=device))
 
 
+def scale_gradient_group(model: list[MegatronModule], group: str, factor: float) -> None:
+    """Scale in place the accumulated gradients of the parameters Megatron tagged ``grad_norm_group == group``.
+
+    Megatron tags the parameters of a detached MTP head this way. ``main_grad`` is the parameter's view
+    into the DDP gradient buffer, so this composes with ``scale_gradients`` in either order.
+    """
+    if factor == 1.0:
+        return
+    for chunk in model:
+        for param in chunk.parameters():
+            if getattr(param, "grad_norm_group", None) == group and getattr(param, "main_grad", None) is not None:
+                param.main_grad.mul_(factor)
+
+
 def finalize_and_step(
     model: list[MegatronModule],
     optimizer: Any,

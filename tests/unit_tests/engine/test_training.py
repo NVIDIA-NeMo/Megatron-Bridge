@@ -15,7 +15,7 @@ from megatron.bridge.engine.losses import (
     target_logprobs,
     value_loss,
 )
-from megatron.bridge.engine.optim import apply_adam_params, scale_gradients
+from megatron.bridge.engine.optim import apply_adam_params, scale_gradient_group, scale_gradients
 from megatron.bridge.engine.schedule import (
     call_model,
     model_loss_mask,
@@ -31,14 +31,14 @@ def test_accumulation_window_lifecycle_and_denominators():
     window = AccumulationWindow()
     assert not window.is_open
     window.add(num_loss_tokens=10, num_samples=2, loss_sum=3.0)
-    window.add(num_loss_tokens=5, num_samples=1, loss_sum=1.5)
-    assert window.is_open and window.num_calls == 2
+    window.add(num_loss_tokens=5, num_samples=1, loss_sum=1.5, num_mtp_tokens=7)
+    assert window.is_open and window.num_calls == 2 and window.num_mtp_tokens == 7
     assert window.denominator(NormalizationPolicy.TOKEN_MEAN) == 15.0
     assert window.denominator(NormalizationPolicy.SAMPLE_MEAN) == 3.0
     assert window.denominator(NormalizationPolicy.NONE) is None
     assert window.loss_sum == 4.5
     window.reset()
-    assert not window.is_open and window.num_loss_tokens == 0
+    assert not window.is_open and window.num_loss_tokens == 0 and window.num_mtp_tokens == 0
 
 
 def test_apply_adam_params_preserves_group_multipliers():
@@ -439,3 +439,15 @@ def test_scale_gradients_passes_a_float32_tensor_on_the_gradients_device():
         (factor,) = chunk.factors
         assert factor.dtype == torch.float32 and factor.device == chunk.weight.device
         assert factor.item() == pytest.approx(1 / 3)
+
+
+def test_scale_gradient_group_scales_only_the_tagged_parameters_that_have_a_gradient_buffer():
+    chunk = torch.nn.Module()
+    chunk.main = torch.nn.Parameter(torch.zeros(2))
+    chunk.head = torch.nn.Parameter(torch.zeros(2))
+    chunk.frozen_head = torch.nn.Parameter(torch.zeros(2))
+    chunk.main.main_grad = torch.ones(2)
+    chunk.head.main_grad = torch.ones(2)
+    chunk.head.grad_norm_group = chunk.frozen_head.grad_norm_group = "mtp"
+    scale_gradient_group([chunk], "mtp", 0.25)
+    assert chunk.main.main_grad.tolist() == [1.0, 1.0] and chunk.head.main_grad.tolist() == [0.25, 0.25]

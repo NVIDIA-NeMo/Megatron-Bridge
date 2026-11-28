@@ -254,12 +254,16 @@ class ForwardBackwardOutput:
             ``num_loss_tokens`` for per-token means.
         num_samples: strict. Datums in the call across DP replicas, the ``SAMPLE_MEAN`` denominator
             input; the default derives it from ``MicrobatchMapping``, ``None`` when unknown.
+        num_mtp_tokens: strict. Positions ``mtp_target_scope`` hands to the MTP head in the call, the
+            divisor of a detached head's gradient; ``None`` when the model has no MTP head or the count
+            is unknown.
     """
 
     loss_sum: float
     num_loss_tokens: int
     metrics: dict[str, float] = field(default_factory=dict)
     num_samples: int | None = None
+    num_mtp_tokens: int | None = None
 
 
 @dataclass

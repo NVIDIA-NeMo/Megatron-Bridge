@@ -41,7 +41,7 @@ def qwen35_text_35b_a3b_rl_16gpu_gb200_bf16(
     hf_revision: str | None = None,
     seq_length: int = 131072,
     pad_to_max_length: bool = True,
-    mtp_detach_heads: bool = False,
+    mtp_detach_heads: bool = True,
 ) -> TrainingRecipe:
     """Qwen3.5-35B-A3B text model, BF16, TP1/CP8/EP16 with one MTP layer, for 16 GB200/GB300 GPUs.
 
@@ -51,8 +51,9 @@ def qwen35_text_35b_a3b_rl_16gpu_gb200_bf16(
         hf_revision: Matching HF revision, or ``None`` for a local directory.
         seq_length: Packed token budget per microbatch; a positive multiple of 16 for CP8.
         pad_to_max_length: Pad every pack to ``seq_length`` (one kernel shape) instead of to its content.
-        mtp_detach_heads: Train the MTP head without letting its loss reach the main model's gradients
-            (RL use); ``False`` is the coupled SFT baseline. MTP depth itself comes from the HF config.
+        mtp_detach_heads: Train the MTP head without letting its loss reach the main model's gradients;
+            ``False`` adds the MTP loss to the main model's objective, as Bridge's SFT recipes do. MTP
+            depth itself comes from the HF config.
 
     Returns:
         The engine recipe. Pretrained weights are supplied to the engine through ``checkpoint_path``.
@@ -87,7 +88,7 @@ def qwen35_vl_35b_a3b_rl_16gpu_gb200_bf16(
     hf_revision: str | None = None,
     seq_length: int = 131072,
     pad_to_max_length: bool = True,
-    mtp_detach_heads: bool = False,
+    mtp_detach_heads: bool = True,
 ) -> TrainingRecipe:
     """Qwen3.5-35B-A3B vision-language model on text input, BF16, TP1/CP8/EP16, for 16 GB200/GB300 GPUs.
 
@@ -103,7 +104,8 @@ def qwen35_vl_35b_a3b_rl_16gpu_gb200_bf16(
         hf_revision: Matching HF revision, or ``None`` for a local directory.
         seq_length: Packed token budget per microbatch; a positive multiple of 16 for CP8.
         pad_to_max_length: Pad every pack to ``seq_length`` (one kernel shape) instead of to its content.
-        mtp_detach_heads: Train the MTP head without letting its loss reach the main model's gradients.
+        mtp_detach_heads: Train the MTP head without letting its loss reach the main model's gradients;
+            ``False`` adds the MTP loss to the main model's objective.
 
     Returns:
         The engine recipe. Pretrained weights are supplied to the engine through ``checkpoint_path``.
@@ -176,6 +178,8 @@ def _apply_35b_a3b_execution_settings(model: ModelConfig, *, seq_length: int, mt
     model.expert_model_parallel_size = 16
     model.expert_tensor_parallel_size = 1
     model.mtp_detach_heads = mtp_detach_heads
+    # A detached head's loss stays a plain sum; the engine divides it by the head's own token count.
+    model.mtp_normalize_loss_by_main_tokens = mtp_detach_heads
     model.bias_activation_fusion = True
     model.cross_entropy_fusion_impl = "te"
     model.calculate_per_token_loss = True
