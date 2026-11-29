@@ -28,6 +28,7 @@ from megatron.bridge.training.checkpointing import (
     _interleave_glu_tensor,
     _process_state_dict_for_glu_interleaving,
     _process_state_dict_for_model_glu_interleaving,
+    _validate_glu_optimizer_layout,
 )
 
 
@@ -512,3 +513,77 @@ def test_sequential_expert_checkpoint_keeps_contiguous_rows(leaf, interleave, pa
     state_dict = {key: weight}
     processed = _process_state_dict_for_glu_interleaving(state_dict, 32, interleave=interleave)
     assert processed[key] is weight
+
+
+def _glu_run_config(*, routed=None, shared=None, tp=1, etp=None, grouped_shared=True):
+    return {
+        "gated_linear_unit": True,
+        "moe_mlp_glu_interleave_size": routed,
+        "moe_shared_expert_glu_interleave_size": shared,
+        "use_grouped_gemm_for_shared_expert": grouped_shared,
+        "tensor_model_parallel_size": tp,
+        "expert_tensor_parallel_size": etp,
+    }
+
+
+def _validate_optimizer_layout(saved, current):
+    _validate_glu_optimizer_layout(saved, [], SimpleNamespace(model=SimpleNamespace(**current)))
+
+
+@pytest.mark.unit
+class TestGluOptimizerLayoutGuard:
+    """Optimizer state keeps the saved runtime FC1 row layout, so a layout change must not restore it."""
+
+    @pytest.mark.parametrize(
+        ("saved", "current", "kind"),
+        [
+            ({"routed": 32}, {"routed": None}, "routed expert"),
+            ({"routed": None}, {"routed": 32}, "routed expert"),
+            ({"routed": 32}, {"routed": 16}, "routed expert"),
+            ({"shared": 32}, {"shared": None}, "shared expert"),
+        ],
+    )
+    def test_interleave_change_rejects_optimizer_restore(self, saved, current, kind):
+        with pytest.raises(ValueError, match=f"Cannot restore {kind} GLU optimizer state"):
+            _validate_optimizer_layout(_glu_run_config(**saved), _glu_run_config(**current))
+
+    @pytest.mark.parametrize("size", [None, 32])
+    def test_matching_layout_restores_optimizer(self, size):
+        config = _glu_run_config(routed=size, shared=size, tp=2, etp=1)
+        _validate_optimizer_layout(config, dict(config))
+
+    @pytest.mark.parametrize(
+        ("saved", "current", "kind"),
+        [
+            ({"routed": 32, "etp": 1}, {"routed": 32, "etp": 2}, "routed expert"),
+            ({"routed": 32, "tp": 2}, {"routed": 32, "tp": 1}, "routed expert"),
+            ({"shared": 32, "tp": 1}, {"shared": 32, "tp": 2}, "shared expert"),
+        ],
+    )
+    def test_interleaved_layout_rejects_repartitioned_optimizer(self, saved, current, kind):
+        # Without an explicit expert TP, routed rows are partitioned by TP.
+        with pytest.raises(ValueError, match=f"Cannot restore {kind} GLU optimizer state"):
+            _validate_optimizer_layout(_glu_run_config(**saved), _glu_run_config(**current))
+
+    def test_contiguous_layout_adds_no_repartitioning_restriction(self):
+        _validate_optimizer_layout(_glu_run_config(tp=1, etp=1), _glu_run_config(tp=2, etp=2))
+
+    def test_inactive_shared_interleave_setting_is_ignored(self):
+        saved = _glu_run_config(shared=32, grouped_shared=False)
+        _validate_optimizer_layout(saved, _glu_run_config(shared=None, grouped_shared=False))
+
+    def test_dense_layout_follows_fusion_env(self, monkeypatch):
+        monkeypatch.setenv("USE_ACT_FUSION_FOR_DENSE", "1")
+        with pytest.raises(ValueError, match="Cannot restore dense GLU optimizer state"):
+            _validate_optimizer_layout(
+                _glu_run_config(routed=32, tp=1, etp=1), _glu_run_config(routed=32, tp=2, etp=1)
+            )
+
+    def test_nested_transformer_run_config_is_read(self):
+        saved = {"transformer": _glu_run_config(routed=32)}
+        with pytest.raises(ValueError, match="Cannot restore routed expert GLU optimizer state"):
+            _validate_optimizer_layout(saved, _glu_run_config(routed=None))
+
+    def test_run_config_without_glu_fields_is_not_checked(self):
+        # Local checkpoints and legacy Megatron-LM args only record parallel sizes.
+        _validate_optimizer_layout({"tensor_model_parallel_size": 1}, _glu_run_config(routed=32))

@@ -2237,6 +2237,54 @@ class TestLoadCheckpoint:
         generate.assert_not_called()
         load_checkpoint_fixtures["mock_model"][0].load_state_dict.assert_not_called()
 
+    @pytest.mark.parametrize(("saved_size", "requested_size"), [(32, None), (None, 32)])
+    def test_torch_dist_rejects_glu_layout_change_before_restoring_optimizer(
+        self, load_checkpoint_fixtures, saved_size, requested_size
+    ):
+        """Optimizer FC1 rows keep the saved GLU layout, so a layout change must not restore them."""
+        cfg = load_checkpoint_fixtures["mock_cfg"]
+        cfg.checkpoint.load_optim = True
+        cfg.checkpoint.load_rng = False
+        glu_fields = dict(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            expert_tensor_parallel_size=1,
+            tensor_parallel_num_weight_shards=1,
+            gated_linear_unit=True,
+            use_grouped_gemm_for_shared_expert=False,
+            moe_shared_expert_glu_interleave_size=None,
+        )
+        cfg.model = SimpleNamespace(**glu_fields, moe_mlp_glu_interleave_size=requested_size)
+        run_config = {
+            "model": {**glu_fields, "moe_mlp_glu_interleave_size": saved_size},
+            "checkpoint": {"save_optim": True, "save_rng": False, "fully_parallel_save": True},
+        }
+        with (
+            patch("megatron.bridge.training.checkpointing.is_hf_checkpoint_dir", return_value=False),
+            patch("megatron.bridge.training.checkpointing.unwrap_model", side_effect=lambda model: model),
+            patch("megatron.bridge.training.checkpointing.file_exists", return_value=True),
+            patch("megatron.bridge.training.checkpointing.read_run_config", return_value=run_config),
+            patch("megatron.core.utils.get_model_config", return_value=cfg.model),
+            patch("megatron.bridge.training.checkpointing.dist_checkpointing.load_content_metadata", return_value={}),
+            patch("megatron.bridge.training.checkpointing.generate_state_dict") as generate,
+            patch(
+                "megatron.bridge.training.checkpointing._load_base_checkpoint",
+                return_value=({}, "/checkpoints/iter_0000003", False, CheckpointType.GLOBAL),
+            ) as load_base,
+        ):
+            with pytest.raises(ValueError, match="Cannot restore routed expert GLU optimizer state"):
+                _load_checkpoint_from_path(
+                    "/checkpoints/iter_0000003",
+                    load_checkpoint_fixtures["mock_state"],
+                    load_checkpoint_fixtures["mock_model"],
+                    load_checkpoint_fixtures["mock_optimizer"],
+                    load_checkpoint_fixtures["mock_scheduler"],
+                    pg_collection=Mock(),
+                )
+        load_base.assert_called_once()
+        generate.assert_not_called()
+        load_checkpoint_fixtures["mock_optimizer"].load_state_dict.assert_not_called()
+
     @patch("megatron.bridge.training.checkpointing._load_hf_pretrained_checkpoint")
     @patch("megatron.bridge.training.checkpointing._load_base_checkpoint")
     @patch("megatron.bridge.training.checkpointing.read_train_state")
