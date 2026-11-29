@@ -1,14 +1,17 @@
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 
+import logging
+import os
 from collections.abc import Callable
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from torch import nn
 
 from megatron.bridge.models.bailing import bailing_moe3_spec as ling_spec
@@ -24,15 +27,24 @@ from megatron.bridge.models.bailing.bailing_moe3_mappings import (
 )
 from megatron.bridge.models.bailing.bailing_moe3_provider import BailingMoe3HybridProvider
 from megatron.bridge.models.bailing.bailing_moe3_spec import (
+    BailingMoe3ClampedSwiGLU,
+    _build_clamped_mlp,
     _missing_mcore_features,
     bailing_moe3_hybrid_stack_spec,
+    build_bailing_moe3_moe,
+    validate_swiglu_limits,
 )
-from megatron.bridge.models.conversion.model_bridge import ModelConfigNotSupportedError, get_model_bridge
+from megatron.bridge.models.conversion.model_bridge import (
+    MegatronModelBridge,
+    ModelConfigNotSupportedError,
+    get_model_bridge,
+)
 from megatron.bridge.models.conversion.param_mapping import AutoMapping
 from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
 from megatron.bridge.models.transformer_config import MLATransformerConfig
 
 
+logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.unit
 requires_ling_mcore = pytest.mark.skipif(
     bool(_missing_mcore_features()),
@@ -87,6 +99,30 @@ def test_provider_rejects_missing_mcore_capability_before_config_mapping(monkeyp
 
 _TINY_GOLDEN_PATTERN = "K-KEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+E"
 _FLASH_GOLDEN_PATTERN = "K-K-KEKEKE+EKEKEKEKEKE+EKEKEKEKEKE+EKEKEKEKEKE+EKEKEKEKEKE+EKEKEKEKEKE+EKEKEKEKEKE+E"
+
+
+@requires_ling_mcore
+@pytest.mark.parametrize("bias_activation_fusion", [False, True])
+def test_flash_clipping_schedules_survive_config_roundtrip(monkeypatch, bias_activation_fusion):
+    native_provider_bridge = MegatronModelBridge.provider_bridge
+
+    def provider_bridge_with_fusion(self, hf_pretrained):
+        provider = native_provider_bridge(self, hf_pretrained)
+        provider.bias_activation_fusion = bias_activation_fusion
+        return provider
+
+    monkeypatch.setattr(MegatronModelBridge, "provider_bridge", provider_bridge_with_fusion)
+    routed = [0] * 35 + [4] * 7
+    shared = [0] * 34 + [5] * 6 + [7] * 2
+    hf_config = _flash_config(expert_swiglu_limit_list=routed, share_expert_swiglu_limit_list=shared)
+    bridge = BailingMoeV3Bridge()
+    provider = bridge.provider_bridge(SimpleNamespace(config=hf_config))
+    exported = bridge.megatron_to_hf_config(provider)
+    assert exported["expert_swiglu_limit_list"] == routed
+    assert exported["share_expert_swiglu_limit_list"] == shared
+    assert provider.bias_activation_fusion is bias_activation_fusion
+    spec = bailing_moe3_hybrid_stack_spec(provider)
+    assert spec.submodules.moe_layer.module is ling_spec.BailingMoe3MoETransformerLayer
 
 
 def _tiny_config(**overrides):
@@ -422,6 +458,8 @@ def test_bailing_provider_combines_hybrid_construction_and_mla_config() -> None:
     assert isinstance(provider, MLATransformerConfig)
     assert provider.multi_latent_attention is True
     assert provider.provide.__func__ is HybridModelProvider.provide
+    assert provider.finalize.__func__ is HybridModelProvider.finalize
+    assert provider._resolve_hybrid_stack_spec.__func__ is HybridModelProvider._resolve_hybrid_stack_spec
     assert {"q_lora_rank", "hybrid_layer_pattern", "linear_conv_kernel_dim"} <= set(provider.__dataclass_fields__)
 
 
@@ -466,7 +504,7 @@ def test_flash_spec_uses_mcore_native_direct_q_and_standalone_kv_norm() -> None:
     spec = bailing_moe3_hybrid_stack_spec(_flash_config())
     mla = spec.submodules.mla_layer.submodules.self_attention
 
-    assert mla.module is MLASelfAttention
+    assert mla.module is ling_spec.BailingMoe3MLASelfAttention
     assert mla.submodules.q_layernorm is IdentityOp
     assert mla.submodules.kv_layernorm is TENorm
 
@@ -914,3 +952,396 @@ def test_kda_conv_mapping_preserves_semantic_sections_under_tp() -> None:
     ).megatron_to_hf(local0, target)
     for name in source:
         assert torch.equal(exported[name], source[name])
+
+
+@pytest.mark.parametrize("limit", [4.0, 5.0, 7.0, pytest.param(4.0, id="4.0-reuse")])
+def test_post_silu_clamp_forward_and_analytic_backward(limit):
+    # Include a gate above L whose SiLU is below L: pre-SiLU clipping fails here.
+    gate = torch.tensor([-12.0, -1.0, 0.0, limit + 0.01, limit + 1.0, 12.0], dtype=torch.float64)
+    up = torch.tensor([-12.0, 0.5, 2.0, -1.0, 3.0, 12.0], dtype=torch.float64)
+    inputs = torch.cat([gate, up]).requires_grad_()
+    actual = BailingMoe3ClampedSwiGLU(config=None, limit=limit)(inputs)
+    sigmoid = 1 / (1 + torch.exp(-gate))
+    silu = gate * sigmoid
+    clipped_gate = torch.minimum(silu, torch.full_like(silu, limit))
+    clipped_up = torch.maximum(torch.minimum(up, torch.full_like(up, limit)), torch.full_like(up, -limit))
+    torch.testing.assert_close(actual, clipped_gate * clipped_up, rtol=1e-12, atol=1e-12)
+    actual.sum().backward()
+    gate_grad = clipped_up * sigmoid * (1 + gate * (1 - sigmoid)) * (silu <= limit)
+    up_grad = clipped_gate * (up.abs() <= limit)
+    torch.testing.assert_close(inputs.grad, torch.cat([gate_grad, up_grad]), rtol=1e-12, atol=1e-12)
+
+
+def _capture(**kwargs):
+    return kwargs
+
+
+@pytest.mark.parametrize(
+    "physical_layer,mtp,expert_limit,shared_limit",
+    [
+        (68, False, None, None),
+        (70, False, None, 5),
+        (72, False, 4, 5),
+        (82, False, 4, 7),
+        (84, False, 4, 7),
+        (2, True, None, None),
+    ],
+)
+@pytest.mark.parametrize("bias_activation_fusion", [False, True])
+def test_clipping_uses_logical_layer_and_excludes_mtp(
+    physical_layer, mtp, expert_limit, shared_limit, bias_activation_fusion
+):
+    native_experts = partial(_capture, submodules=SimpleNamespace(activation_func=None))
+    native_shared = partial(_capture, submodules=SimpleNamespace(activation_func=None))
+    native = partial(_capture, submodules=SimpleNamespace(experts=native_experts, shared_experts=native_shared))
+    config = SimpleNamespace(
+        bias_activation_fusion=bias_activation_fusion,
+        use_transformer_engine_op_fuser=False,
+        activation_func_clamp_value=None,
+        use_te_activation_func=False,
+    )
+    result = build_bailing_moe3_moe(
+        builder=native,
+        expert_limits=[0] * 35 + [4] * 7,
+        shared_limits=[0] * 34 + [5] * 6 + [7] * 2,
+        layer_number=physical_layer,
+        is_mtp_layer=mtp,
+        config=config,
+    )
+    assert result["layer_number"] == physical_layer
+    for name, expected in (("experts", expert_limit), ("shared_experts", shared_limit)):
+        branch = getattr(result["submodules"], name)
+        assert branch.keywords.get("limit") == expected
+        extra = {"num_local_experts": 2} if name == "experts" else {}
+        built = branch(config=config, **extra)
+        if expected is None:
+            assert built["config"] is config
+            assert built["config"].bias_activation_fusion is bias_activation_fusion
+            assert built["submodules"].activation_func is None
+        else:
+            assert built["config"] is not config
+            assert built["config"].bias_activation_fusion is False
+            assert built["config"].use_te_activation_func is True
+            assert built["submodules"].activation_func.keywords["limit"] == expected
+        assert config.bias_activation_fusion is bias_activation_fusion
+        assert config.use_te_activation_func is False
+    # A later layer must never mutate the reusable native spec.
+    assert native.keywords["submodules"].experts is native_experts
+    assert native_experts.keywords["submodules"].activation_func is None
+    assert native_shared.keywords["submodules"].activation_func is None
+
+
+@pytest.mark.parametrize(
+    "op_fusion,native_clamp,message",
+    [(True, None, "disabling TE operation fusion"), (False, 4.0, "pre-SiLU clamp")],
+)
+def test_clipped_activation_rejects_incompatible_fusion(op_fusion, native_clamp, message):
+    config = SimpleNamespace(
+        bias_activation_fusion=True,
+        use_transformer_engine_op_fuser=op_fusion,
+        activation_func_clamp_value=native_clamp,
+        use_te_activation_func=False,
+    )
+    builder = partial(_capture, submodules=SimpleNamespace(activation_func=None))
+    with pytest.raises(ValueError, match=message):
+        _build_clamped_mlp(builder=builder, limit=4.0, config=config)
+    assert config.bias_activation_fusion is True
+    assert config.use_te_activation_func is False
+
+
+@pytest.mark.parametrize("limits", [[0] * 41, [0] * 41 + [-1], [0] * 41 + [float("nan")]])
+def test_reject_invalid_clipping_schedules(limits):
+    with pytest.raises(ValueError, match="expert_swiglu_limit_list"):
+        validate_swiglu_limits(limits, num_layers=42, field="expert_swiglu_limit_list")
+
+
+@pytest.fixture(scope="module")
+def native_groups(tmp_path_factory):
+    """Initialize native state only for GPU cases; CPU cases never request it."""
+    if not torch.cuda.is_available():
+        pytest.skip("Native Transformer Engine tests require a CUDA device.")
+    from megatron.bridge.models.bailing.bailing_moe3_spec import _missing_mcore_features
+
+    missing = _missing_mcore_features()
+    if missing:
+        pytest.skip("Requires native Ling-capable MCore: " + ", ".join(missing))
+    from megatron.core import parallel_state
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    # TE calls cuBLAS directly; torch.backends.matmul.allow_tf32 alone does not
+    # control its FP32 grouped weight-gradient GEMM.
+    previous_tf32_override = os.environ.get("NVIDIA_TF32_OVERRIDE")
+    os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
+    rendezvous = tmp_path_factory.mktemp("ling_dist") / "store"
+    torch.cuda.set_device(0)
+    torch.distributed.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=0, world_size=1)
+    parallel_state.initialize_model_parallel()
+    model_parallel_cuda_manual_seed(123)
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield ProcessGroupCollection.use_mpu_process_groups()
+    torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    parallel_state.destroy_model_parallel()
+    torch.distributed.destroy_process_group()
+    if previous_tf32_override is None:
+        os.environ.pop("NVIDIA_TF32_OVERRIDE", None)
+    else:
+        os.environ["NVIDIA_TF32_OVERRIDE"] = previous_tf32_override
+
+
+def _compare(actual, reference, name):
+    actual, reference = actual.detach().double().flatten(), reference.detach().double().flatten()
+    if actual.norm() == 0 and reference.norm() == 0:
+        return
+    cosine = F.cosine_similarity(actual, reference, dim=0).item()
+    similarity = (1 - (actual - reference).norm() / (actual.norm() + reference.norm()).clamp_min(1e-30)).item()
+    logger.info("%s cosine=%.9f symmetric_similarity=%.9f", name, cosine, similarity)
+    assert cosine >= 0.999, (name, cosine)
+    assert similarity >= 0.999, (name, similarity)
+
+
+def _compare_bf16_activation(actual, reference, name):
+    assert torch.isfinite(actual).all(), name
+    assert torch.isfinite(reference).all(), name
+    actual, reference = actual.detach().double().flatten(), reference.detach().double().flatten()
+    denominator = (actual.square() + reference.square()).sum()
+    if denominator == 0:
+        return
+    cosine = F.cosine_similarity(actual, reference, dim=0).item()
+    similarity = (2 * (actual * reference).sum() / denominator).item()
+    logger.info("%s cosine=%.9f tensor_similarity=%.9f", name, cosine, similarity)
+    assert cosine >= 0.999, (name, cosine)
+    assert similarity >= 0.999, (name, similarity)
+
+
+@pytest.mark.run_only_on("GPU")
+class TestBailingMoe3NativeModules:
+    """Check native construction and TE outputs/gradients with Flash expert dimensions."""
+
+    @pytest.mark.parametrize("is_mtp", [False, True])
+    def test_flash_native_mla_has_kv_norm_without_extra_direct_q_norm(self, native_groups, is_mtp):
+        from megatron.core.transformer.spec_utils import build_module
+
+        from megatron.bridge.models.bailing.bailing_moe3_bridge import BailingMoeV3Bridge
+        from megatron.bridge.models.bailing.bailing_moe3_spec import bailing_moe3_hybrid_stack_spec
+
+        config = BailingMoeV3Bridge().provider_bridge(SimpleNamespace(config=_flash_config()))
+        config.init_model_with_meta_device = True
+        config.finalize()
+        spec = bailing_moe3_hybrid_stack_spec(config).submodules.mla_layer
+        with torch.device("meta"):
+            layer = build_module(
+                spec,
+                config=config,
+                layer_number=1 if is_mtp else 11,
+                is_mtp_layer=is_mtp,
+                add_layer_offset=False,
+                pg_collection=native_groups,
+            )
+        assert set(dict(layer.named_parameters())) == {
+            "input_layernorm.weight",
+            "self_attention.linear_q_proj.weight",
+            "self_attention.linear_kv_down_proj.weight",
+            "self_attention.kv_layernorm.weight",
+            "self_attention.linear_kv_up_proj.weight",
+            "self_attention.linear_gate.weight",
+            "self_attention.linear_proj.weight",
+        }
+
+    @pytest.mark.parametrize(
+        "layer_number,is_mtp,routed,shared",
+        [(70, False, None, 5), (72, False, 4, 5), (84, False, 4, 7), (2, True, None, None)],
+    )
+    @pytest.mark.parametrize("bias_activation_fusion", [False, True])
+    def test_native_layer_binds_limits_before_building_experts(
+        self, native_groups, layer_number, is_mtp, routed, shared, bias_activation_fusion
+    ):
+        from megatron.core.transformer.spec_utils import build_module
+
+        from megatron.bridge.models.bailing.bailing_moe3_provider import BailingMoe3HybridProvider
+        from megatron.bridge.models.bailing.bailing_moe3_spec import bailing_moe3_hybrid_stack_spec
+
+        config = BailingMoe3HybridProvider(
+            num_layers=84,
+            hidden_size=2560,
+            num_attention_heads=32,
+            ffn_hidden_size=6144,
+            moe_ffn_hidden_size=768,
+            moe_shared_expert_intermediate_size=768,
+            num_moe_experts=512,
+            moe_grouped_gemm=True,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            add_bias_linear=False,
+            bias_activation_fusion=bias_activation_fusion,
+            gradient_accumulation_fusion=False,
+            init_model_with_meta_device=True,
+            expert_swiglu_limit_list=[0] * 35 + [4] * 7,
+            share_expert_swiglu_limit_list=[0] * 34 + [5] * 6 + [7] * 2,
+        )
+        config.finalize()
+        spec = bailing_moe3_hybrid_stack_spec(config).submodules.moe_layer
+        with torch.device("meta"):
+            layer = build_module(
+                spec,
+                config=config,
+                layer_number=layer_number,
+                is_mtp_layer=is_mtp,
+                add_layer_offset=False,
+                pg_collection=native_groups,
+            )
+        assert all(parameter.is_meta for parameter in layer.parameters())
+        assert config.bias_activation_fusion is bias_activation_fusion
+        for module, expected in ((layer.mlp.experts, routed), (layer.mlp.shared_experts, shared)):
+            if expected is None:
+                assert not isinstance(module.activation_func, BailingMoe3ClampedSwiGLU)
+                assert module.config.bias_activation_fusion is bias_activation_fusion
+            else:
+                assert isinstance(module.activation_func, BailingMoe3ClampedSwiGLU)
+                assert module.activation_func.limit == expected
+                assert module.config.bias_activation_fusion is False
+                assert module.config.use_te_activation_func is True
+
+    @pytest.mark.parametrize("kind,limit", [("experts", 4.0), ("shared_experts", 5.0), ("shared_experts", 7.0)])
+    @pytest.mark.parametrize("bias_activation_fusion", [False, True])
+    def test_native_te_clipped_expert_output_and_gradients(self, native_groups, kind, limit, bias_activation_fusion):
+        from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=2560,
+            num_attention_heads=32,
+            ffn_hidden_size=6144,
+            moe_ffn_hidden_size=768,
+            moe_shared_expert_intermediate_size=768,
+            num_moe_experts=512,
+            moe_grouped_gemm=True,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            add_bias_linear=False,
+            bias_activation_fusion=bias_activation_fusion,
+            gradient_accumulation_fusion=False,
+            params_dtype=torch.float32,
+            use_cpu_initialization=False,
+        )
+        submodules = get_moe_module_spec(use_te=True, num_experts=512, moe_grouped_gemm=True).keywords["submodules"]
+        extra = {"num_local_experts": 2} if kind == "experts" else {"gate": False}
+        module = _build_clamped_mlp(
+            builder=getattr(submodules, kind), limit=limit, config=config, pg_collection=native_groups, **extra
+        ).cuda()
+        torch.manual_seed(456)
+        with torch.no_grad():
+            for param in module.parameters():
+                param.normal_(std=param.shape[-1] ** -0.5)
+        x = (4 * torch.randn(16, 2560, device="cuda")).requires_grad_()
+        rx = x.detach().double().requires_grad_()
+        weights = {name: p.detach().double().requires_grad_() for name, p in module.named_parameters()}
+        probs = torch.linspace(0.1, 0.9, 16, device="cuda").requires_grad_()
+        rprobs = probs.detach().double().requires_grad_()
+
+        def reference(inputs, w1, w2, scales=None):
+            gate, up = (inputs @ w1.T).chunk(2, dim=-1)
+            activated = gate / (1 + torch.exp(-gate))
+            activated = torch.minimum(activated, torch.full_like(activated, limit))
+            linear = torch.maximum(torch.minimum(up, torch.full_like(up, limit)), torch.full_like(up, -limit))
+            hidden = activated * linear
+            if scales is not None:
+                hidden = hidden * scales.unsqueeze(-1)
+            return hidden @ w2.T
+
+        if kind == "experts":
+            output, bias = module(x, torch.tensor([9, 7], device="cpu"), probs)
+            expected = torch.cat(
+                [
+                    reference(rx[:9], weights["linear_fc1.weight0"], weights["linear_fc2.weight0"], rprobs[:9]),
+                    reference(rx[9:], weights["linear_fc1.weight1"], weights["linear_fc2.weight1"], rprobs[9:]),
+                ]
+            )
+        else:
+            output, bias = module(x), None
+            expected = reference(rx, weights["linear_fc1.weight"], weights["linear_fc2.weight"])
+        assert bias is None
+        _compare(output, expected, "output")
+        upstream = torch.randn_like(output)
+        (output * upstream).sum().backward()
+        (expected * upstream.double()).sum().backward()
+        _compare(x.grad, rx.grad, "input gradient")
+        if kind == "experts":
+            _compare(probs.grad, rprobs.grad, "routing probability gradient")
+        for name, param in module.named_parameters():
+            assert param.grad is not None, name
+            _compare(param.grad, weights[name].grad, name)
+
+    @pytest.mark.parametrize("limit", [4.0, 5.0, 7.0])
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_jit_clipped_swiglu_bf16_output_and_gradients(self, native_groups, limit, weighted):
+        # Independent reference: inclusionAI/SGLang BailingMLP at
+        # 822e3e2dd1bb236f5223d205aa4dcae91c8b3d40, post-SiLU gate clamp.
+        # Keep Flash's expert width; cover saturation and both sides of the
+        # BF16-representable clipping boundaries, including exact up boundaries.
+        torch.manual_seed(1234)
+        values = (6 * torch.randn(256, 2 * 768, device="cuda")).bfloat16()
+        edges = torch.tensor(
+            [
+                -20,
+                -limit - 0.125,
+                -limit,
+                -limit + 0.125,
+                -1,
+                0,
+                1,
+                limit - 0.0625,
+                limit,
+                limit + 0.03125,
+                limit + 0.0625,
+                limit + 0.125,
+                limit + 1,
+                20,
+            ],
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        values[0, : edges.numel()] = edges
+        values[0, 768 : 768 + edges.numel()] = edges.flip(0)
+        inputs = values.detach().requires_grad_()
+        reference_inputs = values.float().requires_grad_()
+        eager_inputs = values.detach().clone().requires_grad_()
+        probabilities = torch.linspace(0.01, 0.99, values.shape[0], device="cuda").requires_grad_()
+        reference_probabilities = probabilities.detach().clone().requires_grad_()
+        eager_probabilities = probabilities.detach().clone().requires_grad_()
+
+        activation = BailingMoe3ClampedSwiGLU(config=None, limit=limit)
+        with torch.no_grad():
+            checkpoint_output = activation(values)
+        output = activation(inputs)
+        _compare_bf16_activation(checkpoint_output, output, "checkpoint/recompute activation")
+        gate, up = reference_inputs.chunk(2, dim=-1)
+        activated = gate * torch.sigmoid(gate)
+        activated = torch.where(activated > limit, limit, activated)
+        clipped_up = torch.where(up > limit, limit, torch.where(up < -limit, -limit, up))
+        expected = activated * clipped_up
+        eager_gate, eager_up = eager_inputs.chunk(2, dim=-1)
+        eager = F.silu(eager_gate).clamp(max=limit) * eager_up.clamp(-limit, limit)
+        if weighted:
+            # TEGroupedMLP applies FP32 router probabilities after activation,
+            # then casts back to the activation dtype before the second GEMM.
+            output = (output * probabilities.unsqueeze(-1)).to(inputs.dtype)
+            eager = (eager * eager_probabilities.unsqueeze(-1)).to(inputs.dtype)
+            expected = expected * reference_probabilities.unsqueeze(-1)
+        upstream = torch.randn_like(output)
+        (output * upstream).sum().backward()
+        (eager * upstream).sum().backward()
+        (expected * upstream.float()).sum().backward()
+        for name, expected_output, expected_inputs in (
+            ("FP32 reference", expected, reference_inputs),
+            ("BF16 eager", eager, eager_inputs),
+        ):
+            _compare_bf16_activation(output, expected_output, name + " output")
+            _compare_bf16_activation(inputs.grad, expected_inputs.grad, name + " input gradient")
+        if weighted:
+            _compare_bf16_activation(
+                probabilities.grad, reference_probabilities.grad, "FP32 reference probability gradient"
+            )
+            _compare_bf16_activation(probabilities.grad, eager_probabilities.grad, "BF16 eager probability gradient")

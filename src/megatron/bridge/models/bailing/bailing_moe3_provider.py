@@ -25,3 +25,6 @@ class BailingMoe3HybridProvider(HybridModelProvider, MLATransformerConfig):
     """Combine HybridModel construction with MLA configuration for Ling 3.0."""
 
     multi_latent_attention: bool = True
+    # HF logical block indices, not HybridModel's attention/MLP positions.
+    expert_swiglu_limit_list: list[float] | None = None
+    share_expert_swiglu_limit_list: list[float] | None = None

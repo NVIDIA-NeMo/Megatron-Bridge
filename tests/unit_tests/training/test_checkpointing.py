@@ -2529,6 +2529,51 @@ class TestLoadCheckpoint:
         optimizer.load_state_dict.assert_not_called()
         scheduler.load_state_dict.assert_not_called()
 
+    @pytest.mark.parametrize("use_megatron_fsdp", [False, True])
+    def test_hf_initialization_preserves_distributed_wrapper(self, load_checkpoint_fixtures, use_megatron_fsdp):
+        """HF import needs the FSDP adapter to refresh its model weights after conversion."""
+        cfg = load_checkpoint_fixtures["mock_cfg"]
+        cfg.checkpoint.load = None
+        cfg.ddp.use_megatron_fsdp = use_megatron_fsdp
+        cfg.model.bf16 = True
+        cfg.model.fp16 = False
+        optimizer = load_checkpoint_fixtures["mock_optimizer"]
+        fsdp_module = SimpleNamespace(module=SimpleNamespace(), install_optimized_model_weights=Mock())
+        wrapped_models = [SimpleNamespace(module=fsdp_module)]
+        unwrapped_models = [fsdp_module]
+        bridge = Mock()
+
+        def load_hf_weights(models, *, hf_path):
+            if use_megatron_fsdp:
+                for model in models:
+                    model.module.install_optimized_model_weights()
+
+        bridge.load_hf_weights.side_effect = load_hf_weights
+        with (
+            patch("megatron.bridge.training.checkpointing.is_hf_checkpoint_dir", return_value=True),
+            patch("megatron.bridge.training.checkpointing.unwrap_model", return_value=unwrapped_models),
+            patch("megatron.bridge.training.checkpointing.get_pg_collection") as get_pg,
+            patch("megatron.bridge.training.checkpointing._build_auto_bridge_for_save", return_value=bridge),
+            patch("torch.distributed.is_initialized", return_value=False),
+        ):
+            result = _load_checkpoint_from_path(
+                "/hf/full-model",
+                load_checkpoint_fixtures["mock_state"],
+                wrapped_models,
+                optimizer,
+                load_checkpoint_fixtures["mock_scheduler"],
+            )
+
+        assert result == (0, 0)
+        get_pg.assert_called_once_with(unwrapped_models)
+        bridge.load_hf_weights.assert_called_once_with(wrapped_models, hf_path="/hf/full-model")
+        assert bridge.load_hf_weights.call_args.args[0] is wrapped_models
+        if use_megatron_fsdp:
+            fsdp_module.install_optimized_model_weights.assert_called_once_with()
+            optimizer.reload_model_params.assert_not_called()
+        else:
+            optimizer.reload_model_params.assert_called_once_with()
+
     @patch("torch.distributed.is_initialized")
     @patch("megatron.bridge.training.checkpointing._build_auto_bridge_for_save")
     def test_load_hf_pretrained_checkpoint_initializes_from_hf_source(
@@ -5382,12 +5427,11 @@ class TestFSDPDTensorFunctionality:
         mock_optimizer.sharded_state_dict.assert_called_once()
 
     @pytest.mark.parametrize("ckpt_format", ["torch_dist", "fsdp_dtensor"])
-    @pytest.mark.parametrize(
-        "is_loading,has_rng_scaffold,expected_rng_state",
-        [(True, True, True), (True, False, False), (False, True, False)],
-    )
+    @pytest.mark.parametrize("save_rng", [False, True])
+    @pytest.mark.parametrize("is_loading", [False, True])
+    @pytest.mark.parametrize("has_rng_scaffold", [False, True])
     def test_generate_state_dict_includes_rng_scaffold_only_when_loading(
-        self, ckpt_format, is_loading, has_rng_scaffold, expected_rng_state
+        self, ckpt_format, save_rng, is_loading, has_rng_scaffold
     ):
         """Load-time RNG scaffolding should not depend on save_rng."""
         from megatron.bridge.training.checkpointing import generate_state_dict
@@ -5398,7 +5442,7 @@ class TestFSDPDTensorFunctionality:
         mock_rng_state = Mock() if has_rng_scaffold else None
         optim_sd_kwargs = {"is_loading": True} if is_loading else None
 
-        ckpt_cfg = CheckpointConfig(ckpt_format=ckpt_format, save_rng=False)
+        ckpt_cfg = CheckpointConfig(ckpt_format=ckpt_format, save_rng=save_rng)
         result = generate_state_dict(
             ckpt_cfg=ckpt_cfg,
             model=[mock_model],
@@ -5408,6 +5452,7 @@ class TestFSDPDTensorFunctionality:
             optim_sd_kwargs=optim_sd_kwargs,
         )
 
+        expected_rng_state = has_rng_scaffold if is_loading else save_rng
         assert ("rng_state" in result) is expected_rng_state
         if expected_rng_state:
             assert result["rng_state"] is mock_rng_state
