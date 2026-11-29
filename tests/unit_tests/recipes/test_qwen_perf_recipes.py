@@ -136,8 +136,10 @@ def test_qwen3_30b_vrnvl72_fp8mx_skips_paged_stash_and_fuses_qk_norm_rope():
 
     assert cfg.model.fused_single_qkv_rope is True
     assert cfg.model.moe_paged_stash is False
-    # Without paged stash, the GB300 builder's MBS 8 runs out of memory.
-    assert cfg.train.micro_batch_size == 4
+    # Keeps the GB300 builder's MBS 8; without paged stash that fits only with the RMSNorm recompute.
+    assert cfg.train.micro_batch_size == qwen3_30b_a3b_pretrain_8gpu_gb300_fp8mx_config().train.micro_batch_size == 8
+    assert cfg.model.recompute_granularity == "selective"
+    assert cfg.model.recompute_modules == ["layernorm"]
     # Static NCCL EP buffers and the full-iteration graph stay; PagedStashRunner handles overflow.
     assert cfg.model.moe_expert_rank_capacity_factor == 1.5
     assert cfg.model.cuda_graph_impl == "full_iteration"
