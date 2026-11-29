@@ -134,13 +134,15 @@ def test_non_nvfp4_preserves_tp_comm_overlap(fp8cs_config_fn):
 def test_qwen3_30b_vrnvl72_fp8mx_skips_paged_stash_and_fuses_qk_norm_rope():
     cfg = qwen3_30b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config()
 
+    gb300 = qwen3_30b_a3b_pretrain_8gpu_gb300_fp8mx_config()
+
     assert cfg.model.fused_single_qkv_rope is True
     assert cfg.model.moe_paged_stash is False
-    # Keeps the GB300 builder's MBS 8; without paged stash that fits only with the RMSNorm recompute.
-    assert cfg.train.micro_batch_size == qwen3_30b_a3b_pretrain_8gpu_gb300_fp8mx_config().train.micro_batch_size == 8
-    assert cfg.model.recompute_granularity == "selective"
-    assert cfg.model.recompute_modules == ["layernorm"]
+    # Without paged stash, a lower capacity factor keeps GB300's MBS 8 within HBM, with no recompute.
+    assert cfg.model.moe_expert_rank_capacity_factor == 1.25
+    assert cfg.train.micro_batch_size == gb300.train.micro_batch_size == 8
+    assert cfg.model.recompute_granularity is None
     # Static NCCL EP buffers and the full-iteration graph stay; PagedStashRunner handles overflow.
-    assert cfg.model.moe_expert_rank_capacity_factor == 1.5
     assert cfg.model.cuda_graph_impl == "full_iteration"
-    assert qwen3_30b_a3b_pretrain_8gpu_gb300_fp8mx_config().model.moe_paged_stash is True
+    assert gb300.model.moe_paged_stash is True
+    assert gb300.model.moe_expert_rank_capacity_factor == 1.5

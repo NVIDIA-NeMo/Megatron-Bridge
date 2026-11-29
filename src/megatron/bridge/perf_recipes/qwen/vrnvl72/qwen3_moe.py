@@ -150,12 +150,10 @@ def qwen3_30b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
 
-    # Without paged stash, GB300's MBS 8 fits only with the RMSNorm outputs recomputed.
-    cfg.model.recompute_granularity = "selective"
-    cfg.model.recompute_modules = ["layernorm"]
-    # Enough HBM to keep routed-expert activations at capacity size, so skip paged stash's copies.
-    # The capacity factor stays: PagedStashRunner still reruns over-budget steps dropless.
+    # Skip paged stash's copies and keep routed-expert activations at capacity size. A 1.25 capacity
+    # factor (GB300: 1.5) keeps that within HBM at MBS 8; PagedStashRunner still reruns over-budget steps.
     cfg.model.moe_paged_stash = False
+    cfg.model.moe_expert_rank_capacity_factor = 1.25
     # Split QKV, apply the Q/K RMSNorm and RoPE in one Triton kernel (needs MCore with qk_layernorm support).
     cfg.model.fused_single_qkv_rope = True
 
