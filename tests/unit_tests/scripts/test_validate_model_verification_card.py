@@ -46,6 +46,130 @@ def _complete_index_inputs(module):
     return verification_index, items, hardware_groups
 
 
+@pytest.mark.parametrize("token", ["<|im_start|>", "<|im_end|>", "<think>", "</think>"])
+def test_literal_chat_tokens_are_not_placeholders_or_paths(token):
+    module = _load_validator()
+    errors = []
+
+    assert not module._contains_placeholder(token)
+    module._validate_privacy(token, {}, (), errors)
+
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "TODO",
+        "TBD",
+        "PLACEHOLDER",
+        "<model>",
+        "<|unknown|>",
+        "<Think>",
+        "</other>",
+        "<think>TODO</think>",
+        "<|im_start|><model><|im_end|>",
+    ],
+)
+def test_chat_token_exception_does_not_hide_placeholders(value):
+    assert _load_validator()._contains_placeholder(value)
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "127.2.3.4", "::1", "0:0:0:0:0:0:0:1", "[::1]"])
+def test_privacy_accepts_loopback_coordinator(address):
+    module = _load_validator()
+    errors = []
+    command = f"./scripts/inference/infer.sh --coordinator-host {address}"
+
+    module._validate_privacy(command, {"items": {"inference": {"command": command}}}, (), errors)
+
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "10.2.3.4",
+        "172.16.0.1",
+        "192.168.1.2",
+        "8.8.8.8",
+        "0.0.0.0",
+        "128.0.0.1",
+        "127.0.0.999",
+        "127.00.0.1",
+        "::",
+        "fe80::1",
+        "fd00::1",
+        "2001:db8::1",
+        "::ffff:10.2.3.4",
+        "[::ffff:7f00:1]",
+        "[::ffff:127.0.0.1]",
+    ],
+)
+def test_loopback_exception_does_not_hide_other_addresses(address):
+    module = _load_validator()
+    errors = []
+
+    module._validate_privacy(f"127.0.0.1 ::1 <think>{address}</think>", {}, (), errors)
+
+    assert "/: email or IP address detected" in errors
+
+
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        ("<think>/private/checkpoint</think>", "absolute path detected"),
+        ("</think>/private/checkpoint", "absolute path detected"),
+        ("<think>~/checkpoint</think>", "home-directory paths are forbidden"),
+        ("<think>${PRIVATE_ROOT}</think>", "environment reference(s) detected"),
+        ("<think>user@example.com</think>", "email or IP address detected"),
+        ("http://127.0.0.1", "URLs are forbidden"),
+        ("<think>HF_TOKEN=example</think>", "secret assignment detected"),
+    ],
+)
+def test_chat_and_loopback_exceptions_preserve_privacy_checks(value, error):
+    module = _load_validator()
+    errors = []
+
+    module._validate_privacy(value, {}, (), errors)
+
+    assert any(error in message for message in errors)
+
+
+def test_chat_token_exception_preserves_explicit_deny_terms():
+    module = _load_validator()
+    errors = []
+
+    module._validate_privacy("<think>127.0.0.1</think>", {}, ("think", "127.0.0.1"), errors)
+
+    assert errors == ["/: matched caller-supplied deny term #1", "/: matched caller-supplied deny term #2"]
+
+
+def test_verified_inference_accepts_literal_chat_prompt_and_loopback():
+    module = _load_validator()
+    prompt = "<|im_start|>user\\nWhat is two plus two?<|im_end|>\\n<|im_start|>assistant\\n<think></think>"
+    item = {
+        "status": "verified",
+        "precision": "bf16",
+        "command": (
+            "./scripts/inference/infer.sh --nodes 1 --gpus-per-node 4 --task text-generation "
+            f"--prompt $'{prompt}' --coordinator-host 127.0.0.1 --max_new_tokens 32 "
+            "--temperature 0 --top-k 1"
+        ),
+        "last_verified": "2026-09-27",
+        "expected_result": (
+            "One greedy run with a 32-token maximum generated 7 tokens and stopped at EOS. "
+            'The literal completion was "Two plus two equals four."'
+        ),
+    }
+    errors = []
+
+    module._validate_item("inference", item, errors, path=("items", "inference"), model_revision=None)
+    module._validate_privacy(item["command"], {"items": {"inference": item}}, (), errors)
+
+    assert errors == []
+
+
 def _fsdp_metrics():
     return {
         "initial_loss": 12.19034,
@@ -405,3 +529,84 @@ def test_megatron_fsdp_feature_is_scoped_to_fsdp_item():
 
     assert fsdp_errors == []
     assert pretrain_errors == ["/items/pretrain/GB200/enabled_features/megatron_fsdp: allowed only on pretrain_fsdp"]
+
+
+def _import_export_card():
+    validator = _load_validator()
+    return {
+        "title": "Conversion example",
+        "summary": "CPU/GPU import and export verification only.",
+        "verification_scope": "import_export",
+        "verification_index": {"model_level": {"unverified": list(validator.IMPORT_EXPORT_ITEMS)}},
+        "model": {
+            "hf_id": "example/model",
+            "hf_revision": "a" * 40,
+            "architecture": "ExampleForCausalLM",
+            "min_transformers_version": "4.56.2",
+        },
+        "verification_environment": {"base_container": "nvcr.io/nvidia/nemo:26.10", "bridge_commit": "b" * 40},
+        "items": {
+            name: {
+                "status": "unverified",
+                "precision": "bf16",
+                "command": None,
+                "last_verified": None,
+                "expected_result": "Complete conversion and reload the output.",
+            }
+            for name in validator.IMPORT_EXPORT_ITEMS
+        },
+    }
+
+
+def test_import_export_scope_accepts_four_items_without_training():
+    validator = _load_validator()
+    assert validator._validate_card(_import_export_card(), "", ()) == []
+
+
+def test_default_scope_still_requires_full_inventory():
+    validator = _load_validator()
+    card = _import_export_card()
+    del card["verification_scope"]
+    errors = validator._validate_card(card, "", ())
+    assert any("/items/pretrain: required verification item is missing" in error for error in errors)
+    assert any("/verification_index/training" in error for error in errors)
+
+
+@pytest.mark.parametrize("missing", _load_validator().IMPORT_EXPORT_ITEMS)
+def test_import_export_scope_requires_every_conversion_direction(missing):
+    validator = _load_validator()
+    card = _import_export_card()
+    del card["items"][missing]
+    errors = validator._validate_card(card, "", ())
+    assert f"/items/{missing}: required verification item is missing" in errors
+
+
+def test_import_export_scope_rejects_training_and_index_drift():
+    validator = _load_validator()
+    card = _import_export_card()
+    card["items"]["pretrain"] = {}
+    card["verification_index"]["training"] = {}
+    card["verification_index"]["model_level"] = {"verified": list(validator.IMPORT_EXPORT_ITEMS)}
+    errors = validator._validate_card(card, "", ())
+    assert "/items/pretrain: unknown verification item" in errors
+    assert any("/verification_index/training" in error for error in errors)
+    assert any("detailed items project to unverified" in error for error in errors)
+
+
+@pytest.mark.parametrize("scope", ["conversion", "", None, []])
+def test_invalid_verification_scope_is_rejected(scope):
+    validator = _load_validator()
+    card = _import_export_card()
+    card["verification_scope"] = scope
+    assert "/verification_scope: expected full or import_export" in validator._validate_card(card, "", ())
+
+
+def test_import_export_scope_does_not_relax_verified_evidence_requirements():
+    validator = _load_validator()
+    card = _import_export_card()
+    for item in card["items"].values():
+        item["status"] = "verified"
+    card["verification_index"]["model_level"] = {"verified": list(validator.IMPORT_EXPORT_ITEMS)}
+    errors = validator._validate_card(card, "", ())
+    assert any("/items/hf_to_megatron_gpu/command" in error for error in errors)
+    assert any("/items/megatron_to_hf_gpu/last_verified" in error for error in errors)

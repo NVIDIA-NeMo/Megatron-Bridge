@@ -116,12 +116,18 @@ def load_prompts(
 
 
 def build_tokenizer(hf_model_path: str, trust_remote_code: bool | None) -> HFTokenizerAdapter:
-    """Build the HF-backed tokenizer adapter for MCore text generation."""
+    """Build the HF-backed tokenizer adapter for MCore text generation.
+
+    Text is tokenized with the tokenizer's special tokens, so a ``/v1/completions`` prompt starts
+    with BOS as it does with Hugging Face and vLLM. MCore's other paths decide BOS themselves:
+    ``tokenize_prompt`` and ``/v1/chat/completions`` drop a leading BOS and add one back per
+    ``add_BOS``.
+    """
     tokenizer = AutoTokenizer.from_pretrained(
         hf_model_path,
         trust_remote_code=is_safe_repo(hf_path=hf_model_path, trust_remote_code=trust_remote_code),
     )
-    return HFTokenizerAdapter(tokenizer)
+    return HFTokenizerAdapter(tokenizer, add_special_tokens=True)
 
 
 def _apply_provider_parallelism(
@@ -146,6 +152,16 @@ def _apply_provider_parallelism(
     setattr(provider, "pipeline_dtype", dtype)
     setattr(provider, "bf16", dtype == torch.bfloat16)
     setattr(provider, "fp16", dtype == torch.float16)
+    # Training capacity and forced routing must not change inference predictions.
+    setattr(provider, "moe_expert_capacity_factor", None)
+    setattr(provider, "moe_expert_rank_capacity_factor", None)
+    # Backward-only paged stashing also requires a fixed rank capacity.
+    setattr(provider, "moe_paged_stash", False)
+    # NCCL-EP zero-copy requires fixed capacity and cannot serve dropless eager inference.
+    setattr(provider, "moe_ncclep_zero_copy", False)
+    setattr(provider, "moe_pad_expert_input_to_capacity", False)
+    setattr(provider, "moe_router_force_load_balancing", False)
+    setattr(provider, "moe_router_force_biased", None)
     if attention_backend is not None:
         setattr(provider, "attention_backend", AttnBackend[attention_backend])
     is_mla_model = bool(getattr(provider, "multi_latent_attention", False))
@@ -185,6 +201,13 @@ def _megatron_checkpoint_overrides(
         "pipeline_dtype": dtype,
         "bf16": dtype == torch.bfloat16,
         "fp16": dtype == torch.float16,
+        "moe_expert_capacity_factor": None,
+        "moe_expert_rank_capacity_factor": None,
+        "moe_paged_stash": False,
+        "moe_ncclep_zero_copy": False,
+        "moe_pad_expert_input_to_capacity": False,
+        "moe_router_force_load_balancing": False,
+        "moe_router_force_biased": None,
     }
     if attention_backend is not None:
         overrides["attention_backend"] = AttnBackend[attention_backend]

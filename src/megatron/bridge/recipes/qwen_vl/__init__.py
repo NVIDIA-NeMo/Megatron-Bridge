@@ -17,6 +17,15 @@ from .gb200.qwen35_vl import (
     qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config,
     qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config,
     qwen35_vl_35b_a3b_sft_8gpu_gb200_bf16_functional_config,
+    qwen35_vl_35b_a3b_sft_long_context_32gpu_gb200_bf16_config,
+    qwen35_vl_35b_a3b_sft_long_context_32gpu_gb200_fp8mx_config,
+)
+
+# Qwen3.5/Qwen3.6-VL GB300 models
+from .gb300.qwen35_vl import (
+    qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_library_config,
+    qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config,
+    qwen35_vl_397b_a17b_pretrain_config,
 )
 
 # Qwen3-VL models
@@ -70,13 +79,18 @@ from .qwen35_vl import (
     qwen35_vl_800m_peft_config,
     qwen35_vl_800m_sft_config,
 )
+from .qwen38_flash_next import qwen38_flash_next_sft_64gpu_gb200_bf16_config
 
 
 __all__ = [
+    "qwen38_flash_next_sft_64gpu_gb200_bf16_config",
     # Qwen3.5-VL pretrain configs
     "qwen35_vl_9b_pretrain_mock_config",
     "qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config",
     "qwen35_vl_35b_a3b_pretrain_config",
+    "qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_library_config",
+    "qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config",
+    "qwen35_vl_397b_a17b_pretrain_config",
     "qwen35_vl_35b_a3b_pretrain_mock_config",
     "qwen35_vl_122b_a10b_pretrain_mock_config",
     "qwen35_vl_397b_a17b_pretrain_mock_config",
@@ -89,6 +103,8 @@ __all__ = [
     # Qwen3.5-VL SFT configs — MoE
     "qwen35_vl_35b_a3b_sft_config",
     "qwen35_vl_35b_a3b_sft_8gpu_gb200_bf16_functional_config",
+    "qwen35_vl_35b_a3b_sft_long_context_32gpu_gb200_bf16_config",
+    "qwen35_vl_35b_a3b_sft_long_context_32gpu_gb200_fp8mx_config",
     "qwen35_vl_35b_a3b_fsdp_sft_config",
     "qwen35_vl_122b_a10b_sft_config",
     "qwen35_vl_397b_a17b_sft_config",

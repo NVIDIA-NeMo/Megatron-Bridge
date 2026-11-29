@@ -91,11 +91,13 @@ Output:
 """
 
 import argparse
+import contextlib
 import gc
 import importlib
 import io
 import os
 import sys
+from collections.abc import Iterator
 from typing import Optional
 
 import torch
@@ -109,7 +111,18 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoProcessor, AutoTo
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
-from megatron.bridge.utils.common_utils import disable_mtp_for_inference, get_last_rank, print_rank_0
+from megatron.bridge.models.nemotron_omni.inference_inputs import (
+    is_nemotron_omni,
+    load_nemotron_omni_video,
+    nemotron_omni_reference_metadata,
+    prepare_nemotron_omni_inputs,
+)
+from megatron.bridge.utils.common_utils import (
+    disable_mtp_for_inference,
+    get_last_rank,
+    maybe_initialize_distributed,
+    print_rank_0,
+)
 from megatron.bridge.utils.safe_url import is_safe_public_http_url, safe_url_open
 
 
@@ -225,6 +238,8 @@ def is_vision_language_model(
             ),
             **_hf_revision_kwargs(revision),
         )
+        if is_nemotron_omni(config):
+            return True
 
         # Check for VL model indicators in config
         model_type = getattr(config, "model_type", "").lower()
@@ -280,6 +295,8 @@ class SingleBatchIterator:
         image_grid_thw=None,
         inference_context=None,
         mm_token_type_ids=None,
+        imgs_sizes=None,
+        num_frames=None,
     ):
         self.batch = dict(
             tokens=input_ids,
@@ -295,6 +312,10 @@ class SingleBatchIterator:
             self.batch["image_grid_thw"] = image_grid_thw
         if mm_token_type_ids is not None:
             self.batch["mm_token_type_ids"] = mm_token_type_ids
+        if imgs_sizes is not None:
+            self.batch["imgs_sizes"] = imgs_sizes
+        if num_frames is not None:
+            self.batch["num_frames"] = num_frames
 
         self._yielded = False
 
@@ -337,6 +358,9 @@ def vlm_forward_step(data_iterator, model, **kwargs) -> torch.Tensor:
         forward_args["image_grid_thw"] = batch["image_grid_thw"]
     if "mm_token_type_ids" in batch:
         forward_args["mm_token_type_ids"] = batch["mm_token_type_ids"]
+    for key in ("imgs_sizes", "num_frames"):
+        if key in batch:
+            forward_args[key] = batch[key]
 
     def loss_func(x, **kwargs):
         return x
@@ -350,8 +374,26 @@ def vlm_forward_step(data_iterator, model, **kwargs) -> torch.Tensor:
     return output_tensor, loss_func
 
 
+def _build_inference_context(
+    input_ids: torch.Tensor,
+    *,
+    legacy_full_prefix: bool,
+) -> StaticInferenceContext | None:
+    """Build a static inference context unless the legacy full-prefix forward is requested.
+
+    Attention variants such as Core's AbsorbedMLA reject any inference context, so
+    ``--legacy-full-prefix`` runs the comparison as a plain full-prefix forward pass.
+    """
+    if legacy_full_prefix:
+        return None
+    return StaticInferenceContext(
+        max_batch_size=input_ids.size(0),
+        max_sequence_length=input_ids.size(1),
+    )
+
+
 def inference_forward_step(data_iterator, model, **kwargs) -> torch.Tensor:
-    """Run a text-model forward step with an explicit inference context."""
+    """Run a text-model forward step with an explicit (possibly absent) inference context."""
     batch = next(data_iterator)
 
     def loss_func(x, **kwargs):
@@ -516,6 +558,14 @@ def _load_hf_model(args, is_vl_model: bool):
         ),
         **_hf_revision_kwargs(args.hf_revision),
     }
+    if getattr(args, "disable_hf_video_pruning", False):
+        config = AutoConfig.from_pretrained(
+            args.hf_model_path,
+            trust_remote_code=load_kwargs["trust_remote_code"],
+            **_hf_revision_kwargs(args.hf_revision),
+        )
+        config.video_pruning_rate = 0.0
+        load_kwargs["config"] = config
     hf_model = model_class.from_pretrained(args.hf_model_path, **load_kwargs).to(args.hf_device).eval()
     print_rank_0(f"Loaded with {model_class.__name__}")
 
@@ -561,8 +611,13 @@ def _export_and_load_roundtrip_hf_model(args, is_vl_model: bool, megatron_model,
     if _is_rank_0():
         print_rank_0("Loading exported HF model for comparison...")
         model_class = get_model_class(args.model_class, is_vl_model)
+        config_kwargs = {}
+        if getattr(args, "disable_hf_video_pruning", False):
+            config = AutoConfig.from_pretrained(save_path, trust_remote_code=True)
+            config.video_pruning_rate = 0.0
+            config_kwargs["config"] = config
         hf_model = (
-            model_class.from_pretrained(save_path, torch_dtype=torch.bfloat16, trust_remote_code=True)
+            model_class.from_pretrained(save_path, torch_dtype=torch.bfloat16, trust_remote_code=True, **config_kwargs)
             .to(args.hf_device)
             .eval()
         )
@@ -574,10 +629,34 @@ def _export_and_load_roundtrip_hf_model(args, is_vl_model: bool, megatron_model,
     return None
 
 
-def _get_hf_forward_model(hf_model, pixel_values):
+@contextlib.contextmanager
+def _torch_kernel_fallbacks() -> Iterator[None]:
+    """Make transformers' kernel-backed model helpers run their PyTorch references.
+
+    transformers 5.15+ wraps helpers such as NemotronH's ``causal_conv1d_fn`` with
+    ``use_kernel_func_from_hub_with_fallback``, which binds an installed package (``causal_conv1d``,
+    ``mamba_ssm``, ``fla``) once at import without checking the tensor device. Those kernels are
+    CUDA-only, so a CPU forward fails with "Expected x.is_cuda() to be true". Since 5.17 the wrapper
+    calls its PyTorch reference while ``torch.export`` runs; inside this context it always does.
+    """
+    from transformers.integrations import hub_kernels
+
+    is_exporting = getattr(hub_kernels, "is_torchdynamo_exporting", None)
+    if is_exporting is None:
+        yield
+        return
+    print_rank_0("CPU HF reference: kernel-backed transformers helpers, if any, use their PyTorch implementations.")
+    try:
+        hub_kernels.is_torchdynamo_exporting = lambda: True
+        yield
+    finally:
+        hub_kernels.is_torchdynamo_exporting = is_exporting
+
+
+def _get_hf_forward_model(hf_model, pixel_values, pixel_values_videos=None):
     """Select a composite model's language backbone for text-only comparison."""
     language_model = getattr(hf_model, "language_model", None)
-    if pixel_values is None and isinstance(language_model, torch.nn.Module):
+    if pixel_values is None and pixel_values_videos is None and isinstance(language_model, torch.nn.Module):
         print_rank_0("Using the HuggingFace language backbone for a text-only comparison.")
         return language_model
     return hf_model
@@ -592,6 +671,7 @@ def _run_hf_inference(
     *,
     token_type_ids=None,
     mm_token_type_ids=None,
+    pixel_values_videos=None,
 ):
     """Run HuggingFace model inference and return results.
 
@@ -612,7 +692,7 @@ def _run_hf_inference(
     if not _is_rank_0() or hf_model is None:
         return None, None, None, None, None
 
-    hf_forward_model = _get_hf_forward_model(hf_model, pixel_values)
+    hf_forward_model = _get_hf_forward_model(hf_model, pixel_values, pixel_values_videos)
 
     input_device = input_ids.device
     try:
@@ -628,7 +708,13 @@ def _run_hf_inference(
             "attention_mask": torch.ones_like(input_ids, dtype=torch.bool).to(hf_device),
         }
         if pixel_values is not None:
-            hf_inputs["pixel_values"] = pixel_values.to(hf_device)
+            hf_inputs["pixel_values"] = (
+                [value.to(hf_device) for value in pixel_values]
+                if isinstance(pixel_values, (list, tuple))
+                else pixel_values.to(hf_device)
+            )
+        if pixel_values_videos is not None:
+            hf_inputs["pixel_values_videos"] = pixel_values_videos.to(hf_device)
         if image_grid_thw is not None:
             hf_inputs["image_grid_thw"] = image_grid_thw.to(hf_device)
         if token_type_ids is not None:
@@ -636,7 +722,9 @@ def _run_hf_inference(
         if mm_token_type_ids is not None:
             hf_inputs["mm_token_type_ids"] = mm_token_type_ids.to(hf_device)
 
-        hf_output = hf_forward_model(**hf_inputs)
+        on_cpu = torch.device(hf_device).type == "cpu"
+        with _torch_kernel_fallbacks() if on_cpu else contextlib.nullcontext():
+            hf_output = hf_forward_model(**hf_inputs)
 
         # Debug: Check output type
         print_rank_0(f"HF output type: {type(hf_output)}")
@@ -671,12 +759,14 @@ def _run_hf_inference(
         )
 
 
-def _load_hf_reference_logits(path, input_ids, tokenizer):
+def _load_hf_reference_logits(path, input_ids, tokenizer, *, expected_metadata=None):
     """Load rank-0 HF logits produced by a memory-bounded reference forward."""
     if not _is_rank_0():
         return None, None, None, None, None
 
     reference = torch.load(path, map_location="cpu", weights_only=True)
+    if expected_metadata is not None and reference.get("metadata") != expected_metadata:
+        raise ValueError("HF reference does not match the Omni source and native media inputs")
     reference_input_ids = reference.get("input_ids")
     if reference_input_ids is None or not torch.equal(reference_input_ids.cpu(), input_ids.cpu()):
         raise ValueError("HF reference logits were produced from different input token IDs")
@@ -743,6 +833,18 @@ def _load_megatron_model(args):
                 "pipeline_model_parallel_size": pp,
                 "expert_model_parallel_size": ep,
                 "expert_tensor_parallel_size": etp,
+                # Preserve the saved dispatcher/backend, but never drop tokens or
+                # use synthetic routing when comparing against HF inference.
+                "moe_expert_capacity_factor": None,
+                "moe_expert_rank_capacity_factor": None,
+                "moe_paged_stash": False,
+                # Zero-copy NCCL-EP requires the fixed capacity disabled above.
+                "moe_ncclep_zero_copy": False,
+                "moe_pad_expert_input_to_capacity": False,
+                "moe_router_force_load_balancing": False,
+                "moe_router_force_biased": None,
+                # Eager prompts can have unequal or unaligned token counts.
+                "moe_hybridep_pad_uneven_dispatch_inputs": True,
             },
             wrap_with_ddp=False,
         )
@@ -858,6 +960,19 @@ def _broadcast_hf_results(hf_logits, hf_next_token, device):
     return hf_logits, hf_next_token
 
 
+def _check_comparison_result(comparison_passed: bool, device: torch.device) -> None:
+    """Raise on every rank if any comparison rank failed the correlation gate."""
+    if torch.distributed.is_initialized():
+        result = torch.tensor(int(comparison_passed), dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(result, op=torch.distributed.ReduceOp.MIN)
+        comparison_passed = bool(result.item())
+    if not comparison_passed:
+        raise ValueError(
+            "HF/Megatron comparison failed: next tokens must match and cosine similarity "
+            f"must be at least {SIMILARITY_THRESHOLD}. See the comparison output for details."
+        )
+
+
 def compare_models_one_step(args) -> None:
     """Compare 1-step generation between HF and Megatron models with debugging.
 
@@ -874,6 +989,26 @@ def compare_models_one_step(args) -> None:
     # Detect model type
     is_vl_model = is_vision_language_model(args.hf_model_path, args.trust_remote_code, args.hf_revision)
     print_rank_0(f"Detected model type: {'Vision-Language' if is_vl_model else 'Text-only LLM'}")
+    config = AutoConfig.from_pretrained(
+        args.hf_model_path,
+        trust_remote_code=is_safe_repo(trust_remote_code=args.trust_remote_code, hf_path=args.hf_model_path),
+        **_hf_revision_kwargs(args.hf_revision),
+    )
+    is_omni = is_nemotron_omni(config)
+    video_path = getattr(args, "video_path", None)
+    disable_video_pruning = getattr(args, "disable_hf_video_pruning", False)
+    if video_path and (not is_omni or args.image_path):
+        raise ValueError("Video comparison currently requires Nemotron Omni and no simultaneous image input.")
+    if disable_video_pruning and not (is_omni and video_path):
+        raise ValueError("--disable-hf-video-pruning applies only to Omni video comparison.")
+    video_pruning_rate = None
+    if video_path:
+        video_pruning_rate = 0.0 if disable_video_pruning else float(getattr(config, "video_pruning_rate", 0.0))
+        if video_pruning_rate != 0.0:
+            raise ValueError(
+                "Bridge video is unpruned; explicitly use --disable-hf-video-pruning for a matched oracle."
+            )
+        print_rank_0("Comparing unpruned Omni video (HF video_pruning_rate=0); not original pruned-HF behavior.")
 
     # Validate vision requirements
     if args.image_path and not is_vl_model:
@@ -895,11 +1030,37 @@ def compare_models_one_step(args) -> None:
     # Setup tokenizer and processor
     tokenizer, processor = _setup_tokenizer_and_processor(args, is_vl_model)
 
+    # Omni uses the native processor once, then adapts only the media layout for Bridge.
+    omni_inputs = None
+    reference_metadata = None
+    imgs_sizes = num_frames = hf_pixel_values_videos = None
     # Process inputs
     print_rank_0(f"Processing inputs - Prompt: '{args.prompt}', Image: {args.image_path}")
-    input_ids, pixel_values, image_grid_thw, token_type_ids, mm_token_type_ids = process_inputs(
-        tokenizer, processor, args.image_path, args.prompt, is_vl_model, args.tp
-    )
+    if is_omni and (args.image_path or video_path):
+        images = frames = metadata = None
+        if video_path:
+            frames, metadata = load_nemotron_omni_video(video_path, fps=args.video_fps)
+        else:
+            images = [load_image(args.image_path).convert("RGB")]
+        omni_inputs = prepare_nemotron_omni_inputs(
+            processor, prompt=args.prompt, images=images, video_frames=frames, video_metadata=metadata
+        )
+        reference_metadata = nemotron_omni_reference_metadata(
+            omni_inputs,
+            model=args.hf_model_path,
+            revision=args.hf_revision,
+            video_pruning_rate=video_pruning_rate,
+        )
+        input_ids = pad_input_ids_to_tp_multiple(omni_inputs.hf["input_ids"], args.tp, tokenizer.pad_token_id or 0)
+        pixel_values = omni_inputs.bridge["pixel_values"]
+        imgs_sizes = omni_inputs.bridge["imgs_sizes"]
+        num_frames = omni_inputs.bridge["num_frames"]
+        hf_pixel_values_videos = omni_inputs.hf.get("pixel_values_videos")
+        image_grid_thw = token_type_ids = mm_token_type_ids = None
+    else:
+        input_ids, pixel_values, image_grid_thw, token_type_ids, mm_token_type_ids = process_inputs(
+            tokenizer, processor, args.image_path, args.prompt, is_vl_model, args.tp
+        )
 
     # Move to GPU
     input_ids = input_ids.cuda()
@@ -911,6 +1072,9 @@ def compare_models_one_step(args) -> None:
         token_type_ids = token_type_ids.cuda()
     if mm_token_type_ids is not None:
         mm_token_type_ids = mm_token_type_ids.cuda()
+    if imgs_sizes is not None:
+        imgs_sizes = imgs_sizes.cuda()
+        num_frames = num_frames.cuda()
 
     print_rank_0(f"Input shape: {input_ids.shape}")
     print_rank_0(f"Pixel values shape: {pixel_values.shape if pixel_values is not None else 'None'}")
@@ -918,17 +1082,18 @@ def compare_models_one_step(args) -> None:
     # Run HF model forward pass
     if args.hf_logits_path:
         hf_logits, hf_next_token, hf_logits_stats, hf_top5_info, logits_shape = _load_hf_reference_logits(
-            args.hf_logits_path, input_ids, tokenizer
+            args.hf_logits_path, input_ids, tokenizer, expected_metadata=reference_metadata
         )
     else:
         hf_logits, hf_next_token, hf_logits_stats, hf_top5_info, logits_shape = _run_hf_inference(
             hf_model,
             input_ids,
-            pixel_values,
+            omni_inputs.hf.get("pixel_values") if omni_inputs is not None else pixel_values,
             image_grid_thw,
             tokenizer,
             token_type_ids=token_type_ids,
             mm_token_type_ids=mm_token_type_ids,
+            pixel_values_videos=hf_pixel_values_videos,
         )
 
     del hf_model
@@ -942,6 +1107,8 @@ def compare_models_one_step(args) -> None:
         # rank participates in the logits broadcast with the same tensor shape.
         hf_logits, hf_next_token = _broadcast_hf_results(hf_logits, hf_next_token, input_ids.device)
         print_rank_0("HF results broadcast complete.")
+
+    comparison_passed = True
 
     # Run Megatron model forward pass
     print_rank_0("=== RUNNING MEGATRON MODEL (1-STEP) ===")
@@ -975,6 +1142,8 @@ def compare_models_one_step(args) -> None:
                 pixel_values,
                 image_grid_thw,
                 mm_token_type_ids=mm_token_type_ids,
+                imgs_sizes=imgs_sizes,
+                num_frames=num_frames,
             )
             megatron_output = fwd_bwd_function(
                 forward_step_func=vlm_forward_step,
@@ -982,9 +1151,8 @@ def compare_models_one_step(args) -> None:
                 **forward_kwargs,
             )
         else:
-            inference_context = StaticInferenceContext(
-                max_batch_size=input_ids.size(0),
-                max_sequence_length=input_ids.size(1),
+            inference_context = _build_inference_context(
+                input_ids, legacy_full_prefix=getattr(args, "legacy_full_prefix", False)
             )
             iterator = SingleBatchIterator(
                 input_ids,
@@ -1050,6 +1218,7 @@ def compare_models_one_step(args) -> None:
                 print(f"Logits diff - max: {diff.max():.6f}, mean: {diff.mean():.6f}")
                 cosine_sim = torch.cosine_similarity(hf_logits.unsqueeze(0), megatron_logits_cmp.unsqueeze(0))
                 cos_val = cosine_sim.item()
+                comparison_passed = token_match and cos_val >= SIMILARITY_THRESHOLD
                 percent = cos_val * 100.0
                 status_emoji = "✅" if cos_val >= SIMILARITY_THRESHOLD else "❌"
                 limit_text = "within" if cos_val >= SIMILARITY_THRESHOLD else "outside"
@@ -1067,6 +1236,9 @@ def compare_models_one_step(args) -> None:
         # Broadcast Megatron results from last rank to all ranks (following generate_from_hf.py pattern)
         if torch.distributed.is_initialized():
             torch.distributed.broadcast(megatron_next_token, get_last_rank())
+
+        if getattr(args, "fail_on_mismatch", False):
+            _check_comparison_result(comparison_passed, input_ids.device)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1095,19 +1267,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path or URL to the image for vision-language generation (optional).",
     )
     parser.add_argument("--megatron_model_path", type=str, default=None, help="Path to the Megatron model checkpoint")
+    parser.add_argument("--video_path", default=None, help="Video path for Nemotron Omni native-processor comparison.")
+    parser.add_argument("--video-fps", type=float, default=2.0, help="Video frame sampling rate.")
+    parser.add_argument(
+        "--disable-hf-video-pruning",
+        action="store_true",
+        help="Explicitly configure an unpruned Omni HF video oracle matching Bridge; changes the HF reference only.",
+    )
     parser.add_argument(
         "--hf-logits-path",
         default=None,
         help="Optional logits artifact from a memory-bounded HF reference forward.",
+    )
+    parser.add_argument(
+        "--legacy-full-prefix",
+        action="store_true",
+        help=(
+            "Run the Megatron forward without an inference context (plain full-prefix forward). "
+            "Required for attention variants that reject inference contexts, such as AbsorbedMLA."
+        ),
     )
     parser.add_argument("--tp", type=int, default=1, help="Tensor parallelism size")
     parser.add_argument("--pp", type=int, default=1, help="Pipeline parallelism size")
     parser.add_argument("--ep", type=int, default=1, help="Expert parallelism size")
     parser.add_argument("--etp", type=int, default=1, help="Expert tensor parallelism size")
     parser.add_argument(
+        "--fail-on-mismatch",
+        action="store_true",
+        help="Exit with an error on all ranks if next tokens differ or cosine similarity is below 0.99.",
+    )
+    parser.add_argument(
         "--hf-device",
         default="cuda",
-        help="CUDA device used by the rank-0 Hugging Face reference model (for example, cuda:2).",
+        help="Device used by the rank-0 Hugging Face reference model (for example, cuda:2 or cpu).",
     )
     parser.add_argument(
         "--model_class",
@@ -1141,10 +1333,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-if __name__ == "__main__":
-    args = build_parser().parse_args()
+def main(argv: list[str] | None = None) -> None:
+    """Run the comparison and tear down the process group once it has succeeded.
 
+    An error can be raised on one rank only, for example when rank 0 rejects an HF
+    reference produced from other input IDs, while the other ranks wait in a collective.
+    Destroying the process group on that rank can then wait for those ranks forever, as
+    ProcessGroupNCCL2 does, so the error is left to end the process instead, and torchrun
+    then stops the remaining ranks.
+
+    Args:
+        argv: Command-line arguments. Defaults to ``sys.argv[1:]``.
+    """
+    args = build_parser().parse_args(argv)
+
+    maybe_initialize_distributed()
     compare_models_one_step(args)
-
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

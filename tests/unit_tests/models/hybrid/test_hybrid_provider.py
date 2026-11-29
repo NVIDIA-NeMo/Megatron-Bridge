@@ -144,6 +144,38 @@ class TestHybridModelProvider:
                 assert mock_model.call_args.kwargs["hybrid_stack_spec"] is hybrid_provider.default_hybrid_stack_spec
                 assert "logit_dtype" not in mock_model.call_args.kwargs
 
+    @pytest.mark.parametrize(
+        ("pp_first", "pp_last", "vp_stage", "expected_pre", "expected_post"),
+        [
+            (True, False, 0, True, False),
+            (True, False, 1, False, False),
+            (False, True, 0, False, False),
+            (False, True, 1, False, True),
+        ],
+    )
+    def test_provide_routes_virtual_pipeline_stages(self, pp_first, pp_last, vp_stage, expected_pre, expected_post):
+        provider = HybridModelProvider(
+            num_layers=4,
+            hidden_size=128,
+            num_attention_heads=1,
+            vocab_size=1000,
+            pipeline_model_parallel_size=2,
+            virtual_pipeline_model_parallel_size=2,
+            hybrid_layer_pattern="M|M|M|M",
+        )
+        provider._pg_collection = type("PG", (), {"pp": object()})()
+        with (
+            patch.object(hybrid_provider, "MCoreHybridModel", autospec=True) as model,
+            patch.object(hybrid_provider, "is_pp_first_stage", return_value=pp_first),
+            patch.object(hybrid_provider, "is_pp_last_stage", return_value=pp_last),
+        ):
+            provider.provide(vp_stage=vp_stage)
+        kwargs = model.call_args.kwargs
+        assert kwargs["vp_stage"] == vp_stage
+        assert kwargs["pre_process"] is expected_pre
+        assert kwargs["post_process"] is expected_post
+        assert provider._vp_stage == vp_stage
+
     def test_provide_preserves_runtime_config_identity_without_copying_process_groups(self):
         class UncopyableProcessGroupCollection:
             pp = object()
@@ -280,12 +312,15 @@ class TestHybridModelProvider:
         assert resolved_core_attention is DotProductAttention
         assert default_core_attention is TEDotProductAttention
 
-    def test_non_local_attention_keeps_transformer_engine_stack_spec(self):
+    # A quantized checkpoint restores into the TE spec it was quantized in.
+    @pytest.mark.parametrize("restore_modelopt_state", [False, True])
+    def test_non_local_attention_keeps_transformer_engine_stack_spec(self, restore_modelopt_state):
         provider = HybridModelProvider(
             num_layers=2,
             hidden_size=128,
             num_attention_heads=1,
             attention_backend=AttnBackend.flash,
+            restore_modelopt_state=restore_modelopt_state,
         )
 
         resolved_spec = provider._resolve_hybrid_stack_spec()

@@ -62,6 +62,50 @@ class Qwen3VLTransformerConfig(TransformerConfig):
     max_vision_cuda_graph_seq_length: Optional[int] = None
 
 
+def _apply_vision_recompute_config(config: Qwen3VLTransformerConfig, megatron_config: TransformerConfig) -> None:
+    """Resolve an explicit vision policy without changing the decoder configuration."""
+    granularity = getattr(megatron_config, "vision_recompute_granularity", "inherit")
+    method = getattr(megatron_config, "vision_recompute_method", None)
+    num_layers = getattr(megatron_config, "vision_recompute_num_layers", None)
+    modules = getattr(megatron_config, "vision_recompute_modules", None)
+
+    if granularity == "inherit":
+        if any(value is not None for value in (method, num_layers, modules)):
+            raise ValueError("Set vision_recompute_granularity explicitly when specifying vision recompute options.")
+        # Preserve the legacy policy, including the vision config's default selective
+        # modules. Decoder-only modules (e.g. GDN and MoE) must not leak into vision.
+        config.recompute_granularity = megatron_config.recompute_granularity
+        config.recompute_method = megatron_config.recompute_method
+        config.recompute_num_layers = megatron_config.recompute_num_layers
+        return
+
+    if granularity is None:
+        if any(value is not None for value in (method, num_layers, modules)):
+            raise ValueError("Disabled vision recomputation cannot specify method, num_layers, or modules.")
+    elif granularity == "full":
+        if method not in ("uniform", "block"):
+            raise ValueError("Full vision recomputation requires vision_recompute_method='uniform' or 'block'.")
+        if type(num_layers) is not int or not 1 <= num_layers <= config.num_layers:
+            raise ValueError("vision_recompute_num_layers must be an integer between 1 and the vision depth.")
+        if modules is not None:
+            raise ValueError("vision_recompute_modules is only supported for selective vision recomputation.")
+    elif granularity == "selective":
+        if method is not None or num_layers is not None:
+            raise ValueError("Selective vision recomputation cannot specify method or num_layers.")
+        # The TE ViT spec fuses layernorm into QKV/FC1, and has no GDN or MoE.
+        if not modules or any(module not in ("core_attn", "mlp") for module in modules):
+            raise ValueError(
+                "vision_recompute_modules must be a non-empty list containing only 'core_attn' and 'mlp'."
+            )
+    else:
+        raise ValueError("vision_recompute_granularity must be 'inherit', None, 'full', or 'selective'.")
+
+    config.recompute_granularity = granularity
+    config.recompute_method = method
+    config.recompute_num_layers = num_layers
+    config.recompute_modules = list(modules) if modules is not None else []
+
+
 def get_vision_model_config(hf_config, megatron_config=None):
     """
     Get the vision model config for Qwen3VL vision model.
@@ -77,15 +121,21 @@ def get_vision_model_config(hf_config, megatron_config=None):
     )
 
     # apply text model config to vision model config
-    config.recompute_granularity = megatron_config.recompute_granularity
-    config.recompute_method = megatron_config.recompute_method
-    config.recompute_num_layers = megatron_config.recompute_num_layers
+    _apply_vision_recompute_config(config, megatron_config)
     config.tensor_model_parallel_size = megatron_config.tensor_model_parallel_size
     config.enable_cuda_graph = megatron_config.enable_cuda_graph
     config.cuda_graph_use_single_mempool = megatron_config.cuda_graph_use_single_mempool
     config.cuda_graph_retain_backward_graph = megatron_config.cuda_graph_retain_backward_graph
     config.cuda_graph_warmup_steps = megatron_config.cuda_graph_warmup_steps
     config.external_cuda_graph = megatron_config.external_cuda_graph
+
+    # Transformer Engine's attention backend env vars are process-wide, and MCore's
+    # set_attention_backend asserts that every model built in the process agrees on them,
+    # so the vision encoder must use the language model's attention backend.
+    config.attention_backend = getattr(megatron_config, "attention_backend", config.attention_backend)
+    config.flash_attention_version = getattr(
+        megatron_config, "flash_attention_version", config.flash_attention_version
+    )
 
     config.num_moe_experts = None
     config.expert_model_parallel_size = 1
@@ -110,7 +160,9 @@ def get_vision_model_config(hf_config, megatron_config=None):
     # defensively with the same default (``modelling_qwen3_vl/model.py:193``).
     config.deepstack_visual_indexes = deepcopy(getattr(hf_config, "deepstack_visual_indexes", []))
 
-    config.apply_rope_fusion = False
+    # The vision encoder follows the language model's RoPE fusion setting; its per-patch 2D rotary angles take the
+    # same fused path as the language model's MRoPE (see rope.apply_rotary_pos_emb_absolute).
+    config.apply_rope_fusion = getattr(megatron_config, "apply_rope_fusion", False) is True
     config.gated_linear_unit = False  # no gated
     config.activation_func = partial(F.gelu, approximate="tanh")  # hidden_act
     config.kv_channels = config.hidden_size // config.num_attention_heads
@@ -150,6 +202,14 @@ def get_vision_model_config(hf_config, megatron_config=None):
     else:
         config.cuda_graph_impl = "none"
         clear_cuda_graph_modules(config)
+    if config.recompute_granularity == "full" and config.cuda_graph_impl not in (
+        "none",
+        "full_iteration",
+    ):
+        raise ValueError(
+            "Full vision recomputation is incompatible with per-layer vision CUDA graphs. "
+            "Set vision_cuda_graph_impl='none' to disable vision graph capture."
+        )
     # Propagate max vision CUDA graph sequence length from provider
     if megatron_config is not None and hasattr(megatron_config, "max_vision_cuda_graph_seq_length"):
         config.max_vision_cuda_graph_seq_length = megatron_config.max_vision_cuda_graph_seq_length

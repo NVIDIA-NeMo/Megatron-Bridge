@@ -12,15 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import ast
-import inspect
 import logging
 import math
 import re
-import textwrap
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
-from functools import cache
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
@@ -29,8 +26,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import packaging
 import torch
 import torch.nn as nn
-from megatron.core import ModelParallelConfig, dist_checkpointing, parallel_state
+from megatron.core import ModelParallelConfig, dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict, ShardedTensor, ShardedTensorFactory
+from megatron.core.distributed import finalize_model_grads
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear, set_tensor_model_parallel_attributes
 from megatron.core.tensor_parallel.mappings import (
@@ -42,8 +40,10 @@ from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import get_pg_rank, get_pg_size
+from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from megatron.bridge.utils.activation_map import str_to_dtype
+from megatron.bridge.utils.common_utils import warn_rank_0
 from megatron.bridge.utils.import_utils import safe_import_from
 
 
@@ -72,12 +72,6 @@ TEFP8GlobalStateManager, HAVE_TE_FP8_GLOBAL_STATE_MANAGER = safe_import_from(
 TEPytorchGroupedLinear, HAVE_TE_PYTORCH_GROUPED_LINEAR = safe_import_from(
     "transformer_engine.pytorch", "GroupedLinear"
 )
-TEPytorchGroupedLinearAutograd, HAVE_TE_PYTORCH_GROUPED_LINEAR_AUTOGRAD = safe_import_from(
-    "transformer_engine.pytorch.module.grouped_linear", "_GroupedLinear"
-)
-TEPytorchIsCPUOffloadEnabled, HAVE_TE_PYTORCH_CPU_OFFLOAD_STATUS = safe_import_from(
-    "transformer_engine.pytorch.cpu_offload", "is_cpu_offload_enabled"
-)
 TERowParallelLinear, HAVE_TE_ROW_LINEAR = safe_import_from(
     "megatron.core.extensions.transformer_engine", "TERowParallelLinear"
 )
@@ -95,50 +89,6 @@ HAVE_TE = all(
         HAVE_TE_ROW_GRP_LINEAR,
     )
 )
-
-
-@cache
-def _te_grouped_linear_uses_explicit_m_splits(
-    autograd_function: type[torch.autograd.Function],
-) -> bool:
-    """Return whether TE's grouped-linear autograd takes a separate splits tensor."""
-
-    return "m_splits" in inspect.signature(autograd_function.forward).parameters
-
-
-@cache
-def _te_grouped_linear_uses_output_buffers(
-    autograd_function: type[torch.autograd.Function],
-) -> bool:
-    """Return whether TE's grouped-linear autograd takes output buffer tensors."""
-
-    parameters = inspect.signature(autograd_function.forward).parameters
-    return "out" in parameters and "dgrad_out" in parameters
-
-
-@cache
-def _te_grouped_linear_non_tensor_arg_names(
-    autograd_function: type[torch.autograd.Function],
-) -> tuple[str, ...]:
-    """Return the names unpacked from TE's grouped-linear ``non_tensor_args`` tuple."""
-
-    try:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(autograd_function.forward)))
-    except (OSError, SyntaxError, TypeError):
-        return ()
-    for node in ast.walk(tree):
-        if not (
-            isinstance(node, ast.Assign)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "non_tensor_args"
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Tuple)
-        ):
-            continue
-        names = node.targets[0].elts
-        if all(isinstance(name, ast.Name) for name in names):
-            return tuple(name.id for name in names)
-    return ()
 
 
 def _get_pg_collection_from_module(module: object | None) -> ProcessGroupCollection | None:
@@ -940,6 +890,176 @@ def all2all_hp2sp(input_: torch.Tensor, tensor_parallel_group: object | None = N
     return _All2AllHp2Sp.apply(input_, tensor_parallel_group)
 
 
+_EXPERT_PARALLEL_REPLICATED_ATTR = "expert_parallel_replicated"
+_EXPERT_PARALLEL_GRAD_HOOK_ATTR = "_expert_parallel_grad_hook"
+
+
+def _broadcast_shared_expert_weights(weights: list[torch.Tensor], ep_group: object | None) -> None:
+    """Broadcast shared expert adapter weights from EP rank zero so every EP rank starts bitwise identical."""
+
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        return
+    if not weights or ep_group is None or _process_group_size(ep_group) <= 1:
+        return
+
+    src_rank = torch.distributed.get_global_rank(ep_group, 0)
+    with torch.no_grad():
+        for weight in weights:
+            if weight.is_meta:
+                raise RuntimeError("Shared expert adapter parameters must be materialized before EP synchronization")
+            if weight.is_cuda or torch.distributed.get_backend(ep_group) != "nccl":
+                torch.distributed.broadcast(weight, src=src_rank, group=ep_group)
+                continue
+            # NCCL cannot broadcast CPU tensors; stage through the current device.
+            staged_weight = weight.to(torch.device("cuda", torch.cuda.current_device()))
+            torch.distributed.broadcast(staged_weight, src=src_rank, group=ep_group)
+            weight.copy_(staged_weight.cpu())
+
+
+def mark_expert_parallel_replicated(weight: torch.Tensor, *, ep_group: object | None) -> None:
+    """Tag ``weight`` as replicated across expert parallelism so its gradient is summed over EP every step.
+
+    MCore's DDP reduces ``is_expert`` parameters over expert-DP only;
+    :func:`allreduce_expert_parallel_replicated_grads` adds the EP sum once per step. Until
+    :func:`enable_expert_parallel_grad_sync_in_finalize` removes it, a per-microbatch fallback hook sums eagerly
+    computed gradients across EP so training loops that never install the finalize wrapper keep working.
+
+    Args:
+        weight: Parameter replicated across the EP group.
+        ep_group: Expert-model-parallel process group, or ``None`` when expert parallelism is not set up.
+    """
+
+    setattr(weight, _EXPERT_PARALLEL_REPLICATED_ATTR, True)
+    if ep_group is None or _process_group_size(ep_group) <= 1 or not weight.requires_grad:
+        return
+
+    def _allreduce_grad_across_ep(grad: torch.Tensor) -> torch.Tensor:
+        if getattr(weight, "grad_added_to_main_grad", False):
+            # MCore accumulated the real gradient into ``main_grad`` and handed autograd a dummy tensor.
+            warn_rank_0(
+                "Fused weight-gradient accumulation put an expert-parallel replicated adapter gradient into "
+                "main_grad, which the per-layer fallback hook cannot synchronize. Install "
+                "finalize_model_grads_with_expert_adapter_sync as finalize_model_grads_func; otherwise the shared "
+                "adapter weights drift apart across EP ranks."
+            )
+            return grad
+        # Sum across EP first; MCore's expert DDP then reduces across expert-DP and scales expert buffers by
+        # 1 / dp_cp_group.size(), i.e. the full EP x expert-DP data-parallel world.
+        grad = grad.contiguous()
+        torch.distributed.all_reduce(grad, op=torch.distributed.ReduceOp.SUM, group=ep_group)
+        return grad
+
+    setattr(weight, _EXPERT_PARALLEL_GRAD_HOOK_ATTR, weight.register_hook(_allreduce_grad_across_ep))
+
+
+def _expert_parallel_replicated_params(model: nn.Module | list[nn.Module]) -> Iterator[nn.Parameter]:
+    """Yield the parameters tagged by :func:`mark_expert_parallel_replicated`."""
+
+    for model_chunk in model if isinstance(model, list) else [model]:
+        if isinstance(model_chunk, nn.Module):
+            yield from (p for p in model_chunk.parameters() if getattr(p, _EXPERT_PARALLEL_REPLICATED_ATTR, False))
+
+
+def _remove_fallback_hook(param: nn.Parameter) -> bool:
+    """Remove the per-layer fallback hook from ``param``; return whether one was still installed."""
+
+    handle = getattr(param, _EXPERT_PARALLEL_GRAD_HOOK_ATTR, None)
+    if handle is None:
+        return False
+    handle.remove()
+    delattr(param, _EXPERT_PARALLEL_GRAD_HOOK_ATTR)
+    return True
+
+
+def enable_expert_parallel_grad_sync_in_finalize(model: nn.Module | list[nn.Module]) -> int:
+    """Remove the per-layer fallback hooks so :func:`allreduce_expert_parallel_replicated_grads` owns the EP sum.
+
+    Bridge's training setup calls this once the model is wrapped.
+
+    Args:
+        model: Model chunk or list of model chunks, DDP-wrapped or bare.
+
+    Returns:
+        Number of tagged parameters.
+    """
+
+    params = list(_expert_parallel_replicated_params(model))
+    for param in params:
+        _remove_fallback_hook(param)
+    return len(params)
+
+
+def allreduce_expert_parallel_replicated_grads(
+    model: nn.Module | list[nn.Module], *, ep_group: object | None = None
+) -> None:
+    """Sum the tagged parameters' gradients across the EP group once per step, coalesced per dtype.
+
+    Call it after the data-parallel gradient sync (after Megatron-Core's ``finalize_model_grads``), the point
+    where MCore also sums sequence-parallel layernorm gradients across TP. It reads ``main_grad`` under DDP and
+    ``.grad`` otherwise, so fused and eager weight-gradient accumulation give the same result.
+
+    Args:
+        model: Model chunk or list of model chunks, DDP-wrapped or bare.
+        ep_group: Expert-model-parallel group; defaults to MCore's global expert-model-parallel group.
+    """
+
+    params = list(_expert_parallel_replicated_params(model))
+    if not params or not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return
+    if ep_group is None:
+        ep_group = _get_process_group(_get_pg_collection(required_pgs=["ep"]), "ep")
+    if ep_group is None or _process_group_size(ep_group) <= 1:
+        return
+
+    grads_by_dtype: dict[tuple[torch.dtype, torch.device], list[torch.Tensor]] = {}
+    for param in params:
+        hook_was_active = _remove_fallback_hook(param)
+        if not param.requires_grad:
+            continue
+        if hook_was_active and not getattr(param, "grad_added_to_main_grad", False):
+            # The fallback hook already summed this step's eagerly computed gradient.
+            continue
+        grad = getattr(param, "main_grad", None)
+        if grad is None:
+            grad = param.grad
+        if grad is None:
+            continue
+        # Megatron-FSDP keeps gradients as DTensors; reduce the local shard like MCore's finalize step does.
+        grad = getattr(grad, "_local_tensor", grad).data
+        grads_by_dtype.setdefault((grad.dtype, grad.device), []).append(grad)
+
+    for grads in grads_by_dtype.values():
+        if len(grads) == 1:
+            torch.distributed.all_reduce(grads[0], op=torch.distributed.ReduceOp.SUM, group=ep_group)
+            continue
+        coalesced = _flatten_dense_tensors(grads)
+        torch.distributed.all_reduce(coalesced, op=torch.distributed.ReduceOp.SUM, group=ep_group)
+        for grad, synced in zip(grads, _unflatten_dense_tensors(coalesced, grads), strict=True):
+            grad.copy_(synced)
+
+
+def finalize_model_grads_with_expert_adapter_sync(
+    model: list[nn.Module],
+    num_tokens: torch.Tensor | None = None,
+    pg_collection: ProcessGroupCollection | None = None,
+    **kwargs: object,
+) -> None:
+    """Run Megatron-Core's ``finalize_model_grads``, then :func:`allreduce_expert_parallel_replicated_grads`.
+
+    Drop-in replacement for ``config.finalize_model_grads_func``. Bridge's training setup installs it; training
+    loops that call ``finalize_model_grads`` themselves should call this instead.
+
+    Args:
+        model: List of model chunks.
+        num_tokens: Optional global token count used by MCore for per-token loss scaling.
+        pg_collection: Process groups for MCore's finalize step; its ``ep`` group drives the EP sum.
+        **kwargs: Forwarded to ``finalize_model_grads`` (for example ``force_all_reduce``).
+    """
+
+    finalize_model_grads(model, num_tokens, pg_collection=pg_collection, **kwargs)
+    allreduce_expert_parallel_replicated_grads(model, ep_group=_get_process_group(pg_collection, "ep"))
+
+
 class ParallelLinearAdapter(nn.Module):
     """Parallel Linear Adapter for Parameter-Efficient Fine-Tuning (PEFT) in distributed settings.
 
@@ -1370,57 +1490,29 @@ class ParallelLinearAdapter(nn.Module):
 
         return self.is_expert and is_grouped_expert_linear(self.base_linear_name)
 
-    def _allreduce_shared_expert_grad(self, grad: torch.Tensor) -> torch.Tensor:
-        """Sum shared expert adapter grads across EP before expert-DP reduction."""
-
-        if not torch.distributed.is_available() or not torch.distributed.is_initialized():
-            return grad
-        if self.ep_group is None or _process_group_size(self.ep_group) <= 1:
-            return grad
-        # Sum across EP first; MCore expert DDP then reduces across expert-DP
-        # and scales expert buffers by 1 / dp_cp_group.size(), i.e. the full
-        # EP x expert-DP data-parallel world, not just expert-DP.
-        torch.distributed.all_reduce(grad, group=self.ep_group)
-        return grad
-
     def _synchronize_shared_expert_parameters(self) -> None:
         """Broadcast shared expert adapter parameters from EP group rank zero."""
 
-        if not torch.distributed.is_available() or not torch.distributed.is_initialized():
-            return
-        if self.ep_group is None or _process_group_size(self.ep_group) <= 1:
-            return
+        _broadcast_shared_expert_weights(self._shared_expert_weights(), self.ep_group)
 
-        weights = [
+    def _register_shared_expert_grad_sync_hooks(self) -> None:
+        """Keep shared grouped-expert adapters synchronized across EP ranks.
+
+        MCore's expert DDP only reduces over expert-DP; :func:`mark_expert_parallel_replicated` adds the
+        cross-EP sum (once per step from the finalize step, with a per-layer fallback hook until then).
+        """
+
+        for weight in self._shared_expert_weights():
+            mark_expert_parallel_replicated(weight, ep_group=self.ep_group)
+
+    def _shared_expert_weights(self) -> list[torch.Tensor]:
+        """Return the adapter weights shared by every expert on this EP rank."""
+
+        return [
             weight
             for module in (self.linear_in, self.linear_out)
             if isinstance(weight := getattr(module, "weight", None), torch.Tensor)
         ]
-        if not weights:
-            return
-
-        src_rank = torch.distributed.get_global_rank(self.ep_group, 0)
-        with torch.no_grad():
-            for weight in weights:
-                if weight.is_meta:
-                    raise RuntimeError(
-                        "Shared expert adapter parameters must be materialized before EP synchronization"
-                    )
-                if weight.is_cuda or torch.distributed.get_backend(self.ep_group) != "nccl":
-                    torch.distributed.broadcast(weight, src=src_rank, group=self.ep_group)
-                    continue
-
-                staged_weight = weight.to(torch.device("cuda", torch.cuda.current_device()))
-                torch.distributed.broadcast(staged_weight, src=src_rank, group=self.ep_group)
-                weight.copy_(staged_weight.cpu())
-
-    def _register_shared_expert_grad_sync_hooks(self) -> None:
-        """Keep shared grouped-expert adapters synchronized across EP ranks."""
-
-        for module in (self.linear_in, self.linear_out):
-            weight = getattr(module, "weight", None)
-            if isinstance(weight, torch.Tensor) and weight.requires_grad:
-                weight.register_hook(self._allreduce_shared_expert_grad)
 
     def _expert_axis_info(self, sharded_offsets: Tuple) -> Tuple[int, int, int]:
         """Return the global expert-axis sharding metadata for this rank."""
@@ -1902,8 +1994,8 @@ class GroupedExpertLinearAdapter(nn.Module):
         self.base_linear_is_parallel = base_linear_is_parallel
         self.is_expert = True
         self.num_local_experts = num_local_experts
-        # Keep TE helpers outside the module tree so their meta parameters do not
-        # appear in adapter state dicts or optimizer parameter groups.
+        # Keep TE runtime state outside the module tree. Only Bridge's packed
+        # weights belong in adapter checkpoints and optimizer parameter groups.
         self._te_grouped_linear_helpers: Dict[Tuple[str, int, int, int, torch.dtype, torch.device], nn.Module] = {}
         if model_parallel_config is None:
             model_parallel_config = ModelParallelConfig()
@@ -1964,8 +2056,13 @@ class GroupedExpertLinearAdapter(nn.Module):
 
         linear_in_weight = torch.empty(linear_in_shape, device=params_device, dtype=dtype)
         linear_out_weight = torch.empty(linear_out_shape, device=params_device, dtype=dtype)
-        ParallelLinearAdapter._get_init_fn(self, column_init_method)(linear_in_weight)
-        ParallelLinearAdapter._get_init_fn(self, row_init_method)(linear_out_weight)
+        # The weights are stacked per-expert matrices. Resolve the fan-dependent
+        # init methods from the full (unsharded) per-expert dims: a fan read off
+        # the 3-D tensor would scale with ``dim * in_features`` and with the
+        # number of local experts, so the init would depend on EP/ETP size and
+        # start far too small (see ``_get_init_fn``).
+        ParallelLinearAdapter._get_init_fn(self, column_init_method, fan_in=in_features, fan_out=dim)(linear_in_weight)
+        ParallelLinearAdapter._get_init_fn(self, row_init_method, fan_in=dim, fan_out=out_features)(linear_out_weight)
 
         use_expert_process_groups = (
             _process_group_size(
@@ -1991,6 +2088,12 @@ class GroupedExpertLinearAdapter(nn.Module):
             self.dropout = nn.Dropout(dropout)
         else:
             self.dropout = nn.Identity()
+
+    def _apply(self, fn, recurse: bool = True):
+        # Helpers are outside the module tree and hold aliases of adapter
+        # storage. Release them before a device/dtype conversion replaces it.
+        self._te_grouped_linear_helpers.clear()
+        return super()._apply(fn, recurse=recurse)
 
     def _extract_expert_splits(self, args: Tuple, kwargs: Dict) -> List[int]:
         """Extract grouped-expert token splits from wrapped-module call arguments."""
@@ -2065,11 +2168,7 @@ class GroupedExpertLinearAdapter(nn.Module):
     def _can_use_te_grouped_linear_fp8(self, x: torch.Tensor) -> bool:
         """Return whether TE can run the grouped adapter weights through FP8."""
 
-        if not (
-            HAVE_TE_PYTORCH_GROUPED_LINEAR
-            and HAVE_TE_PYTORCH_GROUPED_LINEAR_AUTOGRAD
-            and HAVE_TE_PYTORCH_CPU_OFFLOAD_STATUS
-        ):
+        if not HAVE_TE_PYTORCH_GROUPED_LINEAR:
             return False
         if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
             return False
@@ -2104,14 +2203,10 @@ class GroupedExpertLinearAdapter(nn.Module):
                 num_gemms=num_gemms,
                 in_features=in_features,
                 out_features=out_features,
-                sequence_parallel=False,
-                fuse_wgrad_accumulation=False,
-                tp_group=None,
-                tp_size=1,
                 bias=False,
-                return_bias=False,
                 params_dtype=params_dtype,
-                parallel_mode=None,
+                fuse_wgrad_accumulation=False,
+                use_grouped_tensor=False,
                 device="meta",
             )
             self._te_grouped_linear_helpers[key] = helper
@@ -2125,141 +2220,23 @@ class GroupedExpertLinearAdapter(nn.Module):
         weight: torch.Tensor,
         m_splits: List[int],
         projection: str,
-        active_expert_indices: Tuple[int, ...],
     ) -> torch.Tensor:
-        """Apply externally owned grouped adapter weights through TE's FP8 kernel."""
+        """Apply FP8 grouped linear through TE's public module with Bridge-owned weights."""
 
         device_context = torch.cuda.device(x.device) if x.is_cuda else nullcontext()
         with device_context:
-            return self._forward_te_grouped_linear_fp8_on_current_device(
-                x,
-                weight=weight,
-                m_splits=m_splits,
+            helper = self._get_te_grouped_linear_helper(
                 projection=projection,
-                active_expert_indices=active_expert_indices,
+                num_gemms=self.num_local_experts,
+                in_features=weight.shape[-1],
+                out_features=weight.shape[-2],
+                params_dtype=weight.dtype,
+                device=x.device,
             )
-
-    def _forward_te_grouped_linear_fp8_on_current_device(
-        self,
-        x: torch.Tensor,
-        *,
-        weight: torch.Tensor,
-        m_splits: List[int],
-        projection: str,
-        active_expert_indices: Tuple[int, ...],
-    ) -> torch.Tensor:
-        """Run TE FP8 grouped linear after selecting the input tensor's CUDA device."""
-
-        helper = self._get_te_grouped_linear_helper(
-            projection=projection,
-            num_gemms=self.num_local_experts,
-            in_features=weight.shape[-1],
-            out_features=weight.shape[-2],
-            params_dtype=weight.dtype,
-            device=x.device,
-        )
-        x = helper.prepare_forward(x, num_gemms=self.num_local_experts)
-        try:
-            quantizer_groups = helper._get_quantizers()
-            (
-                input_quantizers,
-                weight_quantizers,
-                output_quantizers,
-                grad_input_quantizers,
-                grad_weight_quantizers,
-                grad_output_quantizers,
-            ) = ([quantizers[expert_idx] for expert_idx in active_expert_indices] for quantizers in quantizer_groups)
-            common_non_tensor_args = (
-                helper.apply_bias,
-                None,
-                helper.fp8,
-                helper.fp8_calibration,
-                helper.wgrad_store,
-                input_quantizers,
-                weight_quantizers,
-                output_quantizers,
-                grad_input_quantizers,
-                grad_weight_quantizers,
-                grad_output_quantizers,
-                helper.fuse_wgrad_accumulation,
-                TEPytorchIsCPUOffloadEnabled(),
-                helper.sequence_parallel,
-                helper.activation_dtype,
-                torch.is_grad_enabled(),
-            )
-            empty_biases = [x.new_empty(0) for _ in range(weight.shape[0])]
-            weights_and_biases = (*[weight[i] for i in range(weight.shape[0])], *empty_biases)
-
-            # TODO: Replace this private FP8 dispatch once Transformer Engine exposes
-            # a public functional grouped-linear API for externally owned weights
-            # (NVIDIA/TransformerEngine#3191).
-            explicit_m_splits = _te_grouped_linear_uses_explicit_m_splits(TEPytorchGroupedLinearAutograd)
-            if explicit_m_splits:
-                te_m_splits = torch.tensor(m_splits, dtype=torch.int64, device="cpu")
-                te_non_tensor_args = (
-                    *common_non_tensor_args,
-                    [None] * weight.shape[0],
-                    False,
-                    None,
-                    helper.save_original_input,
-                    False,
-                )
-                output_buffers = (
-                    (None, None) if _te_grouped_linear_uses_output_buffers(TEPytorchGroupedLinearAutograd) else ()
-                )
-                autograd_args = (
-                    x,
-                    te_m_splits,
-                    te_non_tensor_args,
-                    *output_buffers,
-                    *weights_and_biases,
-                )
-            else:
-                non_tensor_arg_names = _te_grouped_linear_non_tensor_arg_names(TEPytorchGroupedLinearAutograd)
-                if not non_tensor_arg_names:
-                    raise RuntimeError("Unable to determine Transformer Engine grouped-linear argument layout")
-                te_non_tensor_values = {
-                    "m_splits": m_splits,
-                    "use_bias": helper.apply_bias,
-                    "is_first_microbatch": None,
-                    "fp8": helper.fp8,
-                    "fp8_calibration": helper.fp8_calibration,
-                    "wgrad_store": helper.wgrad_store,
-                    "input_quantizers": input_quantizers,
-                    "weight_quantizers": weight_quantizers,
-                    "output_quantizers": output_quantizers,
-                    "grad_input_quantizers": grad_input_quantizers,
-                    "grad_weight_quantizers": grad_weight_quantizers,
-                    "grad_output_quantizers": grad_output_quantizers,
-                    "fuse_wgrad_accumulation": helper.fuse_wgrad_accumulation,
-                    "cpu_offloading": TEPytorchIsCPUOffloadEnabled(),
-                    "sequence_parallel": helper.sequence_parallel,
-                    "activation_dtype": helper.activation_dtype,
-                    "is_grad_enabled": torch.is_grad_enabled(),
-                    "module": helper,
-                    "weight_workspaces": [None] * weight.shape[0],
-                    "cache_weight": False,
-                    "skip_fp8_weight_update": None,
-                    "save_original_input": helper.save_original_input,
-                    "debug": False,
-                }
-                unknown_arg_names = set(non_tensor_arg_names) - te_non_tensor_values.keys()
-                if unknown_arg_names:
-                    raise RuntimeError(
-                        f"Unsupported Transformer Engine grouped-linear arguments: {sorted(unknown_arg_names)}"
-                    )
-                te_non_tensor_args = tuple(te_non_tensor_values[name] for name in non_tensor_arg_names)
-                autograd_args = (x, te_non_tensor_args, *weights_and_biases)
-
-            if torch.is_grad_enabled():
-                result = TEPytorchGroupedLinearAutograd.apply(*autograd_args)
-            else:
-                result = TEPytorchGroupedLinearAutograd.forward(None, *autograd_args)
-            if isinstance(result, tuple):
-                result, _ = result
-            return result
-        finally:
-            helper.end_forward()
+            weights = {f"weight{i}": weight[i] for i in range(self.num_local_experts)}
+            # Keep split sizes on the host. The split-quantize backend consumes
+            # a Python list; a CUDA tensor would require a device-to-host sync.
+            return torch.func.functional_call(helper, weights, (x, m_splits), strict=True)
 
     def _build_grouped_mm_offsets(self, m_splits: List[int], *, device: torch.device) -> torch.Tensor:
         """Build inclusive grouped_mm offsets from per-expert split sizes."""
@@ -2274,7 +2251,6 @@ class GroupedExpertLinearAdapter(nn.Module):
         m_splits: List[int],
         use_te_fp8: bool,
         projection: str,
-        active_expert_indices: Tuple[int, ...],
         offs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Apply one grouped expert projection through the selected grouped backend."""
@@ -2285,7 +2261,6 @@ class GroupedExpertLinearAdapter(nn.Module):
                 weight=weight,
                 m_splits=m_splits,
                 projection=projection,
-                active_expert_indices=active_expert_indices,
             )
         if offs is None:
             offs = self._build_grouped_mm_offsets(m_splits, device=x.device)
@@ -2318,6 +2293,10 @@ class GroupedExpertLinearAdapter(nn.Module):
             if not self.input_is_parallel:
                 hidden = self._gather_along_last_dim(hidden)
             hidden = self.activation(hidden)
+            # Scale the rank-sized bottleneck rather than the full-width output. The
+            # output projection is bias-free, so this is exact and avoids allocating
+            # a second output-sized temporary.
+            hidden = hidden * (self.alpha / self.dim)
 
             if self.config.cpu_offloading and self.config.cpu_offloading_activations:
                 hidden.activation_offloading = True
@@ -2359,15 +2338,18 @@ class GroupedExpertLinearAdapter(nn.Module):
         use_te_fp8 = fp8_enabled and self._can_use_te_grouped_linear_fp8(x)
         use_grouped_mm = not fp8_enabled and self._can_use_grouped_mm(x)
         if not use_te_fp8 and not use_grouped_mm:
-            return self._forward_per_expert(x, expert_splits=expert_splits, expert_tp_size=expert_tp_size) * (
-                self.alpha / self.dim
-            )
+            return self._forward_per_expert(x, expert_splits=expert_splits, expert_tp_size=expert_tp_size)
 
         active_expert_indices = []
         grouped_inputs = []
         padded_splits = []
         pad_lengths = []
-        grouped_padding_multiple = math.lcm(expert_tp_size, 16) if use_te_fp8 else expert_tp_size
+        fp8_alignment = 16
+        if use_te_fp8:
+            recipe = TEFP8GlobalStateManager.get_fp8_recipe()
+            if recipe.mxfp8() or recipe.nvfp4() or recipe.float8_block_scaling():
+                fp8_alignment = 128
+        grouped_padding_multiple = math.lcm(expert_tp_size, fp8_alignment) if use_te_fp8 else expert_tp_size
         start = 0
         for expert_idx, split_size in enumerate(expert_splits):
             if split_size == 0:
@@ -2386,31 +2368,38 @@ class GroupedExpertLinearAdapter(nn.Module):
 
         offs = None if use_te_fp8 else self._build_grouped_mm_offsets(padded_splits, device=x.device)
 
-        active_linear_in = self.linear_in(active_expert_indices)
-        active_expert_tuple = tuple(active_expert_indices)
+        # Keep every expert in its original TE slot, including zero-token experts,
+        # so each expert retains its own FP8 history when routing changes.
+        te_splits = [0] * self.num_local_experts
+        for expert_idx, split_size in zip(active_expert_indices, padded_splits):
+            te_splits[expert_idx] = split_size
+        projection_splits = te_splits if use_te_fp8 else padded_splits
+        active_linear_in = self.linear_in() if use_te_fp8 else self.linear_in(active_expert_indices)
         hidden = self._forward_grouped_projection(
             grouped_input,
             weight=active_linear_in,
-            m_splits=padded_splits,
+            m_splits=projection_splits,
             use_te_fp8=use_te_fp8,
             projection="linear_in",
-            active_expert_indices=active_expert_tuple,
             offs=offs,
         )
         if not self.input_is_parallel:
             hidden = self._gather_along_last_dim(hidden)
         hidden = self.activation(hidden)
+        # Scale the rank-sized bottleneck rather than the full-width output. The
+        # grouped output projection is bias-free, so this is exact and avoids
+        # allocating a second output-sized temporary.
+        hidden = hidden * (self.alpha / self.dim)
 
         if self.config.cpu_offloading and self.config.cpu_offloading_activations:
             hidden.activation_offloading = True
-        active_linear_out = self.linear_out(active_expert_indices)
+        active_linear_out = self.linear_out() if use_te_fp8 else self.linear_out(active_expert_indices)
         expert_output = self._forward_grouped_projection(
             hidden,
             weight=active_linear_out,
-            m_splits=padded_splits,
+            m_splits=projection_splits,
             use_te_fp8=use_te_fp8,
             projection="linear_out",
-            active_expert_indices=active_expert_tuple,
             offs=offs,
         )
         if self.input_is_parallel:
@@ -2420,7 +2409,7 @@ class GroupedExpertLinearAdapter(nn.Module):
             expert_output = self.dropout(expert_output)
 
         if all(pad_len == 0 for pad_len in pad_lengths):
-            return expert_output * (self.alpha / self.dim)
+            return expert_output
 
         outputs = []
         start = 0
@@ -2429,7 +2418,7 @@ class GroupedExpertLinearAdapter(nn.Module):
             outputs.append(unpad_seq_to_mult(output_chunk, pad_len) if pad_len > 0 else output_chunk)
             start += padded_size
 
-        return torch.cat(outputs, dim=0) * (self.alpha / self.dim)
+        return torch.cat(outputs, dim=0)
 
     def sharded_state_dict(
         self,
@@ -2475,59 +2464,6 @@ class GroupedExpertLinearAdapter(nn.Module):
         sharded_state_dict.update(linear_in_sd)
         sharded_state_dict.update(linear_out_sd)
         return sharded_state_dict
-
-
-def _make_cross_ep_replicated(weight: nn.Parameter) -> None:
-    """Mark a weight as logically replicated across the intra-PP-stage group.
-
-    Megatron's DDP routes ``is_expert=True`` parameters through the expert
-    data-parallel group only, which does not span the EP axis. A weight
-    that must stay bit-identical across all EP ranks (e.g., the shared
-    side of :class:`SharedOuterGroupedExpertAdapter`, which a serving
-    engine consumes as a single global LoRA tensor) is otherwise left
-    unsynced. This helper closes that gap with two primitives:
-
-      * a one-shot broadcast from group rank 0 so every rank starts with
-        bit-identical values despite per-rank RNG forks;
-      * a backward hook that SUM all-reduces the gradient across the group
-        so the optimizer step on every rank applies the same update.
-
-    SUM is the correct reduction: each rank's local gradient is the partial
-    loss gradient over its (token, expert) subset, and the total gradient
-    is the sum of those partials. AVG would train at 1/N the intended rate.
-
-    The intra-PP-stage group is ``tensor_and_data_parallel_group`` with
-    context parallel included, which by Megatron's construction equals
-    ETP × EP × EDP — all ranks within the current pipeline stage.
-
-    Args:
-        weight: The parameter to keep replicated across the group. Must
-            be a leaf parameter so the backward hook fires when its
-            gradient is computed.
-    """
-
-    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
-        return
-    try:
-        group = parallel_state.get_tensor_and_data_parallel_group(with_context_parallel=True)
-    except AssertionError:
-        return
-    if torch.distributed.get_world_size(group=group) <= 1:
-        return
-
-    if weight.is_cuda:
-        # NCCL requires CUDA tensors; pre-GPU construction relies on
-        # deterministic init matching across ranks.
-        src_rank = torch.distributed.get_global_rank(group, 0)
-        with torch.no_grad():
-            torch.distributed.broadcast(weight.data, src=src_rank, group=group)
-
-    def _all_reduce_grad(grad: torch.Tensor) -> torch.Tensor:
-        grad = grad.contiguous()
-        torch.distributed.all_reduce(grad, op=torch.distributed.ReduceOp.SUM, group=group)
-        return grad
-
-    weight.register_hook(_all_reduce_grad)
 
 
 class PackedPerExpertLinear(nn.Module):
@@ -2605,9 +2541,10 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
 
     The shared side is an ``is_expert=True`` ``ColumnParallelLinear`` (fc1)
     or ``RowParallelLinear`` (fc2): the TP group is ETP (ETP=1 → local
-    forward), DDP routes the weight through the EDP group, and the
-    logically-replicated cross-EP axis is covered by
-    :func:`_make_cross_ep_replicated`.
+    forward), DDP routes the weight through the EDP group, and
+    :func:`mark_expert_parallel_replicated` keeps the logically-replicated
+    cross-EP axis in sync (summed once per step by
+    :func:`allreduce_expert_parallel_replicated_grads`).
 
     The per-expert side is :class:`PackedPerExpertLinear` (packed 3D weight
     + :func:`torch._grouped_mm`) — kept as a single ``.weight`` Parameter so
@@ -2637,6 +2574,7 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
         base_linear_is_parallel: bool = True,
         params_device: Optional[torch.device] = None,
         params_dtype: Optional[torch.dtype] = None,
+        pg_collection: ProcessGroupCollection | None = None,
     ) -> None:
         """Initialize shared-outer LoRA weights with one shared and one per-expert side."""
 
@@ -2658,13 +2596,19 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
         model_parallel_config.perform_initialization = True
         self.config = model_parallel_config
 
+        self.pg_collection = _get_pg_collection(pg_collection, model_parallel_config, required_pgs=["ep"])
+        self.ep_group = _get_process_group(self.pg_collection, "ep")
+
         # ``input_is_parallel`` selects fc1 (column-parallel base) vs fc2
         # (row-parallel base). Mirrors :class:`ParallelLinearAdapter` and
         # :class:`GroupedExpertLinearAdapter`.
         self._is_fc1 = not input_is_parallel
 
-        column_init = ParallelLinearAdapter._get_init_fn(self, column_init_method)
-        row_init = ParallelLinearAdapter._get_init_fn(self, row_init_method)
+        # Full per-matrix fans: the shared side is a TP-sharded Megatron linear
+        # (initialized per shard) and the per-expert side is initialized one
+        # expert matrix at a time, so both resolve to the same fixed scale.
+        column_init = ParallelLinearAdapter._get_init_fn(self, column_init_method, fan_in=in_features, fan_out=dim)
+        row_init = ParallelLinearAdapter._get_init_fn(self, row_init_method, fan_in=dim, fan_out=out_features)
         if self._is_fc1:
             # Shared A (hidden → rank); per-expert B (rank → 2*intermediate).
             self.linear_in = ColumnParallelLinear(
@@ -2712,10 +2656,10 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
         elif model_parallel_config.fp16:
             self.half()
 
-        # The shared weight is logically replicated across EP; close the gap
-        # that Megatron's expert-DDP routing leaves open.
+        # The shared weight is replicated across EP, which MCore's expert DDP does not cover.
         shared_weight = self.linear_in.weight if self._is_fc1 else self.linear_out.weight
-        _make_cross_ep_replicated(shared_weight)
+        _broadcast_shared_expert_weights([shared_weight], self.ep_group)
+        mark_expert_parallel_replicated(shared_weight, ep_group=self.ep_group)
 
     def forward(self, x: torch.Tensor, m_splits=None) -> torch.Tensor:
         """Forward. ``m_splits`` is the tokens-per-expert split passed through
@@ -2724,21 +2668,27 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
         if self.dropout_position == "pre":
             x = self.dropout(x)
 
+        # Scale the rank-sized bottleneck rather than the full-width output. Both
+        # output projections are bias-free, so this is exact and avoids allocating
+        # a second output-sized temporary.
+        scale = self.alpha / self.dim
         if self._is_fc1:
             # Shared A → activation → per-expert B.
             x, _ = self.linear_in(x)
             x = self.activation(x)
+            x = x * scale
             x, _ = self.linear_out(x, m_splits)
         else:
             # Per-expert A → activation → shared B.
             x, _ = self.linear_in(x, m_splits)
             x = self.activation(x)
+            x = x * scale
             x, _ = self.linear_out(x)
 
         if self.dropout_position == "post":
             x = self.dropout(x)
 
-        return x * (self.alpha / self.dim)
+        return x
 
     def sharded_state_dict(
         self,

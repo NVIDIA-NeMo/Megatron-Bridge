@@ -39,6 +39,24 @@ from megatron.bridge.training.mixed_precision import bf16_mixed
 from megatron.bridge.utils.cuda_graph import clear_cuda_graph_modules, set_cuda_graph_modules
 
 
+def _enable_gdn_conv_fusion(model) -> None:
+    """Enable the GatedDeltaNet pre-gated-delta-rule fusion on a Qwen3.5-VL model.
+
+    Fuses the pre-gated-delta-rule path (causal conv1d + QK L2-norm) into Triton
+    kernels. Qwen3.5-VL runs 3 of every 4 layers as GDN -- 30 of 40 at 35B-A3B,
+    45 of 60 at 397B-A17B -- so the fused path covers most of the step. Measured
+    +5.8% on 8x GB300 with real DataComp Energon (BF16, MBS4/GBS512, EP8, steps
+    101-150, n=50): 20332.0 -> 19214.8 ms/step, 297.0 -> 314.2 TFLOP/s/GPU.
+
+    Requires a Megatron-Core carrying ``gdn_pre_gated_delta_rule_fusion``.
+    Assigning an unknown field on the model config does NOT raise -- it would
+    silently create an unused attribute, leaving the recipe looking enabled
+    while running unfused -- so the guard is deliberate.
+    """
+    if hasattr(type(model), "gdn_pre_gated_delta_rule_fusion") or hasattr(model, "gdn_pre_gated_delta_rule_fusion"):
+        model.gdn_pre_gated_delta_rule_fusion = True
+
+
 def _apply_qwen35_vl_35b_a3b_16gpu_h100_execution_config(cfg: ConfigContainer) -> None:
     """Apply the measured 16-H100 execution policy for Qwen3.5/Qwen3.6-VL 35B-A3B."""
     cfg.model.tensor_model_parallel_size = 1
@@ -46,8 +64,9 @@ def _apply_qwen35_vl_35b_a3b_16gpu_h100_execution_config(cfg: ConfigContainer) -
     cfg.model.pipeline_dtype = torch.bfloat16
     cfg.model.context_parallel_size = 1
     cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.num_layers_in_first_pipeline_stage = 17
-    cfg.model.num_layers_in_last_pipeline_stage = 23
+    # Hybrid counts the attention/GDN and MLP positions separately for each HF block.
+    cfg.model.num_layers_in_first_pipeline_stage = 34
+    cfg.model.num_layers_in_last_pipeline_stage = 46
     cfg.model.expert_model_parallel_size = 8
     cfg.model.expert_tensor_parallel_size = 1
     cfg.model.sequence_parallel = False
@@ -114,7 +133,8 @@ def qwen35_vl_9b_pretrain_4gpu_h100_bf16_mock_config() -> ConfigContainer:
     cfg = _pretrain_common()
 
     hf_path = "Qwen/Qwen3.5-9B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.tensor_model_parallel_size = 4
     cfg.model.pipeline_model_parallel_size = 1
     cfg.model.pipeline_dtype = None
@@ -162,7 +182,8 @@ def qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config() -> ConfigContainer:
     cfg = _pretrain_common()
 
     hf_path = "Qwen/Qwen3.5-27B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.tensor_model_parallel_size = 4
     cfg.model.pipeline_model_parallel_size = 4
     cfg.model.pipeline_dtype = torch.bfloat16
@@ -216,7 +237,8 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_h100_bf16_mock_config() -> ConfigContainer:
     cfg = _pretrain_common()
 
     hf_path = "Qwen/Qwen3.5-35B-A3B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.tensor_model_parallel_size = 4
     cfg.model.pipeline_model_parallel_size = 2
     cfg.model.pipeline_dtype = torch.bfloat16
@@ -228,6 +250,7 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_h100_bf16_mock_config() -> ConfigContainer:
     cfg.model.freeze_vision_projection = False
     cfg.model.seq_length = 4096
     cfg.model.expert_model_parallel_size = 4
+    cfg.model.expert_tensor_parallel_size = 1
 
     cfg.optimizer, cfg.scheduler = distributed_fused_adam_with_cosine_annealing(
         lr_warmup_iters=500,
@@ -293,8 +316,8 @@ def qwen35_vl_35b_a3b_pretrain_config() -> ConfigContainer:
     # The first pipeline stage also owns the vision encoder. Move one language
     # layer to the loss stage to retain activation headroom for variable-shape
     # DataComp images without checkpointing the complete MoE forward.
-    cfg.model.num_layers_in_first_pipeline_stage = 16
-    cfg.model.num_layers_in_last_pipeline_stage = 24
+    cfg.model.num_layers_in_first_pipeline_stage = 32
+    cfg.model.num_layers_in_last_pipeline_stage = 48
     # Variable-shape DataComp images retain more activation memory than the
     # fixed-shape benchmark. Recompute only the measured activation-heavy
     # outputs while retaining the leader's scoped language CUDA graphs.
@@ -334,7 +357,8 @@ def qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config() -> ConfigContain
     cfg = _pretrain_common()
 
     hf_path = "Qwen/Qwen3.5-122B-A10B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.tensor_model_parallel_size = 4
     cfg.model.pipeline_model_parallel_size = 8
     cfg.model.pipeline_dtype = torch.bfloat16
@@ -347,6 +371,7 @@ def qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config() -> ConfigContain
     cfg.model.freeze_vision_projection = False
     cfg.model.seq_length = 4096
     cfg.model.expert_model_parallel_size = 8
+    cfg.model.expert_tensor_parallel_size = 1
 
     cfg.optimizer, cfg.scheduler = distributed_fused_adam_with_cosine_annealing(
         lr_warmup_iters=500,
@@ -385,7 +410,8 @@ def qwen35_vl_397b_a17b_pretrain_512gpu_h100_bf16_mock_config() -> ConfigContain
     cfg = _pretrain_common()
 
     hf_path = "Qwen/Qwen3.5-397B-A17B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.tensor_model_parallel_size = 4
     cfg.model.pipeline_model_parallel_size = 16
     cfg.model.pipeline_dtype = torch.bfloat16
@@ -398,6 +424,7 @@ def qwen35_vl_397b_a17b_pretrain_512gpu_h100_bf16_mock_config() -> ConfigContain
     cfg.model.freeze_vision_projection = False
     cfg.model.seq_length = 4096
     cfg.model.expert_model_parallel_size = 16
+    cfg.model.expert_tensor_parallel_size = 1
 
     cfg.optimizer, cfg.scheduler = distributed_fused_adam_with_cosine_annealing(
         lr_warmup_iters=500,
@@ -450,7 +477,8 @@ def qwen35_vl_800m_sft_1gpu_h100_bf16_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-0.8B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -550,7 +578,8 @@ def qwen35_vl_2b_sft_1gpu_h100_bf16_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-2B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -650,7 +679,8 @@ def qwen35_vl_4b_sft_2gpu_h100_bf16_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-4B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -750,7 +780,8 @@ def qwen35_vl_9b_sft_4gpu_h100_bf16_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-9B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -840,7 +871,8 @@ def qwen35_vl_27b_sft_16gpu_h100_bf16_config() -> ConfigContainer:
     """Return a full SFT config for Qwen3.5-VL 27B (dense).
 
     Default configuration: 16 GPUs
-    - TP=4, PP=4
+    - TP=4, PP=4, sequence parallel
+    - Selective activation recompute: core_attn, gdn_norm_out and mlp
     - LR=5e-6 (full SFT)
     - Sequence length: 4096
     """
@@ -848,7 +880,8 @@ def qwen35_vl_27b_sft_16gpu_h100_bf16_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-27B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -857,7 +890,7 @@ def qwen35_vl_27b_sft_16gpu_h100_bf16_config() -> ConfigContainer:
     cfg.model.pipeline_dtype = torch.bfloat16
     cfg.model.virtual_pipeline_model_parallel_size = None
     cfg.model.context_parallel_size = 1
-    cfg.model.sequence_parallel = False
+    cfg.model.sequence_parallel = True
 
     # VLM-specific settings
     cfg.model.freeze_language_model = False
@@ -878,9 +911,13 @@ def qwen35_vl_27b_sft_16gpu_h100_bf16_config() -> ConfigContainer:
     cfg.model.cross_entropy_loss_fusion = True
     cfg.model.cross_entropy_fusion_impl = "native"
 
-    # Memory saving
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
+    # Memory saving: at MBS 4 the first pipeline stage runs out of 80 GB H100 memory in the first
+    # iteration without activation recompute, even with sequence parallelism, and also when only
+    # core_attn and gdn_norm_out are recomputed. Adding the dense MLP fits, at about 72.6 of 79.1 GiB
+    # reserved on the first stage and 5.7 s per step for MedPix SFT on 16 H100s (2026-11-02). For more
+    # headroom, one-layer full-uniform recompute peaks at about 51 GiB at 6.2 s per step.
+    cfg.model.recompute_granularity = "selective"
+    cfg.model.recompute_modules = ["core_attn", "gdn_norm_out", "mlp"]
     cfg.model.recompute_method = None
     cfg.model.recompute_num_layers = None
     cfg.model.fine_grained_activation_offloading = False
@@ -930,6 +967,11 @@ def qwen35_vl_27b_sft_16gpu_h100_bf16_config() -> ConfigContainer:
     # Keep the complete process environment visible on the recipe.
     cfg.env_vars = {
         **COMMON_RECIPE_ENV_VARS,
+        # PyTorch builds that back the nccl backend with ProcessGroupNCCL2 (NeMo 26.12 images) create every
+        # process group's NCCL communicator eagerly: 8.6 GiB per GPU outside PyTorch instead of at most 4.9 GiB,
+        # so the first pipeline stage runs out of memory at step 2 of MedPix SFT on 16 H100s. 0 keeps the
+        # communicators lazy, as on earlier images; builds without the switch ignore it.
+        "TORCH_DIST_USE_NCCL2": 0,
     }
     return cfg
 
@@ -952,7 +994,8 @@ def _qwen35_vl_35b_a3b_sft_base_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-35B-A3B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -1161,7 +1204,8 @@ def qwen35_vl_35b_a3b_sft_2gpu_h100_bf16_fsdp_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-35B-A3B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -1283,7 +1327,8 @@ def qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-122B-A10B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -1395,7 +1440,8 @@ def qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config() -> ConfigContainer:
 
     # Model config
     hf_path = "Qwen/Qwen3.5-397B-A17B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -1515,7 +1561,8 @@ def qwen35_vl_800m_peft_1gpu_h100_bf16_config(
 
     # Model config
     hf_path = "Qwen/Qwen3.5-0.8B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -1616,7 +1663,8 @@ def qwen35_vl_2b_peft_1gpu_h100_bf16_config(
 
     # Model config
     hf_path = "Qwen/Qwen3.5-2B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -1717,7 +1765,8 @@ def qwen35_vl_4b_peft_1gpu_h100_bf16_config(
 
     # Model config
     hf_path = "Qwen/Qwen3.5-4B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -1818,7 +1867,8 @@ def qwen35_vl_9b_peft_1gpu_h100_bf16_config(
 
     # Model config
     hf_path = "Qwen/Qwen3.5-9B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -1919,7 +1969,8 @@ def qwen35_vl_27b_peft_2gpu_h100_bf16_config(
 
     # Model config
     hf_path = "Qwen/Qwen3.5-27B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -2025,7 +2076,8 @@ def qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config(
 
     # Model config
     hf_path = "Qwen/Qwen3.5-35B-A3B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -2167,7 +2219,8 @@ def qwen35_vl_122b_a10b_peft_8gpu_h100_bf16_config(
 
     # Model config
     hf_path = "Qwen/Qwen3.5-122B-A10B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings
@@ -2282,7 +2335,8 @@ def qwen35_vl_397b_a17b_peft_32gpu_h100_bf16_config(
 
     # Model config
     hf_path = "Qwen/Qwen3.5-397B-A17B"
-    cfg.model = AutoBridge.from_hf_pretrained(hf_path).to_megatron_provider(load_weights=False)
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    _enable_gdn_conv_fusion(cfg.model)
     cfg.model.seq_length = 4096
 
     # Parallelism settings

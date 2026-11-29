@@ -37,6 +37,7 @@ from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from transformers import AutoConfig, AutoProcessor, AutoTokenizer, GenerationConfig
 from vlm_generation_utils import (
     decode_generated_tokens,
+    load_image,
     pad_input_ids_to_tp_multiple,
     patch_kimi_vision_processor,
     process_image_inputs,
@@ -47,6 +48,11 @@ from vlm_generation_utils import (
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
+from megatron.bridge.models.nemotron_omni.inference_inputs import (
+    is_nemotron_omni,
+    load_nemotron_omni_video,
+    prepare_nemotron_omni_inputs,
+)
 from megatron.bridge.utils.common_utils import (
     get_last_rank,
     maybe_initialize_distributed,
@@ -76,6 +82,8 @@ class SingleBatchIterator:
         pixel_values_videos=None,
         video_grid_thw=None,
         image_position_ids=None,
+        imgs_sizes=None,
+        num_frames=None,
     ):
         self.batch = dict(
             tokens=input_ids,
@@ -96,6 +104,10 @@ class SingleBatchIterator:
             self.batch["video_grid_thw"] = video_grid_thw
         if image_position_ids is not None:
             self.batch["image_position_ids"] = image_position_ids
+        if imgs_sizes is not None:
+            self.batch["imgs_sizes"] = imgs_sizes
+        if num_frames is not None:
+            self.batch["num_frames"] = num_frames
         self._yielded = False
 
     def __iter__(self):
@@ -124,6 +136,8 @@ def vlm_forward_step(data_iterator, model, **kwargs) -> torch.Tensor:
         "pixel_values_videos",
         "video_grid_thw",
         "image_position_ids",
+        "imgs_sizes",
+        "num_frames",
     ):
         if key in batch:
             forward_args[key] = batch[key]
@@ -233,6 +247,8 @@ def main(args) -> None:
     is_gemma4 = "gemma4" in model_type
     is_minimax = model_type == "minimax_m3_vl"
     is_mistral3 = model_type == "mistral3"
+    is_inkling2 = model_type == "inkling2"
+    is_omni = is_nemotron_omni(config)
 
     # ------------------------------------------------------------------
     # Load model
@@ -278,6 +294,15 @@ def main(args) -> None:
             "expert_tensor_parallel_size": etp,
             "pipeline_dtype": torch.bfloat16,
             "deterministic_mode": args.deterministic,
+            # Preserve the saved dispatcher, but never drop tokens or force routing in inference.
+            "moe_expert_capacity_factor": None,
+            "moe_expert_rank_capacity_factor": None,
+            "moe_paged_stash": False,
+            "moe_ncclep_zero_copy": False,
+            "moe_pad_expert_input_to_capacity": False,
+            "moe_router_force_load_balancing": False,
+            "moe_router_force_biased": None,
+            "moe_hybridep_pad_uneven_dispatch_inputs": True,
         }
         if args.pp_layout:
             mp_overrides["pipeline_model_parallel_layout"] = args.pp_layout
@@ -338,11 +363,17 @@ def main(args) -> None:
     )
     if is_kimi:
         patch_kimi_vision_processor(args.hf_model_path)
-    processor = AutoProcessor.from_pretrained(
-        args.hf_model_path,
-        trust_remote_code=trust_remote,
-        **_hf_revision_kwargs(args.hf_revision),
-    )
+    if is_inkling2:
+        # Imported here: the Inkling package requires Transformers >= 5.23.
+        from megatron.bridge.models.inkling import Inkling2Processor
+
+        processor = Inkling2Processor.from_pretrained(args.hf_model_path, **_hf_revision_kwargs(args.hf_revision))
+    else:
+        processor = AutoProcessor.from_pretrained(
+            args.hf_model_path,
+            trust_remote_code=trust_remote,
+            **_hf_revision_kwargs(args.hf_revision),
+        )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     pad_token_id = tokenizer.pad_token_id or 0
@@ -352,8 +383,24 @@ def main(args) -> None:
     # ------------------------------------------------------------------
     pixel_values = image_grid_thw = image_sizes = mm_token_type_ids = image_position_ids = None
     pixel_values_videos = video_grid_thw = None
+    imgs_sizes = num_frames = None
 
-    if args.video_path:
+    if is_omni and (args.video_path or args.image_path or args.image_paths):
+        if args.video_path and (args.image_path or args.image_paths):
+            raise ValueError("Choose Omni image inputs or one video, not both.")
+        frames = metadata = images = None
+        if args.video_path:
+            frames, metadata = load_nemotron_omni_video(args.video_path, fps=args.video_fps)
+        else:
+            images = [load_image(path).convert("RGB") for path in (args.image_paths or [args.image_path])]
+        omni_inputs = prepare_nemotron_omni_inputs(
+            processor, prompt=args.prompt, images=images, video_frames=frames, video_metadata=metadata
+        )
+        input_ids_raw = omni_inputs.hf["input_ids"]
+        pixel_values = omni_inputs.bridge["pixel_values"]
+        imgs_sizes = omni_inputs.bridge["imgs_sizes"]
+        num_frames = omni_inputs.bridge["num_frames"]
+    elif args.video_path:
         input_ids_raw, pixel_values_videos, video_grid_thw = process_video_inputs(
             processor, args.video_path, args.prompt, fps=args.video_fps
         )
@@ -377,6 +424,7 @@ def main(args) -> None:
             is_kimi=is_kimi,
             is_minimax=is_minimax,
             is_mistral3=is_mistral3,
+            is_inkling2=is_inkling2,
             image_token_id=image_token_id,
         )
 
@@ -388,6 +436,8 @@ def main(args) -> None:
     pixel_values_videos = to_cuda(pixel_values_videos)
     video_grid_thw = to_cuda(video_grid_thw)
     image_position_ids = to_cuda(image_position_ids)
+    imgs_sizes = to_cuda(imgs_sizes)
+    num_frames = to_cuda(num_frames)
 
     # ------------------------------------------------------------------
     # Greedy generation loop
@@ -413,11 +463,24 @@ def main(args) -> None:
             print_rank_0(f"Generation step {step}")
 
             real_seq_len = generated_ids.size(1)
-            input_ids = pad_input_ids_to_tp_multiple(generated_ids, tp, pad_token_id)
+            input_ids = generated_ids
+            if args.pad_to_length is not None:
+                if real_seq_len > args.pad_to_length:
+                    raise ValueError(
+                        f"The sequence reached {real_seq_len} tokens; raise --pad_to_length above "
+                        f"{args.pad_to_length} to cover the prompt and --max_new_tokens."
+                    )
+                # Positions before the padding do not see it, so the next token is unchanged.
+                input_ids = torch.nn.functional.pad(
+                    input_ids, (0, args.pad_to_length - real_seq_len), value=pad_token_id
+                )
+            input_ids = pad_input_ids_to_tp_multiple(input_ids, tp, pad_token_id)
 
             mm_ids_padded = None
             if mm_token_type_ids is not None:
-                mm_ids_padded = pad_input_ids_to_tp_multiple(mm_token_type_ids, tp, 0)
+                mm_ids_padded = torch.nn.functional.pad(
+                    mm_token_type_ids, (0, input_ids.size(1) - mm_token_type_ids.size(1)), value=0
+                )
 
             position_ids = (
                 torch.arange(input_ids.size(1), dtype=torch.long, device=input_ids.device)
@@ -437,6 +500,8 @@ def main(args) -> None:
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
                 image_position_ids=image_position_ids,
+                imgs_sizes=imgs_sizes,
+                num_frames=num_frames,
             )
 
             output = fwd_bwd_function(
@@ -507,6 +572,16 @@ if __name__ == "__main__":
     )
     parser.add_argument("--prompt", type=str, default="Describe this image.", help="Input prompt.")
     parser.add_argument("--max_new_tokens", type=int, default=20, help="Maximum number of new tokens to generate.")
+    parser.add_argument(
+        "--pad_to_length",
+        type=int,
+        default=None,
+        help=(
+            "Right-pad every step's input to this many tokens, so that models whose attention is compiled for a "
+            "fixed sequence length, such as Inkling2's FlexAttention, compile once instead of at every step. It must "
+            "cover the prompt plus --max_new_tokens."
+        ),
+    )
     parser.add_argument("--tp", type=int, default=1, help="Tensor parallelism size")
     parser.add_argument("--pp", type=int, default=1, help="Pipeline parallelism size")
     parser.add_argument("--ep", type=int, default=1, help="Expert parallelism size")
@@ -521,9 +596,9 @@ if __name__ == "__main__":
         type=str,
         nargs="+",
         default=None,
-        help="Paths to N image files in order (multi-image; Qwen-family only).",
+        help="Paths to N image files in order (multi-image; Qwen or Nemotron Omni).",
     )
-    parser.add_argument("--video_path", type=str, default=None, help="Path to a video file (Qwen-family only).")
+    parser.add_argument("--video_path", type=str, default=None, help="Path to a video file (Qwen or Nemotron Omni).")
     parser.add_argument(
         "--video_fps", type=float, default=2.0, help="Frames per second to sample from the video (default: 2.0)."
     )

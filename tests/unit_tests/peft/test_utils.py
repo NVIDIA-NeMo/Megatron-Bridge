@@ -33,14 +33,19 @@ from megatron.bridge.peft import utils as peft_utils
 from megatron.bridge.peft.utils import (
     GroupedExpertLinearAdapter,
     ParallelLinearAdapter,
+    SharedOuterGroupedExpertAdapter,
     all2all_hp2sp,
+    allreduce_expert_parallel_replicated_grads,
+    enable_expert_parallel_grad_sync_in_finalize,
     enable_legacy_shared_expert_adapter_loading,
+    finalize_model_grads_with_expert_adapter_sync,
     get_adapter_attributes_from_linear,
     init_method_const,
     init_method_kaiming_uniform,
     init_method_normal,
     is_expert_linear,
     is_grouped_expert_linear,
+    mark_expert_parallel_replicated,
     pad_seq_to_mult,
     unpad_seq_to_mult,
     wildcard_match,
@@ -1121,6 +1126,63 @@ class TestParallelLinearAdapter:
         torch.testing.assert_close(mock_linear_in.weight, staged_weights[0])
         torch.testing.assert_close(mock_linear_out.weight, staged_weights[1])
 
+    @staticmethod
+    def _make_shared_expert_adapter(mock_config, mock_col_linear):
+        """Build a mocked shared grouped-expert adapter and return its (linear_in, linear_out) mocks."""
+        mock_linear_in = Mock()
+        mock_linear_out = Mock()
+        mock_linear_in.weight = nn.Parameter(torch.ones(2, 2))
+        mock_linear_out.weight = nn.Parameter(torch.ones(2, 2))
+        mock_col_linear.side_effect = [mock_linear_in, mock_linear_out]
+        mock_config._pg_collection = make_mock_pg_collection(ep_size=2)
+        ParallelLinearAdapter(
+            in_features=2,
+            out_features=2,
+            dim=2,
+            base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
+            is_expert=True,
+            model_parallel_config=mock_config,
+        )
+        return mock_linear_in, mock_linear_out
+
+    @patch("megatron.bridge.peft.utils.ColumnParallelLinear")
+    @patch("megatron.bridge.peft.utils.RowParallelLinear")
+    def test_parallel_linear_adapter_grouped_expert_shared_adapter_hook_skips_fused_main_grad(
+        self, mock_row_linear, mock_col_linear, mock_config
+    ):
+        """With fused wgrad accumulation autograd only carries MCore's dummy; the hook must not reduce it."""
+        mock_linear_in, mock_linear_out = self._make_shared_expert_adapter(mock_config, mock_col_linear)
+        for weight in (mock_linear_in.weight, mock_linear_out.weight):
+            # MCore's fused path sets this before returning its dummy weight gradient.
+            weight.grad_added_to_main_grad = True
+
+        with (
+            patch.dict("os.environ", {"RANK": "0"}),
+            patch("torch.distributed.all_reduce") as mock_all_reduce,
+            pytest.warns(UserWarning, match="main_grad"),
+        ):
+            (mock_linear_in.weight.sum() + mock_linear_out.weight.sum()).backward()
+
+        mock_all_reduce.assert_not_called()
+
+    @patch("megatron.bridge.peft.utils.ColumnParallelLinear")
+    @patch("megatron.bridge.peft.utils.RowParallelLinear")
+    def test_parallel_linear_adapter_grouped_expert_shared_adapter_hook_removed_by_finalize_sync(
+        self, mock_row_linear, mock_col_linear, mock_config
+    ):
+        """Once finalize-time synchronization is enabled, backward issues no per-layer collectives."""
+        mock_linear_in, mock_linear_out = self._make_shared_expert_adapter(mock_config, mock_col_linear)
+        holder = nn.ParameterList([mock_linear_in.weight, mock_linear_out.weight])
+        assert enable_expert_parallel_grad_sync_in_finalize(holder) == 2
+
+        with patch("torch.distributed.all_reduce") as mock_all_reduce:
+            (mock_linear_in.weight.sum() + mock_linear_out.weight.sum()).backward()
+
+        mock_all_reduce.assert_not_called()
+        for weight in (mock_linear_in.weight, mock_linear_out.weight):
+            assert weight.expert_parallel_replicated is True
+            assert not hasattr(weight, "_expert_parallel_grad_hook")
+
     @patch("megatron.bridge.peft.utils.ColumnParallelLinear")
     @patch("megatron.bridge.peft.utils.RowParallelLinear")
     def test_parallel_linear_adapter_grouped_expert_swiglu_sharded_state_dict_uses_expert_axis(
@@ -1414,8 +1476,280 @@ class TestParallelLinearAdapter:
         assert "adapter.linear_in._extra_state" in result
 
 
+class TestExpertParallelReplicatedGradSync:
+    """Finalize-time synchronization of EP-replicated adapter gradients."""
+
+    @staticmethod
+    def _double_in_place(tensor, op=None, group=None):
+        """Stand-in for a SUM all-reduce between two ranks holding identical values."""
+        tensor.mul_(2)
+
+    def test_mark_without_expert_parallelism_only_tags_the_weight(self):
+        weight = nn.Parameter(torch.ones(2, 2))
+        mark_expert_parallel_replicated(weight, ep_group=None)
+        assert weight.expert_parallel_replicated is True
+        assert not hasattr(weight, "_expert_parallel_grad_hook")
+
+        with patch("torch.distributed.all_reduce") as mock_all_reduce:
+            weight.sum().backward()
+        mock_all_reduce.assert_not_called()
+
+    def test_allreduce_coalesces_main_grads_per_dtype(self):
+        ep_group = MockProcessGroup(size=2)
+        first = nn.Parameter(torch.ones(2, 2))
+        second = nn.Parameter(torch.ones(3))
+        third = nn.Parameter(torch.ones(2, dtype=torch.float64))
+        for index, param in enumerate((first, second, third), start=1):
+            mark_expert_parallel_replicated(param, ep_group=ep_group)
+            param.main_grad = torch.full_like(param, float(index))
+            # Fused wgrad path: the still-installed hook only saw a dummy, so finalize must reduce main_grad.
+            param.grad_added_to_main_grad = True
+        holder = nn.ParameterList([first, second, third])
+
+        with (
+            patch("torch.distributed.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.all_reduce", side_effect=self._double_in_place) as mock_all_reduce,
+        ):
+            allreduce_expert_parallel_replicated_grads([holder], ep_group=ep_group)
+
+        # One coalesced collective for the two float32 params, one in-place collective for the float64 param.
+        assert mock_all_reduce.call_count == 2
+        for call in mock_all_reduce.call_args_list:
+            assert call.kwargs["group"] is ep_group
+            assert call.kwargs["op"] is torch.distributed.ReduceOp.SUM
+        torch.testing.assert_close(first.main_grad, torch.full_like(first, 2.0))
+        torch.testing.assert_close(second.main_grad, torch.full_like(second, 4.0))
+        torch.testing.assert_close(third.main_grad, torch.full_like(third, 6.0))
+        for param in (first, second, third):
+            assert not hasattr(param, "_expert_parallel_grad_hook")
+
+    def test_allreduce_skips_hook_summed_and_frozen_params(self):
+        ep_group = MockProcessGroup(size=2)
+        finalize_owned = nn.Parameter(torch.ones(2))
+        finalize_owned.grad = torch.full((2,), 3.0)
+        hook_summed = nn.Parameter(torch.ones(2))
+        hook_summed.grad = torch.full((2,), 5.0)
+        frozen = nn.Parameter(torch.ones(2), requires_grad=False)
+        for param in (finalize_owned, hook_summed, frozen):
+            mark_expert_parallel_replicated(param, ep_group=ep_group)
+        # Bridge's setup removes the hooks before the first step; a loop that never did keeps summing per layer,
+        # so an eagerly accumulated gradient with its hook still installed must not be summed twice.
+        assert enable_expert_parallel_grad_sync_in_finalize(nn.ParameterList([finalize_owned])) == 1
+        holder = nn.ParameterList([finalize_owned, hook_summed, frozen])
+
+        with (
+            patch("torch.distributed.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.all_reduce", side_effect=self._double_in_place) as mock_all_reduce,
+        ):
+            allreduce_expert_parallel_replicated_grads([holder], ep_group=ep_group)
+
+        assert mock_all_reduce.call_count == 1
+        torch.testing.assert_close(finalize_owned.grad, torch.full((2,), 6.0))
+        torch.testing.assert_close(hook_summed.grad, torch.full((2,), 5.0))
+        assert not hasattr(hook_summed, "_expert_parallel_grad_hook")
+        assert frozen.grad is None
+
+    def test_allreduce_is_noop_without_expert_parallelism(self):
+        ep_group = MockProcessGroup(size=1)
+        param = nn.Parameter(torch.ones(2))
+        mark_expert_parallel_replicated(param, ep_group=ep_group)
+        param.grad = torch.ones(2)
+
+        with (
+            patch("torch.distributed.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.all_reduce") as mock_all_reduce,
+        ):
+            allreduce_expert_parallel_replicated_grads([nn.ParameterList([param])], ep_group=ep_group)
+
+        mock_all_reduce.assert_not_called()
+        torch.testing.assert_close(param.grad, torch.ones(2))
+
+    def test_finalize_wrapper_runs_mcore_finalize_then_expert_sync(self):
+        calls = []
+        pg_collection = make_mock_pg_collection(ep_size=2)
+        model = [nn.Linear(2, 2)]
+
+        with (
+            patch(
+                "megatron.bridge.peft.utils.finalize_model_grads",
+                side_effect=lambda *args, **kwargs: calls.append("finalize"),
+            ) as mock_finalize,
+            patch(
+                "megatron.bridge.peft.utils.allreduce_expert_parallel_replicated_grads",
+                side_effect=lambda *args, **kwargs: calls.append("sync"),
+            ) as mock_sync,
+        ):
+            finalize_model_grads_with_expert_adapter_sync(
+                model, None, pg_collection=pg_collection, force_all_reduce=True
+            )
+
+        assert calls == ["finalize", "sync"]
+        mock_finalize.assert_called_once_with(model, None, pg_collection=pg_collection, force_all_reduce=True)
+        mock_sync.assert_called_once_with(model, ep_group=pg_collection.ep)
+
+    @patch("megatron.bridge.peft.utils.PackedPerExpertLinear")
+    @patch("megatron.bridge.peft.utils.RowParallelLinear")
+    @patch("megatron.bridge.peft.utils.ColumnParallelLinear")
+    def test_shared_outer_adapter_init_uses_full_per_matrix_fans(self, mock_col_linear, mock_row_linear, mock_packed):
+        """The init handed to the TP-sharded shared side and to the per-expert pack must not depend on the shard shape."""
+        in_features, dim, out_features = 1024, 16, 512
+        mock_config = MockModelParallelConfig()
+        mock_config._pg_collection = make_mock_pg_collection(ep_size=2)
+        shared = Mock()
+        shared.weight = nn.Parameter(torch.ones(2, 2))
+        per_expert = Mock()
+        per_expert.weight = nn.Parameter(torch.ones(2, 2, 2))
+        mock_col_linear.return_value = shared
+        mock_packed.return_value = per_expert
+
+        with (
+            patch("torch.distributed.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_global_rank", return_value=7),
+            patch("torch.distributed.broadcast"),
+            patch.object(torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True),
+        ):
+            SharedOuterGroupedExpertAdapter(
+                in_features=in_features,
+                out_features=out_features,
+                dim=dim,
+                num_local_experts=2,
+                base_linear_name="decoder.layers.0.mlp.experts.linear_fc1",
+                input_is_parallel=False,
+                model_parallel_config=mock_config,
+            )
+
+        column_init = mock_col_linear.call_args.kwargs["init_method"]
+        row_init = mock_packed.call_args.kwargs["init_method"]
+        # The tensor-derived xavier reads its fan off whatever shard Megatron hands it; the resolved init does not.
+        assert column_init is not nn.init.xavier_normal_
+        expected_std = math.sqrt(2.0 / (in_features + dim))
+        for shape in ((dim, in_features), (dim // 4, in_features)):  # unsharded and a TP=4 shard of linear_in
+            torch.manual_seed(0)
+            weight = torch.empty(*shape)
+            column_init(weight)
+            assert weight.std().item() == pytest.approx(expected_std, rel=0.05), shape
+        weight = torch.ones(out_features, dim)
+        row_init(weight)
+        assert torch.count_nonzero(weight) == 0
+
+    @patch("megatron.bridge.peft.utils.PackedPerExpertLinear")
+    @patch("megatron.bridge.peft.utils.RowParallelLinear")
+    @patch("megatron.bridge.peft.utils.ColumnParallelLinear")
+    def test_shared_outer_adapter_marks_only_the_shared_side(self, mock_col_linear, mock_row_linear, mock_packed):
+        """The shared factor is broadcast over EP and tagged; the per-expert pack is left to expert-DP."""
+        mock_config = MockModelParallelConfig()
+        mock_config._pg_collection = make_mock_pg_collection(ep_size=2)
+        ep_group = mock_config._pg_collection.ep
+        shared = Mock()
+        shared.weight = nn.Parameter(torch.ones(2, 2))
+        per_expert = Mock()
+        per_expert.weight = nn.Parameter(torch.ones(2, 2, 2))
+        mock_col_linear.return_value = shared
+        mock_packed.return_value = per_expert
+
+        with (
+            patch("torch.distributed.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_global_rank", return_value=7),
+            patch("torch.distributed.broadcast") as mock_broadcast,
+            patch.object(torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True),
+        ):
+            adapter = SharedOuterGroupedExpertAdapter(
+                in_features=2,
+                out_features=2,
+                dim=2,
+                num_local_experts=2,
+                base_linear_name="decoder.layers.0.mlp.experts.linear_fc1",
+                input_is_parallel=False,
+                model_parallel_config=mock_config,
+            )
+
+        assert adapter.linear_in is shared
+        assert adapter.linear_out is per_expert
+        assert adapter.pg_collection is mock_config._pg_collection
+        assert adapter.ep_group is ep_group
+        assert shared.weight.expert_parallel_replicated is True
+        assert not getattr(per_expert.weight, "expert_parallel_replicated", False)
+        mock_row_linear.assert_not_called()
+        mock_broadcast.assert_called_once()
+        assert mock_broadcast.call_args.args[0] is shared.weight
+        assert mock_broadcast.call_args.kwargs == {"src": 7, "group": ep_group}
+
+
 class TestGroupedExpertLinearAdapter:
     """Tests for grouped-expert per-expert LoRA adapters."""
+
+    @pytest.mark.parametrize("num_local_experts", [1, 4, 8])
+    def test_grouped_expert_linear_adapter_xavier_init_is_per_expert_scale(self, num_local_experts):
+        """Each expert's linear_in must start like one (dim, in_features) xavier matrix, whatever the local expert count."""
+        in_features, dim, out_features = 1024, 16, 512
+        torch.manual_seed(0)
+        adapter = GroupedExpertLinearAdapter(
+            in_features=in_features,
+            out_features=out_features,
+            dim=dim,
+            num_local_experts=num_local_experts,
+            base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
+            activation="identity",
+            input_is_parallel=True,
+            model_parallel_config=MockModelParallelConfig(),
+        )
+        expected_std = math.sqrt(2.0 / (in_features + dim))
+        # The fan torch reads off the stacked (experts, dim, in_features) tensor would give this, far smaller.
+        stacked_std = math.sqrt(2.0 / (dim * in_features + num_local_experts * in_features))
+        assert stacked_std < 0.3 * expected_std
+        for expert in range(num_local_experts):
+            std = adapter.linear_in.weight[expert].float().std().item()
+            assert std == pytest.approx(expected_std, rel=0.05), (expert, std, expected_std, stacked_std)
+        assert torch.count_nonzero(adapter.linear_out.weight) == 0
+
+    def test_grouped_expert_linear_adapter_init_is_independent_of_expert_tensor_parallel_shard(self):
+        """An expert-TP shard of linear_in must draw from the same distribution as the unsharded weight."""
+        in_features, dim, out_features = 1024, 16, 512
+        stds = {}
+        for etp in (1, 2, 4):
+            cfg = MockModelParallelConfig()
+            cfg.expert_tensor_parallel_size = etp
+            torch.manual_seed(0)
+            adapter = GroupedExpertLinearAdapter(
+                in_features=in_features,
+                out_features=out_features,
+                dim=dim,
+                num_local_experts=2,
+                base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
+                activation="identity",
+                input_is_parallel=True,
+                model_parallel_config=cfg,
+            )
+            assert adapter.linear_in.weight.shape == (2, dim, in_features // etp)
+            stds[etp] = adapter.linear_in.weight.float().std().item()
+        expected_std = math.sqrt(2.0 / (in_features + dim))
+        for etp, std in stds.items():
+            assert std == pytest.approx(expected_std, rel=0.05), (etp, std, expected_std)
+
+    def test_grouped_expert_linear_adapter_kaiming_init_is_per_expert_scale(self):
+        """kaiming on the stacked tensor would use fan_in = dim * in_features; the per-expert bound is 1/sqrt(in_features)."""
+        in_features, dim, out_features = 1024, 16, 512
+        torch.manual_seed(0)
+        adapter = GroupedExpertLinearAdapter(
+            in_features=in_features,
+            out_features=out_features,
+            dim=dim,
+            num_local_experts=4,
+            base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
+            activation="identity",
+            column_init_method="kaiming",
+            input_is_parallel=True,
+            model_parallel_config=MockModelParallelConfig(),
+        )
+        bound = 1.0 / math.sqrt(in_features)
+        weight = adapter.linear_in.weight.float()
+        assert weight.abs().max().item() <= bound
+        assert weight.std().item() == pytest.approx(bound / math.sqrt(3.0), rel=0.05)
 
     @pytest.mark.parametrize("split_kwarg", ["m_splits", "tokens_per_expert"])
     def test_grouped_expert_linear_adapter_accepts_tensor_split_kwargs(self, split_kwarg):
@@ -1758,201 +2092,6 @@ class TestGroupedExpertLinearAdapter:
             expected_chunks.append(nn.functional.linear(hidden, adapter.linear_out.weight[expert_idx]))
         torch.testing.assert_close(output, torch.cat(expected_chunks), rtol=2e-2, atol=2e-2)
 
-    @pytest.mark.parametrize("te_version", ["2.14", "2.16", "2.17", "2.18"])
-    @pytest.mark.parametrize("grad_enabled", [True, False])
-    @pytest.mark.parametrize("active_expert_indices", [(0, 1), (1, 2)])
-    def test_grouped_expert_linear_adapter_fp8_te_contract(self, te_version, grad_enabled, active_expert_indices):
-        """FP8 dispatch should pack the supported TE 2.14 through 2.18 call layouts."""
-        calls = []
-        expected = torch.randn(3, 2)
-
-        class TE214GroupedLinear:
-            @staticmethod
-            def apply(inp, non_tensor_args, *weights_and_biases):
-                calls.append((inp, None, non_tensor_args, weights_and_biases))
-                return expected
-
-            @staticmethod
-            def forward(ctx, inp, non_tensor_args, *weights_and_biases):
-                (
-                    m_splits,
-                    use_bias,
-                    is_first_microbatch,
-                    fp8,
-                    fp8_calibration,
-                    wgrad_store,
-                    input_quantizers,
-                    weight_quantizers,
-                    output_quantizers,
-                    grad_input_quantizers,
-                    grad_weight_quantizers,
-                    grad_output_quantizers,
-                    fuse_wgrad_accumulation,
-                    cpu_offloading,
-                    sequence_parallel,
-                    activation_dtype,
-                    is_grad_enabled,
-                    module,
-                    skip_fp8_weight_update,
-                    save_original_input,
-                    debug,
-                ) = non_tensor_args
-                assert ctx is None
-                calls.append((inp, None, non_tensor_args, weights_and_biases))
-                return expected
-
-        class TE216GroupedLinear:
-            @staticmethod
-            def apply(inp, non_tensor_args, *weights_and_biases):
-                calls.append((inp, None, non_tensor_args, weights_and_biases))
-                return expected
-
-            @staticmethod
-            def forward(ctx, inp, non_tensor_args, *weights_and_biases):
-                (
-                    m_splits,
-                    use_bias,
-                    is_first_microbatch,
-                    fp8,
-                    fp8_calibration,
-                    wgrad_store,
-                    input_quantizers,
-                    weight_quantizers,
-                    output_quantizers,
-                    grad_input_quantizers,
-                    grad_weight_quantizers,
-                    grad_output_quantizers,
-                    fuse_wgrad_accumulation,
-                    cpu_offloading,
-                    sequence_parallel,
-                    activation_dtype,
-                    is_grad_enabled,
-                    weight_workspaces,
-                    cache_weight,
-                    skip_fp8_weight_update,
-                    save_original_input,
-                    debug,
-                ) = non_tensor_args
-                assert ctx is None
-                calls.append((inp, None, non_tensor_args, weights_and_biases))
-                return expected
-
-        class TE217GroupedLinear:
-            @staticmethod
-            def apply(inp, m_splits, non_tensor_args, *weights_and_biases):
-                calls.append((inp, m_splits, non_tensor_args, weights_and_biases))
-                return expected, []
-
-            @staticmethod
-            def forward(ctx, inp, m_splits, non_tensor_args, *weights_and_biases):
-                assert ctx is None
-                calls.append((inp, m_splits, non_tensor_args, weights_and_biases))
-                return expected, []
-
-        class TE218GroupedLinear:
-            @staticmethod
-            def apply(inp, m_splits, non_tensor_args, out, dgrad_out, *weights_and_biases):
-                assert out is None
-                assert dgrad_out is None
-                calls.append((inp, m_splits, non_tensor_args, weights_and_biases))
-                return expected, []
-
-            @staticmethod
-            def forward(ctx, inp, m_splits, non_tensor_args, out, dgrad_out, *weights_and_biases):
-                assert ctx is None
-                assert out is None
-                assert dgrad_out is None
-                calls.append((inp, m_splits, non_tensor_args, weights_and_biases))
-                return expected, []
-
-        autograd_functions = {
-            "2.14": TE214GroupedLinear,
-            "2.16": TE216GroupedLinear,
-            "2.17": TE217GroupedLinear,
-            "2.18": TE218GroupedLinear,
-        }
-        autograd_function = autograd_functions[te_version]
-        helper = Mock()
-        helper.prepare_forward.side_effect = lambda inp, *, num_gemms: inp
-        helper._get_quantizers.return_value = tuple(
-            [f"quantizer-{group_idx}-{expert_idx}" for expert_idx in range(3)] for group_idx in range(6)
-        )
-        helper.apply_bias = False
-        helper.fp8 = True
-        helper.fp8_calibration = False
-        helper.wgrad_store = Mock()
-        helper.fuse_wgrad_accumulation = False
-        helper.sequence_parallel = False
-        helper.activation_dtype = torch.float32
-        helper.save_original_input = False
-        if te_version == "2.16":
-            helper._fp8_workspaces = {}
-
-        adapter = GroupedExpertLinearAdapter(
-            in_features=2,
-            out_features=2,
-            dim=2,
-            num_local_experts=3,
-            base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
-            activation="identity",
-            input_is_parallel=False,
-            model_parallel_config=MockModelParallelConfig(),
-        )
-        x = torch.randn(3, 2)
-        context = torch.enable_grad() if grad_enabled else torch.no_grad()
-        with (
-            patch.object(adapter, "_get_te_grouped_linear_helper", return_value=helper),
-            patch.object(peft_utils, "TEPytorchGroupedLinearAutograd", autograd_function),
-            patch.object(peft_utils, "TEPytorchIsCPUOffloadEnabled", return_value=True),
-            context,
-        ):
-            output = adapter._forward_te_grouped_linear_fp8(
-                x,
-                weight=adapter.linear_in(list(active_expert_indices)),
-                m_splits=[1, 2],
-                projection="linear_in",
-                active_expert_indices=active_expert_indices,
-            )
-
-        torch.testing.assert_close(output, expected)
-        assert len(calls) == 1
-        received_input, explicit_splits, non_tensor_args, weights_and_biases = calls[0]
-        assert received_input is x
-        if te_version in {"2.14", "2.16"}:
-            assert explicit_splits is None
-            assert non_tensor_args[0] == [1, 2]
-            common_non_tensor_args = non_tensor_args[1:17]
-            if te_version == "2.14":
-                assert non_tensor_args[17] is helper
-                assert non_tensor_args[18] is None
-                assert non_tensor_args[19] is False
-                assert non_tensor_args[20] is False
-            else:
-                assert non_tensor_args[17] == [None, None]
-                assert non_tensor_args[18] is False
-                assert non_tensor_args[19] is None
-                assert non_tensor_args[20] is False
-                assert non_tensor_args[21] is False
-        else:
-            torch.testing.assert_close(explicit_splits, torch.tensor([1, 2], dtype=torch.int64))
-            assert explicit_splits.device.type == "cpu"
-            common_non_tensor_args = non_tensor_args[:16]
-            assert non_tensor_args[16] == [None, None]
-            assert non_tensor_args[17] is False
-            assert non_tensor_args[18] is None
-            assert non_tensor_args[19] is False
-            assert non_tensor_args[20] is False
-        assert common_non_tensor_args[0] is False
-        assert common_non_tensor_args[2] is True
-        assert common_non_tensor_args[12] is True
-        for group_idx in range(6):
-            assert common_non_tensor_args[5 + group_idx] == [
-                f"quantizer-{group_idx}-{expert_idx}" for expert_idx in active_expert_indices
-            ]
-        assert len(weights_and_biases) == 4
-        helper.prepare_forward.assert_called_once_with(x, num_gemms=3)
-        helper.end_forward.assert_called_once_with()
-
     def test_grouped_expert_linear_adapter_fp8_prefers_te_backend(self):
         """An active FP8 context should select TE instead of the public BF16 backend."""
         adapter = GroupedExpertLinearAdapter(
@@ -1976,6 +2115,15 @@ class TestGroupedExpertLinearAdapter:
             patch.object(adapter, "_is_te_fp8_enabled", return_value=True),
             patch.object(adapter, "_can_use_te_grouped_linear_fp8", return_value=True),
             patch.object(
+                peft_utils.TEFP8GlobalStateManager,
+                "get_fp8_recipe",
+                return_value=SimpleNamespace(
+                    mxfp8=lambda: False,
+                    nvfp4=lambda: False,
+                    float8_block_scaling=lambda: False,
+                ),
+            ),
+            patch.object(
                 adapter,
                 "_can_use_grouped_mm",
                 side_effect=AssertionError("FP8 should not probe the BF16 grouped-MM backend"),
@@ -1988,6 +2136,89 @@ class TestGroupedExpertLinearAdapter:
         assert mock_te.call_count == 2
         assert mock_te.call_args_list[0].kwargs["m_splits"] == [16, 16]
         assert mock_te.call_args_list[1].kwargs["m_splits"] == [16, 16]
+
+    def test_grouped_expert_scales_bottleneck_before_grouped_output_projection(self):
+        """Grouped LoRA scaling must land on the rank-sized bottleneck, not the output."""
+        adapter = GroupedExpertLinearAdapter(
+            in_features=2,
+            out_features=2,
+            dim=2,
+            alpha=3,
+            num_local_experts=3,
+            base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
+            activation="identity",
+            input_is_parallel=False,
+            model_parallel_config=MockModelParallelConfig(),
+        )
+        with torch.no_grad():
+            for expert_idx in range(3):
+                adapter.linear_in.weight[expert_idx].copy_(torch.eye(2))
+                adapter.linear_out.weight[expert_idx].copy_(torch.eye(2))
+
+        projection_inputs = {}
+        original_projection = GroupedExpertLinearAdapter._forward_grouped_projection
+
+        def spy_projection(self, tensor, **kwargs):
+            projection_inputs[kwargs["projection"]] = tensor.detach().clone()
+            return original_projection(self, tensor, **kwargs)
+
+        def fake_grouped_mm(inputs, weights, *, offs):
+            chunks = []
+            start = 0
+            for weight_idx, end in enumerate(offs.tolist()):
+                chunks.append(inputs[start:end] @ weights[weight_idx])
+                start = end
+            return torch.cat(chunks, dim=0)
+
+        x = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        with (
+            patch.object(GroupedExpertLinearAdapter, "_can_use_grouped_mm", return_value=True),
+            patch.object(GroupedExpertLinearAdapter, "_forward_grouped_projection", spy_projection),
+            patch(
+                "megatron.bridge.peft.utils.nn.functional.grouped_mm",
+                side_effect=fake_grouped_mm,
+                create=True,
+            ),
+        ):
+            output = adapter(x, [1, 0, 2])
+
+        scale = adapter.alpha / adapter.dim
+        assert scale == 1.5
+        # The output projection consumes the already-scaled bottleneck, so no
+        # full-width temporary is needed to apply the scale afterwards.
+        torch.testing.assert_close(projection_inputs["linear_out"], projection_inputs["linear_in"] * scale)
+        torch.testing.assert_close(output, x * scale)
+
+    def test_grouped_expert_per_expert_fallback_still_applies_lora_scaling(self):
+        """The per-expert fallback owns its scaling now that the caller no longer scales."""
+        adapter = GroupedExpertLinearAdapter(
+            in_features=2,
+            out_features=2,
+            dim=2,
+            alpha=3,
+            num_local_experts=2,
+            base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
+            activation="identity",
+            input_is_parallel=False,
+            model_parallel_config=MockModelParallelConfig(),
+        )
+        with torch.no_grad():
+            adapter.linear_in.weight[0].copy_(torch.eye(2))
+            adapter.linear_in.weight[1].copy_(torch.eye(2))
+            adapter.linear_out.weight[0].copy_(torch.eye(2))
+            adapter.linear_out.weight[1].copy_(torch.eye(2))
+
+        x = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], requires_grad=True)
+        with patch.object(GroupedExpertLinearAdapter, "_can_use_grouped_mm", return_value=False):
+            output = adapter(x, [1, 2])
+
+        scale = adapter.alpha / adapter.dim
+        assert scale == 1.5
+        torch.testing.assert_close(output, x * scale)
+        output.sum().backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, scale))
+        assert torch.isfinite(adapter.linear_in.weight.grad).all()
+        assert torch.isfinite(adapter.linear_out.weight.grad).all()
 
     def test_grouped_expert_linear_adapter_fp8_without_te_uses_fallback(self):
         """An unsupported FP8 layout should not silently run the public BF16 grouped backend."""
@@ -2036,8 +2267,6 @@ class TestGroupedExpertLinearAdapter:
 
         with (
             patch.object(peft_utils, "HAVE_TE_PYTORCH_GROUPED_LINEAR", True),
-            patch.object(peft_utils, "HAVE_TE_PYTORCH_GROUPED_LINEAR_AUTOGRAD", True),
-            patch.object(peft_utils, "HAVE_TE_PYTORCH_CPU_OFFLOAD_STATUS", True),
             patch("megatron.bridge.peft.utils.torch.cuda.current_device", return_value=0),
         ):
             assert not adapter._can_use_te_grouped_linear_fp8(fake_x)
@@ -2059,8 +2288,6 @@ class TestGroupedExpertLinearAdapter:
 
         with (
             patch.object(peft_utils, "HAVE_TE_PYTORCH_GROUPED_LINEAR", True),
-            patch.object(peft_utils, "HAVE_TE_PYTORCH_GROUPED_LINEAR_AUTOGRAD", True),
-            patch.object(peft_utils, "HAVE_TE_PYTORCH_CPU_OFFLOAD_STATUS", True),
             patch("megatron.bridge.peft.utils.torch.cuda.current_device", return_value=0),
         ):
             assert not adapter._can_use_te_grouped_linear_fp8(fake_x)
@@ -2174,6 +2401,7 @@ class TestGroupedExpertLinearAdapter:
             in_features=16,
             out_features=16,
             dim=8,
+            alpha=12,
             num_local_experts=2,
             base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
             activation="identity",
@@ -2193,6 +2421,7 @@ class TestGroupedExpertLinearAdapter:
         expected_chunks = []
         for expert_idx, expert_input in enumerate(reference_x.split([2, 3])):
             hidden = nn.functional.linear(expert_input, reference_linear_in[expert_idx])
+            hidden = hidden * (adapter.alpha / adapter.dim)
             expected_chunks.append(nn.functional.linear(hidden, reference_linear_out[expert_idx]))
         expected = torch.cat(expected_chunks)
         expected.float().sum().backward()
@@ -2207,18 +2436,14 @@ class TestGroupedExpertLinearAdapter:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="TE FP8 grouped linear requires CUDA")
     def test_grouped_expert_linear_adapter_te_fp8_forward_backward_and_inference(self):
         """The real TE FP8 path should produce finite outputs and gradients without public grouped-MM."""
-        if not (
-            peft_utils.HAVE_TE_FP8_GLOBAL_STATE_MANAGER
-            and peft_utils.HAVE_TE_PYTORCH_GROUPED_LINEAR
-            and peft_utils.HAVE_TE_PYTORCH_GROUPED_LINEAR_AUTOGRAD
-            and peft_utils.HAVE_TE_PYTORCH_CPU_OFFLOAD_STATUS
-        ):
+        if not (peft_utils.HAVE_TE_FP8_GLOBAL_STATE_MANAGER and peft_utils.HAVE_TE_PYTORCH_GROUPED_LINEAR):
             pytest.skip("Transformer Engine grouped-linear FP8 support is unavailable")
         te = pytest.importorskip("transformer_engine.pytorch")
         adapter = GroupedExpertLinearAdapter(
             in_features=16,
             out_features=16,
             dim=16,
+            alpha=24,
             num_local_experts=2,
             base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
             activation="identity",
@@ -2237,6 +2462,7 @@ class TestGroupedExpertLinearAdapter:
         expected_chunks = []
         for expert_idx, expert_input in enumerate(reference_x.split([2, 3])):
             hidden = nn.functional.linear(expert_input, reference_linear_in[expert_idx])
+            hidden = hidden * (adapter.alpha / adapter.dim)
             expected_chunks.append(nn.functional.linear(hidden, reference_linear_out[expert_idx]))
         expected = torch.cat(expected_chunks)
         expected.float().sum().backward()
@@ -2274,12 +2500,7 @@ class TestGroupedExpertLinearAdapter:
     @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="TE FP8 device migration requires two CUDA devices")
     def test_grouped_expert_linear_adapter_te_fp8_device_mismatch_uses_fallback(self):
         """An adapter moved away from the current CUDA device should use the safe fallback."""
-        if not (
-            peft_utils.HAVE_TE_FP8_GLOBAL_STATE_MANAGER
-            and peft_utils.HAVE_TE_PYTORCH_GROUPED_LINEAR
-            and peft_utils.HAVE_TE_PYTORCH_GROUPED_LINEAR_AUTOGRAD
-            and peft_utils.HAVE_TE_PYTORCH_CPU_OFFLOAD_STATUS
-        ):
+        if not (peft_utils.HAVE_TE_FP8_GLOBAL_STATE_MANAGER and peft_utils.HAVE_TE_PYTORCH_GROUPED_LINEAR):
             pytest.skip("Transformer Engine grouped-linear FP8 support is unavailable")
         te = pytest.importorskip("transformer_engine.pytorch")
         torch.cuda.set_device(0)
@@ -2757,3 +2978,52 @@ def test_load_peft_adapter_checkpoint_errors_for_missing_virtual_model_key(monke
             fully_parallel_load=False,
             load_strategy="strategy",
         )
+
+
+class TestSharedOuterGroupedExpertAdapter:
+    """Tests for the shared-outer grouped expert LoRA adapter."""
+
+    @staticmethod
+    def _stub_adapter(is_fc1: bool, alpha: float, dim: int, recorded: dict) -> SimpleNamespace:
+        """Build the minimal attribute set ``forward`` reads, without TP/EP setup.
+
+        ``SharedOuterGroupedExpertAdapter.__init__`` builds Megatron TP linears and a
+        ``torch._grouped_mm`` packed linear, neither of which is available in a CPU
+        unit test. ``forward`` only touches the attributes set here.
+        """
+
+        def linear_in(x, *args):
+            return x, None
+
+        def linear_out(x, *args):
+            recorded["linear_out_input"] = x.detach().clone()
+            return x, None
+
+        return SimpleNamespace(
+            dropout_position="pre",
+            dropout=nn.Identity(),
+            activation=nn.Identity(),
+            alpha=alpha,
+            dim=dim,
+            _is_fc1=is_fc1,
+            linear_in=linear_in,
+            linear_out=linear_out,
+        )
+
+    @pytest.mark.parametrize("is_fc1", [True, False])
+    def test_scales_bottleneck_before_output_projection(self, is_fc1):
+        """Scaling must land on the rank-sized bottleneck for both fc1 and fc2 wiring."""
+        recorded = {}
+        adapter = self._stub_adapter(is_fc1=is_fc1, alpha=3, dim=2, recorded=recorded)
+        x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+
+        output = SharedOuterGroupedExpertAdapter.forward(adapter, x, m_splits=[1, 1])
+
+        # The output projection receives the scaled bottleneck, so applying the
+        # scale never allocates a second full-width tensor.
+        scale = adapter.alpha / adapter.dim
+        assert scale == 1.5
+        torch.testing.assert_close(recorded["linear_out_input"], x * scale)
+        torch.testing.assert_close(output, x * scale)
+        output.sum().backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, scale))

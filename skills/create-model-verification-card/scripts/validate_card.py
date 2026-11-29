@@ -52,7 +52,13 @@ REQUIRED_ITEM_NAMES = (
     "peft",
     "checkpoint_resume",
 )
-OPTIONAL_ITEM_NAMES = ("pretrain_performance", "pretrain_fsdp", "pretrain_weak_scaling")
+OPTIONAL_ITEM_NAMES = (
+    "pretrain_performance",
+    "pretrain_performance_hsdp",
+    "pretrain_fsdp",
+    "pretrain_weak_scaling",
+)
+IMPORT_EXPORT_ITEMS = REQUIRED_ITEM_NAMES[:4]
 ITEM_NAMES = REQUIRED_ITEM_NAMES + OPTIONAL_ITEM_NAMES
 MODEL_LEVEL_INDEX_SCOPE = (
     "hf_to_megatron_cpu",
@@ -78,6 +84,7 @@ TRAINING_ITEMS = frozenset(
         "peft",
         "checkpoint_resume",
         "pretrain_performance",
+        "pretrain_performance_hsdp",
         "pretrain_fsdp",
         "pretrain_weak_scaling",
     }
@@ -137,7 +144,9 @@ PERFORMANCE_DISCLAIMERS = (
 )
 
 TOP_LEVEL_KEYS = frozenset({"title", "model", "verification_environment", "summary", "verification_index", "items"})
-VERIFICATION_INDEX_KEYS = frozenset({"model_level", "training", "performance", "fsdp", "weak_scaling"})
+VERIFICATION_INDEX_KEYS = frozenset(
+    {"model_level", "training", "performance", "performance_hsdp", "fsdp", "weak_scaling"}
+)
 MODEL_KEYS = frozenset({"hf_id", "hf_revision", "architecture", "min_transformers_version"})
 ENVIRONMENT_KEYS = frozenset({"base_container", "bridge_commit"})
 ITEM_KEYS = frozenset(
@@ -181,6 +190,7 @@ FORBIDDEN_KEY_FRAGMENTS = (
 )
 
 PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|PLACEHOLDER)\b|<[^>]+>", re.IGNORECASE)
+CHAT_TOKEN_RE = re.compile(r"<\|im_start\|>|<\|im_end\|>|<think>|</think>")
 HF_ID_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 REVISION_RE = re.compile(r"[0-9a-f]{40}")
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
@@ -448,34 +458,40 @@ def _validate_verification_index(
     items: Mapping[str, Any] | None,
     hardware_groups: Mapping[str, Mapping[str, Mapping[str, Any]]],
     errors: list[str],
+    verification_scope: str = "full",
 ) -> None:
     """Validate the compact index as an exact projection of detailed items."""
     path = ("verification_index",)
     verification_index = _as_mapping(value, path=path, errors=errors)
     if verification_index is None:
         return
+    conversion_only = verification_scope == "import_export"
+    model_scope = IMPORT_EXPORT_ITEMS if conversion_only else MODEL_LEVEL_INDEX_SCOPE
     _check_keys(
         verification_index,
-        allowed=VERIFICATION_INDEX_KEYS,
-        required=frozenset({"model_level", "training"}),
+        allowed=frozenset({"model_level"}) if conversion_only else VERIFICATION_INDEX_KEYS,
+        required=frozenset({"model_level"}) if conversion_only else frozenset({"model_level", "training"}),
         path=path,
         errors=errors,
     )
 
     model_statuses: dict[str, str] = {}
     if items is not None:
-        for item_name in MODEL_LEVEL_INDEX_SCOPE:
+        for item_name in model_scope:
             item = items.get(item_name)
             status = _item_status(item if isinstance(item, Mapping) else None)
             if status is not None:
                 model_statuses[item_name] = status
     _validate_index_status_buckets(
         verification_index.get("model_level"),
-        scope=MODEL_LEVEL_INDEX_SCOPE,
+        scope=model_scope,
         expected_statuses=model_statuses,
         path=(*path, "model_level"),
         errors=errors,
     )
+
+    if conversion_only:
+        return
 
     training_path = (*path, "training")
     training = _as_mapping(verification_index.get("training"), path=training_path, errors=errors)
@@ -524,6 +540,7 @@ def _validate_verification_index(
 
     for index_name, item_name in (
         ("performance", "pretrain_performance"),
+        ("performance_hsdp", "pretrain_performance_hsdp"),
         ("fsdp", "pretrain_fsdp"),
         ("weak_scaling", "pretrain_weak_scaling"),
     ):
@@ -585,13 +602,30 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
-def _contains_ipv6(value: str) -> bool:
+def _mask_chat_tokens(value: str) -> str:
+    # Mask only exact delimiters, not their contents, and preserve diagnostic offsets.
+    return CHAT_TOKEN_RE.sub(lambda match: " " * len(match.group(0)), value)
+
+
+def _contains_placeholder(value: str) -> bool:
+    return PLACEHOLDER_RE.search(_mask_chat_tokens(value)) is not None
+
+
+def _contains_non_loopback_ip(value: str) -> bool:
+    for match in IPV4_RE.finditer(value):
+        try:
+            address = ipaddress.ip_address(match.group(0))
+        except ValueError:
+            # Preserve the existing conservative rejection of IPv4-like text.
+            return True
+        if not address.is_loopback:
+            return True
     for match in IPV6_CANDIDATE_RE.finditer(value):
         try:
             address = ipaddress.ip_address(match.group(0))
         except ValueError:
             continue
-        if address.version == 6:
+        if address.version == 6 and address != ipaddress.IPv6Address("::1"):
             return True
     return False
 
@@ -762,6 +796,7 @@ def _resume_reference_settings(command: str) -> list[tuple[str, str, str | None]
         "checkpoint.save_rng",
     }
     ignored_runtime_overrides = {
+        "checkpoint.stage_precision_aware_optimizer_state_on_cpu",
         "logger.save_config_filepath",
         "train.empty_unused_memory_level",
     }
@@ -1584,11 +1619,11 @@ def _validate_item(
         if len(complete_commands) != expected_count:
             errors.append(f"{_pointer(*path, command_field)}: verified item requires {expected_count} command(s)")
         for entry_path, entry in command_entries:
-            if PLACEHOLDER_RE.search(entry):
+            if _contains_placeholder(entry):
                 errors.append(f"{_pointer(*entry_path)}: verified command contains a placeholder")
         if not isinstance(expected, str) or not expected.strip():
             errors.append(f"{_pointer(*path, 'expected_result')}: verified items require a concrete result")
-        elif PLACEHOLDER_RE.search(expected):
+        elif _contains_placeholder(expected):
             errors.append(f"{_pointer(*path, 'expected_result')}: verified result contains a placeholder")
         if not _is_iso_date(item.get("last_verified")):
             errors.append(f"{_pointer(*path, 'last_verified')}: verified items require an ISO date")
@@ -1597,7 +1632,7 @@ def _validate_item(
             errors.append(f"{_pointer(*path, command_field)}: must be null for status {status}")
         if item.get("last_verified") is not None:
             errors.append(f"{_pointer(*path, 'last_verified')}: must be null for status {status}")
-        if not isinstance(expected, str) or not expected.strip() or PLACEHOLDER_RE.search(expected):
+        if not isinstance(expected, str) or not expected.strip() or _contains_placeholder(expected):
             errors.append(f"{_pointer(*path, 'expected_result')}: explain the public limitation")
 
     if status == "verified" and item_name in CONVERSION_ITEMS:
@@ -1763,7 +1798,7 @@ def _validate_weak_scaling_group(
     expected_result = group.get("expected_result")
     if not isinstance(expected_result, str) or not expected_result.strip():
         errors.append(f"{_pointer(*path, 'expected_result')}: verified items require a concrete result")
-    elif PLACEHOLDER_RE.search(expected_result):
+    elif _contains_placeholder(expected_result):
         errors.append(f"{_pointer(*path, 'expected_result')}: verified result contains a placeholder")
 
     points = group.get("points")
@@ -1806,7 +1841,7 @@ def _validate_weak_scaling_group(
         if not isinstance(command, str) or not command.strip():
             errors.append(f"{_pointer(*point_path, 'command')}: expected a non-empty command string")
             command = None
-        elif PLACEHOLDER_RE.search(command):
+        elif _contains_placeholder(command):
             errors.append(f"{_pointer(*point_path, 'command')}: verified command contains a placeholder")
 
         sequence_length: int | None = None
@@ -1933,7 +1968,7 @@ def _validate_privacy(raw: str, card: Mapping[str, Any], deny_terms: tuple[str, 
         errors.append("/: execution-environment names do not belong in the card")
     if URL_RE.search(privacy_raw):
         errors.append("/: URLs are forbidden; use a public model name or repository-relative path")
-    if EMAIL_RE.search(privacy_raw) or IPV4_RE.search(privacy_raw) or _contains_ipv6(privacy_raw):
+    if EMAIL_RE.search(privacy_raw) or _contains_non_loopback_ip(privacy_raw):
         errors.append("/: email or IP address detected")
     if REMOTE_COMMAND_RE.search(privacy_raw) or REMOTE_COPY_RE.search(privacy_raw):
         errors.append("/: remote host commands are forbidden")
@@ -1972,7 +2007,7 @@ def _validate_privacy(raw: str, card: Mapping[str, Any], deny_terms: tuple[str, 
     if "../" in privacy_raw:
         errors.append("/: parent-directory traversal is forbidden in cards")
 
-    raw_without_urls = URL_RE.sub("", privacy_raw)
+    raw_without_urls = _mask_chat_tokens(URL_RE.sub("", privacy_raw))
     for match in ABSOLUTE_PATH_RE.finditer(raw_without_urls):
         errors.append(f"/: absolute path detected at character {match.start()}")
 
@@ -1990,7 +2025,11 @@ def _validate_privacy(raw: str, card: Mapping[str, Any], deny_terms: tuple[str, 
 
 def _validate_card(card: Mapping[str, Any], raw: str, deny_terms: tuple[str, ...]) -> list[str]:
     errors: list[str] = []
-    _check_keys(card, allowed=TOP_LEVEL_KEYS, required=TOP_LEVEL_KEYS, path=(), errors=errors)
+    _check_keys(card, allowed=TOP_LEVEL_KEYS | {"verification_scope"}, required=TOP_LEVEL_KEYS, path=(), errors=errors)
+    verification_scope = card.get("verification_scope", "full")
+    if verification_scope not in ("full", "import_export"):
+        errors.append("/verification_scope: expected full or import_export")
+    conversion_only = verification_scope == "import_export"
 
     for name in ("title", "summary"):
         value = card.get(name)
@@ -2038,9 +2077,11 @@ def _validate_card(card: Mapping[str, Any], raw: str, deny_terms: tuple[str, ...
     hardware_groups: dict[str, dict[str, Mapping[str, Any]]] = {}
     if items is not None:
         item_names = set(items)
-        for name in sorted(item_names - set(ITEM_NAMES)):
+        allowed_items = IMPORT_EXPORT_ITEMS if conversion_only else ITEM_NAMES
+        required_items = IMPORT_EXPORT_ITEMS if conversion_only else REQUIRED_ITEM_NAMES
+        for name in sorted(item_names - set(allowed_items)):
             errors.append(f"{_pointer('items', name)}: unknown verification item")
-        for name in sorted(set(REQUIRED_ITEM_NAMES) - item_names):
+        for name in sorted(set(required_items) - item_names):
             errors.append(f"{_pointer('items', name)}: required verification item is missing")
         model_revision = model.get("hf_revision") if model is not None else None
         if not isinstance(model_revision, str):
@@ -2149,13 +2190,14 @@ def _validate_card(card: Mapping[str, Any], raw: str, deny_terms: tuple[str, ...
         items=items,
         hardware_groups=hardware_groups,
         errors=errors,
+        verification_scope=verification_scope,
     )
 
     summary = card.get("summary")
     if isinstance(summary, str) and items is not None:
         normalized_summary = " ".join(summary.split())
         has_performance_disclaimer = normalized_summary.startswith(PERFORMANCE_DISCLAIMERS)
-        if not has_canonical_performance_recipe and not has_performance_disclaimer:
+        if not conversion_only and not has_canonical_performance_recipe and not has_performance_disclaimer:
             errors.append(
                 f"{_pointer('summary')}: cards without a canonical pretrain_performance recipe "
                 "must start with the no-canonical-performance-result disclaimer"

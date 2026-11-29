@@ -20,6 +20,7 @@ import re
 import sys
 
 from argument_parser import parse_cli_args
+from utils.mcore_patches import patch_skip_force_all_tensors_to_non_fp8
 from utils.utils import PerfRecipeNotFoundError, get_perf_optimized_recipe, get_perf_recipe_by_name
 
 
@@ -58,8 +59,13 @@ def _dump_env_rank0() -> None:
 
 def _apply_perf_recipe_overrides(recipe, cli_overrides: list[str], args):
     """Apply Hydra and argparse overrides to a flat performance recipe."""
-    from utils.overrides import _apply_flat_cli_environment_compatibility, set_cli_overrides, set_user_overrides
-    from utils.utils import explicit_environment_override_names
+    from utils.overrides import (
+        _apply_flat_cli_environment_compatibility,
+        apply_one_gpu_per_rank_device_mapping,
+        set_cli_overrides,
+        set_user_overrides,
+    )
+    from utils.utils import apply_target_topology_environment, explicit_environment_override_names
 
     if not hasattr(recipe, "env_vars"):
         logger.warning(
@@ -68,6 +74,7 @@ def _apply_perf_recipe_overrides(recipe, cli_overrides: list[str], args):
         )
         recipe.env_vars = {}
     base_env_vars = dict(recipe.env_vars)
+    base_expert_model_parallel_size = getattr(recipe.model, "expert_model_parallel_size", 1)
     base_dispatcher_backend = getattr(recipe.model, "moe_flex_dispatcher_backend", None)
     comm_overlap = getattr(recipe, "comm_overlap", None)
     base_moe_a2a_overlap = bool(
@@ -85,13 +92,20 @@ def _apply_perf_recipe_overrides(recipe, cli_overrides: list[str], args):
             recipe.env_vars[name] = hydra_env_vars[name]
         else:
             recipe.env_vars.pop(name, None)
-    return _apply_flat_cli_environment_compatibility(
+    recipe = _apply_flat_cli_environment_compatibility(
         recipe,
         args,
         base_dispatcher_backend=base_dispatcher_backend,
         base_moe_a2a_overlap=base_moe_a2a_overlap,
         protected_env_names=protected_env_names,
     )
+    if getattr(recipe.model, "expert_model_parallel_size", 1) != base_expert_model_parallel_size:
+        apply_target_topology_environment(
+            recipe,
+            gpu=args.gpu,
+            protected_env_names=protected_env_names,
+        )
+    return apply_one_gpu_per_rank_device_mapping(recipe)
 
 
 def _prepare_perf_recipe(args, cli_overrides: list[str]):
@@ -113,6 +127,7 @@ def _prepare_perf_recipe(args, cli_overrides: list[str]):
             gpu=args.gpu,
             compute_dtype=args.compute_dtype,
             config_variant=getattr(args, "config_variant", None),
+            launch_num_gpus=args.num_gpus,
         )
         recipe = _apply_perf_recipe_overrides(recipe, cli_overrides, args)
         from utils.overrides import set_post_overrides
@@ -136,6 +151,7 @@ def _run_training(args, cli_overrides: list[str]) -> None:
     from megatron.bridge.diffusion.models.wan.wan_step import WanForwardStep
     from megatron.bridge.models.qwen_vl.qwen3_vl_step import forward_step as qwen3_vl_forward_step
     from megatron.bridge.training.config import runtime_config_update
+    from megatron.bridge.training.global_batch_packing import fixed_thd_dsv4_packing_enabled
     from megatron.bridge.training.gpt_step import forward_step
     from megatron.bridge.training.pretrain import pretrain
     from megatron.bridge.training.vlm_step import forward_step as vlm_forward_step
@@ -169,6 +185,11 @@ def _run_training(args, cli_overrides: list[str]) -> None:
         forward_step_func = qwen3_vl_forward_step
     elif args.domain == "diffusion":
         forward_step_func = WanForwardStep(mode=args.task)
+    elif fixed_thd_dsv4_packing_enabled(recipe.model):
+        # Fixed THD DSv4 batches use contiguous context-parallel partitioning.
+        from megatron.bridge.models.deepseek.deepseek_v4_step import forward_step as dsv4_forward_step
+
+        forward_step_func = dsv4_forward_step
     else:
         forward_step_func = forward_step
 
@@ -177,6 +198,7 @@ def _run_training(args, cli_overrides: list[str]) -> None:
 
 def main() -> None:
     """Parse the final training arguments and run the workload once."""
+    patch_skip_force_all_tensors_to_non_fp8()
     parser = parse_cli_args()
     args, cli_overrides = parser.parse_known_args()
     _run_training(args, cli_overrides)

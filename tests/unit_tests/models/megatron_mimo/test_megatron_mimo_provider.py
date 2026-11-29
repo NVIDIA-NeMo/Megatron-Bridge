@@ -1,8 +1,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Unit tests for MegatronMIMO Model Provider."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import pytest
 from megatron.core.transformer.spec_utils import ModuleSpec
 
 from megatron.bridge.models.megatron_mimo import (
@@ -137,6 +139,7 @@ class TestMegatronMIMOProvider:
 
         pp_group = MagicMock(name="pp_group")
         mock_grid = MagicMock()
+        mock_grid.rank_offset = 0
         mock_grid.is_current_rank_in_grid.return_value = True
         mock_grid.get_pg.side_effect = lambda dims, *, view=None: pp_group if dims == ["pp"] else MagicMock()
         mock_build_grids.return_value = {"language": mock_grid}
@@ -273,7 +276,7 @@ class TestMegatronMIMOProvider:
     @patch("torch.distributed.get_rank")
     @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.build_hypercomm_grids")
     def test_build_infra_is_idempotent(self, mock_build_grids, mock_get_rank, mock_get_pg_ranks, mock_new_group):
-        """Test build_infra() can be called multiple times."""
+        """Repeated build_infra() calls return one infra and create its process groups once."""
         mock_get_rank.return_value = 0
         mock_get_pg_ranks.return_value = [0, 1]
         mock_new_group.return_value = MagicMock()
@@ -289,6 +292,7 @@ class TestMegatronMIMOProvider:
         mock_grid.rank_offset = 0
         mock_grid.size = 2
         mock_grid.get_pg.return_value = MagicMock()
+        mock_grid.get_rank_enum.return_value = [[0, 1]]
         mock_build_grids.return_value = {"language": mock_grid}
 
         provider = MegatronMIMOProvider(
@@ -300,8 +304,208 @@ class TestMegatronMIMOProvider:
         infra1 = provider.build_infra()
         infra2 = provider.build_infra()
 
-        # Should return equivalent results (not cached, but same structure)
-        assert infra1.participating_modules == infra2.participating_modules
+        # The second call reuses the first call's process groups instead of creating new ones.
+        assert infra2.module_to_grid_map["language"] is infra1.module_to_grid_map["language"]
+        assert infra2.pg_collections["language"] is infra1.pg_collections["language"]
+        mock_build_grids.assert_called_once_with(megatron_mimo_parallelism_config)
+        assert mock_new_group.call_count == 2  # position and word embedding groups of the one PP group
+
+    @patch("torch.distributed.new_group")
+    @patch("torch.distributed.get_process_group_ranks")
+    @patch("torch.distributed.get_rank")
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.MimoModel")
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.build_hypercomm_grids")
+    def test_provide_reuses_infra_from_build_infra(
+        self, mock_build_grids, mock_mimo_model, mock_get_rank, mock_get_pg_ranks, mock_new_group
+    ):
+        """provide() injects the process groups build_infra() already created instead of creating more."""
+        mock_get_rank.return_value = 0
+        mock_get_pg_ranks.return_value = [0, 1]
+        mock_new_group.side_effect = lambda **kwargs: MagicMock()
+        megatron_mimo_parallelism_config = MegatronMIMOParallelismConfig(
+            module_parallelisms={
+                "language": ModuleParallelismConfig(tensor_model_parallel_size=2, data_parallel_size=1, rank_offset=0),
+            },
+        )
+        mock_grid = MagicMock()
+        mock_grid.rank_offset = 0
+        mock_grid.get_pg.side_effect = lambda dims, *, view=None: MagicMock(name=f"{view}:{dims}")
+        mock_grid.get_rank_enum.return_value = [[0, 1]]
+        mock_build_grids.return_value = {"language": mock_grid}
+        provider = MegatronMIMOProvider(
+            language_model_spec=ModuleSpec(module=Mock, params={"config": Mock()}),
+            megatron_mimo_parallelism_config=megatron_mimo_parallelism_config,
+        )
+
+        infra = provider.build_infra()
+        provider.provide()
+
+        mock_build_grids.assert_called_once_with(megatron_mimo_parallelism_config)
+        assert mock_new_group.call_count == 2
+        mimo_config = mock_mimo_model.call_args[0][0]
+        assert mimo_config.module_to_grid_map["language"] is infra.module_to_grid_map["language"]
+        assert mimo_config.language_model_spec.params["pg_collection"] is infra.pg_collections["language"]
+        assert provider.build_infra().pg_collections["language"] is infra.pg_collections["language"]
+
+    @patch("torch.distributed.new_group")
+    @patch("torch.distributed.get_process_group_ranks")
+    @patch("torch.distributed.get_rank")
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.build_hypercomm_grids")
+    def test_build_infra_rebuilds_for_new_parallelism_config(
+        self, mock_build_grids, mock_get_rank, mock_get_pg_ranks, mock_new_group
+    ):
+        """Replacing the parallelism config builds new process groups for it."""
+        mock_get_rank.return_value = 0
+        mock_get_pg_ranks.return_value = [0, 1]
+        mock_new_group.return_value = MagicMock()
+        mock_grid = MagicMock()
+        mock_grid.rank_offset = 0
+        mock_grid.get_pg.return_value = MagicMock()
+        mock_build_grids.return_value = {"language": mock_grid}
+
+        def parallelism_config():
+            return MegatronMIMOParallelismConfig(
+                module_parallelisms={
+                    "language": ModuleParallelismConfig(
+                        tensor_model_parallel_size=2, data_parallel_size=1, rank_offset=0
+                    ),
+                },
+            )
+
+        provider = MegatronMIMOProvider(
+            language_model_spec=ModuleSpec(module=Mock, params={"config": Mock()}),
+            megatron_mimo_parallelism_config=parallelism_config(),
+        )
+        infra1 = provider.build_infra()
+        new_config = parallelism_config()
+        provider.megatron_mimo_parallelism_config = new_config
+        infra2 = provider.build_infra()
+
+        assert infra2.pg_collections["language"] is not infra1.pg_collections["language"]
+        assert mock_build_grids.call_count == 2
+        mock_build_grids.assert_called_with(new_config)
+        assert provider.build_infra().pg_collections["language"] is infra2.pg_collections["language"]
+
+    @patch("torch.distributed.new_group")
+    @patch("torch.distributed.get_process_group_ranks")
+    @patch("torch.distributed.get_rank")
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.build_hypercomm_grids")
+    def test_build_infra_recomputes_topology_but_reuses_process_groups(
+        self, mock_build_grids, mock_get_rank, mock_get_pg_ranks, mock_new_group
+    ):
+        """Fields other than the process groups reflect the provider at each call."""
+        mock_get_rank.return_value = 0
+        mock_get_pg_ranks.return_value = [0, 1]
+        mock_new_group.return_value = MagicMock()
+        mock_grid = MagicMock()
+        mock_grid.rank_offset = 0
+        mock_grid.get_pg.return_value = MagicMock()
+        mock_build_grids.return_value = {"language": mock_grid}
+        provider = MegatronMIMOProvider(
+            language_model_spec=ModuleSpec(module=Mock, params={"config": Mock()}),
+            megatron_mimo_parallelism_config=MegatronMIMOParallelismConfig(
+                module_parallelisms={"language": ModuleParallelismConfig(tensor_model_parallel_size=2)},
+            ),
+        )
+
+        infra1 = provider.build_infra()
+        provider.topology = {"language": ["generator"]}
+        provider.module_output_ndim = {"language": 2}
+        infra2 = provider.build_infra()
+
+        assert infra1.topology == {"language": []}
+        assert infra2.topology == {"language": ["generator"]}
+        assert infra1.module_output_ndim == {"language": 3}
+        assert infra2.module_output_ndim == {"language": 2}
+        assert infra2.pg_collections["language"] is infra1.pg_collections["language"]
+        mock_build_grids.assert_called_once()
+
+    @patch("torch.distributed.new_group")
+    @patch("torch.distributed.get_process_group_ranks")
+    @patch("torch.distributed.get_rank")
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.build_hypercomm_grids")
+    def test_build_infra_rebuilds_after_default_process_group_changes(
+        self, mock_build_grids, mock_get_rank, mock_get_pg_ranks, mock_new_group
+    ):
+        """Process groups of a destroyed default group are not reused after torch.distributed is re-initialized."""
+        mock_get_rank.return_value = 0
+        mock_get_pg_ranks.return_value = [0, 1]
+        mock_new_group.return_value = MagicMock()
+        mock_grid = MagicMock()
+        mock_grid.rank_offset = 0
+        mock_grid.get_pg.return_value = MagicMock()
+        mock_build_grids.return_value = {"language": mock_grid}
+        provider = MegatronMIMOProvider(
+            language_model_spec=ModuleSpec(module=Mock, params={"config": Mock()}),
+            megatron_mimo_parallelism_config=MegatronMIMOParallelismConfig(
+                module_parallelisms={"language": ModuleParallelismConfig(tensor_model_parallel_size=2)},
+            ),
+        )
+
+        with patch("torch.distributed.group", SimpleNamespace(WORLD=object())):
+            infra1 = provider.build_infra()
+        with patch("torch.distributed.group", SimpleNamespace(WORLD=object())):
+            infra2 = provider.build_infra()
+
+        assert mock_build_grids.call_count == 2
+        assert infra2.pg_collections["language"] is not infra1.pg_collections["language"]
+
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_builder._lazy_nccl_pg_options", return_value=None)
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.wrap_megatron_mimo_model_distributed")
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.get_model_config")
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.MimoModel")
+    @patch("megatron.bridge.models.megatron_mimo.megatron_mimo_provider.build_hypercomm_grids")
+    @patch("torch.distributed.new_group")
+    @patch("torch.distributed.get_process_group_ranks")
+    @patch("torch.distributed.get_rank")
+    @patch("torch.distributed.get_world_size")
+    @patch("torch.distributed.is_initialized")
+    def test_provide_distributed_model_shares_process_groups_with_build_infra(
+        self,
+        mock_is_initialized,
+        mock_get_world_size,
+        mock_get_rank,
+        mock_get_pg_ranks,
+        mock_new_group,
+        mock_build_grids,
+        mock_mimo_model,
+        mock_get_model_config,
+        mock_wrap_ddp,
+        _mock_lazy_options,
+    ):
+        """build_infra() -> provide_distributed_model() -> provide() creates one set of groups for model and DDP."""
+        mock_is_initialized.return_value = True
+        mock_get_world_size.return_value = 2
+        mock_get_rank.return_value = 0
+        mock_get_pg_ranks.return_value = [0, 1]
+        mock_new_group.side_effect = lambda **kwargs: MagicMock()
+        mock_grid = MagicMock()
+        mock_grid.rank_offset = 0
+        mock_grid.get_pg.side_effect = lambda dims, *, view=None: MagicMock(name=f"{view}:{dims}")
+        mock_grid.get_rank_enum.return_value = [[0, 1]]
+        mock_build_grids.return_value = {"language": mock_grid}
+        mock_get_model_config.return_value = MagicMock()
+        mock_wrap_ddp.side_effect = lambda megatron_mimo_model, **kwargs: megatron_mimo_model
+        provider = MegatronMIMOProvider(
+            language_model_spec=ModuleSpec(module=Mock, params={"config": Mock()}),
+            megatron_mimo_parallelism_config=MegatronMIMOParallelismConfig(
+                module_parallelisms={
+                    "language": ModuleParallelismConfig(tensor_model_parallel_size=2, data_parallel_size=1),
+                },
+            ),
+            bf16=False,
+        )
+
+        infra = provider.build_infra()
+        provider.provide_distributed_model(ddp_config=MagicMock(), use_cpu_initialization=True)
+
+        mock_build_grids.assert_called_once()
+        assert mock_new_group.call_count == 2
+        ddp_kwargs = mock_wrap_ddp.call_args.kwargs
+        assert ddp_kwargs["grids"]["language"] is mock_grid
+        assert ddp_kwargs["pg_collections"]["language"] is infra.pg_collections["language"]
+        mimo_config = mock_mimo_model.call_args[0][0]
+        assert mimo_config.language_model_spec.params["pg_collection"] is infra.pg_collections["language"]
 
     @patch("torch.distributed.new_group")
     @patch("torch.distributed.get_process_group_ranks")
@@ -878,3 +1082,126 @@ class TestProcessGroupCollectionWithEmbeddingGroups:
             assert pgc.tp_ep_pp_with_egtp_remat == mock_tp_ep_pp
         assert pgc.intra_expt_dp == mock_expt_dp
         assert pgc.intra_dist_opt == mock_intra_dist_opt
+
+
+@pytest.mark.parametrize("offset", [0, 4])
+def test_build_infra_selects_language_representative_log_rank(offset):
+    from types import SimpleNamespace
+
+    from megatron.core._rank_utils import get_default_log_ranks, set_default_log_ranks
+
+    provider = MegatronMIMOProvider(
+        language_model_spec=ModuleSpec(module=Mock, params={"config": Mock()}),
+        megatron_mimo_parallelism_config=Mock(),
+    )
+    original = get_default_log_ranks()
+    try:
+        with (
+            patch(
+                "megatron.bridge.models.megatron_mimo.megatron_mimo_provider.build_hypercomm_grids",
+                return_value={"language": SimpleNamespace(rank_offset=offset)},
+            ),
+            patch.object(provider, "_get_pg_collections_from_grids", return_value={}),
+        ):
+            provider.build_infra()
+        assert set(get_default_log_ranks()) == {0, offset}
+        provider.megatron_mimo_parallelism_config = None
+        provider.build_infra()
+        assert get_default_log_ranks() == (0,)
+    finally:
+        set_default_log_ranks(original)
+
+
+class TestStandardProviderMTPHandling:
+    """MIMO keeps MTP only for standard providers that advertise MIMO MTP support."""
+
+    @staticmethod
+    def _standard_provider(*, supports_mtp: bool):
+        provider = Mock()
+        provider.mtp_num_layers = 2
+        provider.modality_keys = {"images": "enc"}
+        provider.special_token_ids = {"images": 7}
+        provider.build_language_model_spec = Mock(return_value=ModuleSpec(module=object, params={}))
+        provider.build_mimo_modality_submodules_spec = Mock(
+            return_value={"images": ModuleSpec(module=object, params={}, submodules={"encoders": {}})}
+        )
+        if supports_mtp:
+            provider.mimo_supports_mtp = True
+        else:
+            del provider.mimo_supports_mtp
+        return provider
+
+    def test_mtp_disabled_without_opt_in(self):
+        standard_provider = self._standard_provider(supports_mtp=False)
+        MegatronMIMOProvider.from_standard_provider(
+            standard_provider=standard_provider,
+            megatron_mimo_parallelism_config=MegatronMIMOParallelismConfig(
+                module_parallelisms={
+                    "language": ModuleParallelismConfig(tensor_model_parallel_size=1),
+                    "images": ModuleParallelismConfig(tensor_model_parallel_size=1),
+                }
+            ),
+        )
+        assert standard_provider.mtp_num_layers is None
+
+    def test_mtp_kept_with_opt_in(self):
+        standard_provider = self._standard_provider(supports_mtp=True)
+        MegatronMIMOProvider.from_standard_provider(
+            standard_provider=standard_provider,
+            megatron_mimo_parallelism_config=MegatronMIMOParallelismConfig(
+                module_parallelisms={
+                    "language": ModuleParallelismConfig(tensor_model_parallel_size=1),
+                    "images": ModuleParallelismConfig(tensor_model_parallel_size=1),
+                }
+            ),
+        )
+        assert standard_provider.mtp_num_layers == 2
+
+    def test_zero_mtp_layers_become_none_with_opt_in(self):
+        standard_provider = self._standard_provider(supports_mtp=True)
+        standard_provider.mtp_num_layers = 0
+        MegatronMIMOProvider.from_standard_provider(
+            standard_provider=standard_provider,
+            megatron_mimo_parallelism_config=MegatronMIMOParallelismConfig(
+                module_parallelisms={
+                    "language": ModuleParallelismConfig(tensor_model_parallel_size=1),
+                    "images": ModuleParallelismConfig(tensor_model_parallel_size=1),
+                }
+            ),
+        )
+        assert standard_provider.mtp_num_layers is None
+
+
+class TestCastModelDtypeExceptFp32Marked:
+    @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+    def test_router_expert_bias_and_marked_tensors_stay_fp32(self, dtype_name):
+        import torch
+        from megatron.core.transformer.module import mark_keep_in_fp32
+
+        from megatron.bridge.models.megatron_mimo.megatron_mimo_provider import _cast_model_dtype_except_fp32_marked
+
+        class _Router(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(4, 8))
+                self.register_buffer("expert_bias", torch.full((4,), 33.1473))
+
+            def _maintain_float32_expert_bias(self):
+                pass
+
+        model = torch.nn.Module()
+        model.router = _Router()
+        model.linear = torch.nn.Linear(8, 8)
+        model.marked = torch.nn.Parameter(torch.ones(3))
+        mark_keep_in_fp32(model.marked)
+        expected_bias = model.router.expert_bias.clone()
+
+        dtype = getattr(torch, dtype_name)
+        (cast,) = _cast_model_dtype_except_fp32_marked([model], dtype)
+
+        assert cast is model
+        assert model.router.weight.dtype == dtype
+        assert model.linear.weight.dtype == dtype
+        assert model.marked.dtype == torch.float32
+        assert model.router.expert_bias.dtype == torch.float32
+        assert torch.equal(model.router.expert_bias, expected_bias)
