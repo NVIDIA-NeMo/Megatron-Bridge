@@ -2793,11 +2793,25 @@ def _get_glu_optimizer_layout(model_config: Any) -> dict[str, tuple[int | None, 
     model_config = get_transformer_config(model_config)
     tp = getattr(model_config, "tensor_model_parallel_size", None) or 1
     etp = getattr(model_config, "expert_tensor_parallel_size", None) or tp
+    # Only grouped experts interleave FC1 rows; SequentialMLP stays contiguous even with the interleave
+    # setting present. MCore defaults moe_grouped_gemm to True, so a run config without it used grouped experts.
+    routed_size = (
+        get_glu_interleave_size(model_config, "mlp.experts.linear_fc1.weight")
+        if getattr(model_config, "moe_grouped_gemm", True)
+        else None
+    )
     return {
-        "routed expert": (get_glu_interleave_size(model_config, "mlp.experts.linear_fc1.weight"), etp),
+        "routed expert": (routed_size, etp),
         "shared expert": (get_glu_interleave_size(model_config, "mlp.shared_experts.linear_fc1.weight"), tp),
         "dense": (get_glu_interleave_size(model_config, "mlp.linear_fc1.weight"), tp),
     }
+
+
+def _restores_optimizer_state(optimizer: MegatronOptimizer | None, skip_load_to_model_and_opt: bool) -> bool:
+    """Return whether the final optimizer load will apply checkpoint state to ``optimizer``."""
+    return (
+        not skip_load_to_model_and_opt and optimizer is not None and not getattr(optimizer, "is_stub_optimizer", False)
+    )
 
 
 def _validate_glu_optimizer_layout(
@@ -3140,7 +3154,8 @@ def _load_checkpoint_from_path(
             and cfg.checkpoint.load_optim
             and run_config["checkpoint"]["save_optim"]
         ):
-            _validate_glu_optimizer_layout(run_config["model"], model, cfg)
+            if _restores_optimizer_state(optimizer, skip_load_to_model_and_opt):
+                _validate_glu_optimizer_layout(run_config["model"], model, cfg)
             gen_sd_optim = optimizer
             gen_sd_opt_param_scheduler = opt_param_scheduler
 
@@ -3285,7 +3300,12 @@ def _load_checkpoint_from_path(
                 )
             checkpoint_saved_optimizer = run_config is None or run_config.get("checkpoint", {}).get("save_optim", True)
             if cfg.checkpoint.load_optim and checkpoint_saved_optimizer:
-                if run_config is not None:
+                # Release checkpoints never restore optimizer state (see the final optimizer load).
+                if (
+                    run_config is not None
+                    and not release
+                    and _restores_optimizer_state(optimizer, skip_load_to_model_and_opt)
+                ):
                     _validate_glu_optimizer_layout(run_config["model"], model, cfg)
                 gen_sd_optim = optimizer
                 gen_sd_opt_param_scheduler = opt_param_scheduler

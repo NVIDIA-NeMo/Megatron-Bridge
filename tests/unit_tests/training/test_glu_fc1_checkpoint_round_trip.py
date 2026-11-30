@@ -515,9 +515,10 @@ def test_sequential_expert_checkpoint_keeps_contiguous_rows(leaf, interleave, pa
     assert processed[key] is weight
 
 
-def _glu_run_config(*, routed=None, shared=None, tp=1, etp=None, grouped_shared=True):
+def _glu_run_config(*, routed=None, shared=None, tp=1, etp=None, grouped_shared=True, grouped=True):
     return {
         "gated_linear_unit": True,
+        "moe_grouped_gemm": grouped,
         "moe_mlp_glu_interleave_size": routed,
         "moe_shared_expert_glu_interleave_size": shared,
         "use_grouped_gemm_for_shared_expert": grouped_shared,
@@ -564,6 +565,34 @@ class TestGluOptimizerLayoutGuard:
         # Without an explicit expert TP, routed rows are partitioned by TP.
         with pytest.raises(ValueError, match=f"Cannot restore {kind} GLU optimizer state"):
             _validate_optimizer_layout(_glu_run_config(**saved), _glu_run_config(**current))
+
+    @pytest.mark.parametrize(
+        ("saved", "current"),
+        [
+            ({"routed": 4}, {"routed": 4}),
+            ({"routed": 4}, {"routed": None}),
+            ({"routed": None}, {"routed": 4}),
+            ({"routed": 4}, {"routed": 16}),
+            ({"routed": 32, "etp": 1}, {"routed": 32, "etp": 2}),
+        ],
+    )
+    def test_sequential_experts_ignore_unused_interleave_setting(self, saved, current):
+        # SequentialMLP keeps contiguous gate/up rows whatever the grouped-expert setting says.
+        _validate_optimizer_layout(_glu_run_config(**saved, grouped=False), _glu_run_config(**current, grouped=False))
+
+    def test_switching_interleaved_grouped_experts_to_sequential_rejects(self):
+        with pytest.raises(ValueError, match="Cannot restore routed expert GLU optimizer state"):
+            _validate_optimizer_layout(_glu_run_config(routed=32), _glu_run_config(routed=32, grouped=False))
+
+    def test_switching_contiguous_grouped_experts_to_sequential_restores(self):
+        _validate_optimizer_layout(_glu_run_config(routed=None), _glu_run_config(routed=32, grouped=False))
+
+    def test_saved_config_without_grouped_gemm_field_is_treated_as_grouped(self):
+        # MCore defaults moe_grouped_gemm to True, so a run config that omits it used grouped experts.
+        saved = _glu_run_config(routed=32)
+        del saved["moe_grouped_gemm"]
+        with pytest.raises(ValueError, match="Cannot restore routed expert GLU optimizer state"):
+            _validate_optimizer_layout(saved, _glu_run_config(routed=None))
 
     def test_contiguous_layout_adds_no_repartitioning_restriction(self):
         _validate_optimizer_layout(_glu_run_config(tp=1, etp=1), _glu_run_config(tp=2, etp=2))
