@@ -260,6 +260,7 @@ class TestGPTProvider:
         call_args = mock_gpt_model_class.call_args
         assert call_args[1]["config"] == mock_transformer_config
 
+    @pytest.mark.parametrize("pp_rank", [None, 1])
     @patch("megatron.bridge.training.mlm_compat.model.get_gpt_decoder_block_spec")
     @patch("megatron.bridge.training.mlm_compat.model._transformer_config_from_args")
     @patch("megatron.bridge.training.mlm_compat.model.GPTModel")
@@ -271,6 +272,7 @@ class TestGPTProvider:
         mock_gpt_args,
         mock_transformer_config,
         mock_transformer_layer_spec,
+        pp_rank,
     ):
         """Test GPT model creation with MoE experts."""
         mock_gpt_args.num_experts = 8
@@ -279,7 +281,11 @@ class TestGPTProvider:
         mock_model_instance = MagicMock()
         mock_gpt_model_class.return_value = mock_model_instance
 
-        _gpt_provider(mock_gpt_args)
+        groups = None
+        if pp_rank is not None:
+            groups = ProcessGroupCollection(pp=MagicMock())
+            groups.pp.rank.return_value = pp_rank
+        _gpt_provider(mock_gpt_args, pg_collection=groups)
 
         mock_decoder_block_spec.assert_called_once_with(
             mock_transformer_config,
@@ -287,6 +293,7 @@ class TestGPTProvider:
             normalization="LayerNorm",
             qk_l2_norm=False,
             vp_stage=None,
+            pp_rank=pp_rank,
         )
 
     @patch("megatron.bridge.training.mlm_compat.model.get_gpt_heterogeneous_layer_spec")
@@ -310,7 +317,7 @@ class TestGPTProvider:
 
         _gpt_provider(mock_gpt_args)
 
-        mock_heterogeneous_spec.assert_called_once_with(mock_transformer_config, False)
+        mock_heterogeneous_spec.assert_called_once_with(mock_transformer_config, False, vp_stage=None, pp_rank=None)
 
     @patch("megatron.bridge.training.mlm_compat.model.get_gpt_mtp_block_spec")
     @patch("megatron.bridge.training.mlm_compat.model._get_transformer_layer_spec")
@@ -341,7 +348,34 @@ class TestGPTProvider:
             mock_transformer_layer_spec,
             use_transformer_engine=False,
             vp_stage=None,
+            pp_rank=None,
         )
+
+    @pytest.mark.parametrize("pp_rank", [0, 1])
+    def test_gpt_provider_places_mtp_on_explicit_last_stage(self, mock_gpt_args, pp_rank):
+        mock_gpt_args.mtp_num_layers = 1
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=2,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.float32,
+            mtp_num_layers=1,
+            use_cpu_initialization=True,
+        )
+        groups = ProcessGroupCollection(pp=MagicMock())
+        groups.pp.rank.return_value = pp_rank
+        with (
+            patch("megatron.core.parallel_state.get_pipeline_model_parallel_rank", return_value=1 - pp_rank),
+            patch("megatron.bridge.training.mlm_compat.model.GPTModel") as constructor,
+        ):
+            _gpt_provider(mock_gpt_args, config=config, pg_collection=groups)
+
+        mtp_spec = constructor.call_args.kwargs["mtp_block_spec"]
+        if pp_rank == 1:
+            assert len(mtp_spec.layer_specs) == 1
+        else:
+            assert mtp_spec is None
 
     @patch("megatron.bridge.training.mlm_compat.model.get_gpt_mtp_block_spec")
     @patch("megatron.bridge.training.mlm_compat.model._get_transformer_layer_spec")
@@ -699,7 +733,8 @@ def test_provider_process_groups(
     expected = mock_mpu_pg_collection.return_value
     kwargs = {}
     if supply_groups:
-        expected = ProcessGroupCollection(tp=object(), cp=object(), pp=object(), embd=None)
+        expected = ProcessGroupCollection(tp=object(), cp=object(), pp=MagicMock(), embd=None)
+        expected.pp.rank.return_value = 0
         kwargs["pg_collection"] = expected
         mock_mpu_pg_collection.side_effect = AssertionError("explicit groups must not resolve the global grid")
 

@@ -108,9 +108,14 @@ def _gpt_provider(
     if config is None:
         config = _transformer_config_from_args(args)
 
+    pp_rank = None
+    if pg_collection is not None:
+        # An explicit offline collection has no PP group and represents a single stage.
+        pp_rank = pg_collection.pp.rank() if pg_collection.pp is not None else 0
+
     if getattr(args, "experimental_attention_variant", None) is not None:
         transformer_layer_spec = get_transformer_block_with_experimental_attention_variant_spec(
-            config=config, vp_stage=vp_stage
+            config=config, vp_stage=vp_stage, pp_rank=pp_rank
         )
     elif args.num_experts:
         # Define the decoder block spec
@@ -120,9 +125,10 @@ def _gpt_provider(
             normalization=args.normalization,
             qk_l2_norm=args.qk_l2_norm,
             vp_stage=vp_stage,
+            pp_rank=pp_rank,
         )
     elif args.heterogeneous_layers_config_path is not None:
-        transformer_layer_spec = get_gpt_heterogeneous_layer_spec(config, use_te)
+        transformer_layer_spec = get_gpt_heterogeneous_layer_spec(config, use_te, vp_stage=vp_stage, pp_rank=pp_rank)
     else:
         # Define the decoder layer spec
         transformer_layer_spec = _get_transformer_layer_spec(args, use_te, config.use_kitchen)
@@ -136,7 +142,7 @@ def _gpt_provider(
         else:
             transformer_layer_spec_for_mtp = transformer_layer_spec
         mtp_block_spec = get_gpt_mtp_block_spec(
-            config, transformer_layer_spec_for_mtp, use_transformer_engine=use_te, vp_stage=vp_stage
+            config, transformer_layer_spec_for_mtp, use_transformer_engine=use_te, vp_stage=vp_stage, pp_rank=pp_rank
         )
 
     if pg_collection is None:
