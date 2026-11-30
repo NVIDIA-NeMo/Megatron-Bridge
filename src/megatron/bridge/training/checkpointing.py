@@ -173,6 +173,12 @@ try:
 except ImportError:
     handle_gdn_in_state_dict = None
 
+try:
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpoint import named_checkpoint_parameters
+except ImportError:
+    # MCore versions before local MFSDP v2 parameters already return checkpoint DTensors.
+    named_checkpoint_parameters = None
+
 # Available from megatron-core with fused-MLA / MTP fsdp_dtensor support; None on older cores,
 # where the corresponding preprocessing and validation steps are skipped.
 try:
@@ -2218,6 +2224,13 @@ def _generate_model_state_dict(
                 state_dict["model%d" % i] = model[i].sharded_state_dict(**(model_sd_kwargs or {}))
             else:  # fsdp_dtensor and other formats
                 state_dict["model%d" % i] = model[i].state_dict_for_save_checkpoint()
+
+    if ckpt_format == "fsdp_dtensor" and named_checkpoint_parameters is not None:
+        for i, model_chunk in enumerate(model):
+            model_sd = state_dict["model" if len(model) == 1 else f"model{i}"]
+            for name, parameter in named_checkpoint_parameters(model_chunk):
+                if name in model_sd:
+                    model_sd[name] = parameter
 
     return state_dict
 
