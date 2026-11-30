@@ -14,6 +14,7 @@
 """Bailing H100 recipe exports."""
 
 from megatron.bridge.recipes.bailing.h100.ling_v3_flash import (
+    ling_v3_flash_sft_64gpu_h100_fsdp_256k_bf16_config,
     ling_v3_flash_sft_64gpu_h100_fsdp_bf16_config,
     ling_v3_flash_sft_64gpu_h100_fsdp_offload_bf16_config,
     ling_v3_flash_sft_64gpu_h100_pp4_bf16_config,
@@ -26,6 +27,7 @@ from megatron.bridge.recipes.bailing.h100.ling_v3_tiny_base import (
 
 
 __all__ = [
+    "ling_v3_flash_sft_64gpu_h100_fsdp_256k_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_fsdp_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_fsdp_offload_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_pp4_bf16_config",

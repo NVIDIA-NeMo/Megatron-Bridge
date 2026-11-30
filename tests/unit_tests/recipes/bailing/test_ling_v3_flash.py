@@ -15,6 +15,7 @@ pytestmark = [pytest.mark.unit, requires_ling_mcore]
 
 
 _FLASH_RECIPE_NAMES = {
+    "ling_v3_flash_sft_64gpu_h100_fsdp_256k_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_fsdp_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_fsdp_offload_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_pp4_bf16_config",
@@ -28,13 +29,16 @@ _TINY_RECIPE_NAMES = {
 
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize(
-    "recipe_name",
+    ("recipe_name", "seq_length", "context_parallel_size"),
     [
-        "ling_v3_flash_sft_64gpu_h100_fsdp_bf16_config",
-        "ling_v3_flash_sft_64gpu_h100_fsdp_offload_bf16_config",
+        ("ling_v3_flash_sft_64gpu_h100_fsdp_bf16_config", 131072, 16),
+        ("ling_v3_flash_sft_64gpu_h100_fsdp_256k_bf16_config", 262144, 32),
+        ("ling_v3_flash_sft_64gpu_h100_fsdp_offload_bf16_config", 131072, 16),
     ],
 )
-def test_flash_sft_recipe_preserves_architecture_and_fsdp_contract(monkeypatch, local, recipe_name):
+def test_flash_sft_recipe_preserves_architecture_and_fsdp_contract(
+    monkeypatch, local, recipe_name, seq_length, context_parallel_size
+):
     module = importlib.import_module("megatron.bridge.recipes.bailing.h100.ling_v3_flash")
     source = _flash_config(
         expert_swiglu_limit_list=[0] * 35 + [4] * 7,
@@ -73,7 +77,7 @@ def test_flash_sft_recipe_preserves_architecture_and_fsdp_contract(monkeypatch, 
     assert cfg.model.expert_swiglu_limit_list == source.expert_swiglu_limit_list
     assert cfg.model.share_expert_swiglu_limit_list == source.share_expert_swiglu_limit_list
     assert cfg.model.pipeline_model_parallel_size == cfg.model.tensor_model_parallel_size == 1
-    assert cfg.model.context_parallel_size == 16
+    assert cfg.model.context_parallel_size == context_parallel_size
     assert cfg.model.expert_tensor_parallel_size == 1
     assert cfg.model.attention_backend is None
     assert cfg.model.expert_model_parallel_size == 16
@@ -94,14 +98,14 @@ def test_flash_sft_recipe_preserves_architecture_and_fsdp_contract(monkeypatch, 
     assert cfg.train.global_batch_size == 128 and cfg.train.micro_batch_size == 1
     assert cfg.train.train_iters == 100
     assert isinstance(cfg.dataset, MockGPTDatasetConfig)
-    assert cfg.model.seq_length == cfg.dataset.seq_length == 131072
+    assert cfg.model.seq_length == cfg.dataset.seq_length == seq_length
     assert cfg.dataset.create_attention_mask is False
     assert cfg.dataset.skip_getting_attention_mask_from_dataset is True
     assert cfg.dataset.split == "1,0,0"
     assert cfg.validation.eval_iters == 0
     assert cfg.checkpoint.load is None and cfg.checkpoint.save is None
     assert cfg.model.cp_comm_type == "a2a+p2p"
-    assert cfg.model.hierarchical_context_parallel_sizes == [8, 2]
+    assert cfg.model.hierarchical_context_parallel_sizes == [8, context_parallel_size // 8]
     assert cfg.dist.use_decentralized_pg is False
     assert cfg.model.linear_cp_mode == "chunkwise"
     assert cfg.model.linear_cp_layout is None
@@ -292,7 +296,7 @@ def test_flash_selective_recipes_finalize(monkeypatch, recipe_name, stage_blocks
         "megatron.bridge.recipes",
     ],
 )
-def test_flash_recipe_exports_only_four_entries_and_preserves_tiny(module_name):
+def test_flash_recipe_exports_and_preserves_tiny(module_name):
     module = importlib.import_module(module_name)
     flash = importlib.import_module("megatron.bridge.recipes.bailing.h100.ling_v3_flash")
     flash_names = {

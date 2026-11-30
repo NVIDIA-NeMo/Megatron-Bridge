@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental Ling 3.0 Flash 128K mock recipes for 64 H100 GPUs."""
+"""Experimental Ling 3.0 Flash 128K and 256K mock recipes for 64 H100 GPUs."""
 
 import os
 
@@ -159,6 +159,16 @@ def ling_v3_flash_sft_64gpu_h100_fsdp_bf16_config() -> ConfigContainer:
     return cfg
 
 
+def ling_v3_flash_sft_64gpu_h100_fsdp_256k_bf16_config() -> ConfigContainer:
+    """256K mock without activation offload, with m-FSDP v1, CP32 [8, 4], and EP16."""
+    cfg = ling_v3_flash_sft_64gpu_h100_fsdp_bf16_config()
+    cfg.model.seq_length = 262144
+    cfg.dataset.seq_length = cfg.model.seq_length
+    cfg.model.context_parallel_size = 32
+    cfg.model.hierarchical_context_parallel_sizes = [8, 4]
+    return cfg
+
+
 def ling_v3_flash_sft_64gpu_h100_fsdp_offload_bf16_config() -> ConfigContainer:
     """128K mock with activation offload, m-FSDP v1, CP16 [8, 2], and EP16.
 
@@ -249,6 +259,7 @@ def ling_v3_flash_sft_64gpu_h100_pp4_offload_bf16_config() -> ConfigContainer:
 __all__ = [
     "LING_V3_FLASH_HF_MODEL",
     "LING_V3_FLASH_HF_REVISION",
+    "ling_v3_flash_sft_64gpu_h100_fsdp_256k_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_fsdp_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_fsdp_offload_bf16_config",
     "ling_v3_flash_sft_64gpu_h100_pp4_bf16_config",
