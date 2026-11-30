@@ -941,6 +941,7 @@ class TrainingEngine:
         # not part of it, so a resumed engine redoes the interrupted update's forward_backward calls.
         self._require_closed_window("save_state")
         self._wait_pending_save()
+        self._finish_param_gather()
         handle = save_engine_state(
             self._recipe,
             self._model,
@@ -971,6 +972,8 @@ class TrainingEngine:
         self._require_resident("load_state")
         self._require_closed_window("load_state")
         self._wait_pending_save()
+        # A gather still in flight would overwrite the loaded weights.
+        self._finish_param_gather()
         step, user_state = load_engine_state(self._recipe, self._model, self._optimizer, path=path, peft=self._peft)
         self._step = step
         return user_state
@@ -993,6 +996,19 @@ class TrainingEngine:
         if self._pending_save is not None:
             self._pending_save.wait()
             self._pending_save = None
+
+    def _finish_param_gather(self) -> None:
+        """Bring every rank's weights up to date before they are read or moved without a forward pass.
+
+        With ``ddp.overlap_param_gather`` an optimizer step leaves each rank with only its own shard of
+        the new weights; the all-gathers that complete them otherwise run during the next forward pass.
+        """
+        overlapped = [c for c in self._model if isinstance(c, DistributedDataParallel) and c.use_forward_hook]
+        if overlapped:
+            self._optimizer.prepare_model_params_for_param_sync()
+            with torch.no_grad():
+                for chunk in overlapped:
+                    chunk.start_param_sync(force_sync=True)
 
     def export(
         self,
@@ -1035,6 +1051,7 @@ class TrainingEngine:
             raise ValueError("base_model_name_or_path only applies to export(adapter_only=True, path=...).")
         if self._export_state is None:
             self._export_state = make_export_state(self._recipe)
+        self._finish_param_gather()
         if adapter_only:
             return export_hf_adapter(
                 self._export_state,
@@ -1072,6 +1089,7 @@ class TrainingEngine:
         if self._resident:
             check_movable(self._recipe, self._optimizer)
             self._wait_pending_save()
+            self._finish_param_gather()
             self._offloaded_bytes = offload_to_cpu(
                 self._model, self._optimizer, self._host_state, keep_gradients=self._window.is_open
             )
@@ -1229,8 +1247,11 @@ def _release_ddp_autograd_refs(chunk: MegatronModule) -> None:
     """
     if not isinstance(chunk, DistributedDataParallel):
         return
-    if chunk.use_forward_hook and chunk.remove_forward_pre_hook_handles:
-        chunk.disable_forward_pre_hook(param_sync=False)
+    # Not disable_forward_pre_hook: it expects a handle for every current submodule, and switching LoRA
+    # adapters off and on rebuilds the ModuleList containers, which then have none.
+    for handle in chunk.remove_forward_pre_hook_handles.values():
+        handle.remove()
+    chunk.remove_forward_pre_hook_handles.clear()
     chunk.grad_accs.clear()
 
 

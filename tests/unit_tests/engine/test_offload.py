@@ -171,8 +171,6 @@ def test_non_distributed_mixed_precision_masters_move_too():
 @pytest.mark.parametrize(
     ("section", "flag"),
     [
-        ("ddp", "overlap_param_gather"),
-        ("optimizer", "overlap_param_gather"),
         ("ddp", "reuse_grad_buf_for_mxfp8_param_ag"),
         ("ddp", "nccl_ub"),
         ("optimizer", "optimizer_cpu_offload"),

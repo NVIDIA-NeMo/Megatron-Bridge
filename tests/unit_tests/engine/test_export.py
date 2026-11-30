@@ -24,11 +24,9 @@ class _Bridge:
         self.calls.append(("save", path))
 
 
-def test_make_export_state_requires_hf_path_and_rejects_param_gather_overlap():
+def test_make_export_state_requires_hf_path():
     with pytest.raises(ValueError, match="hf_path"):
-        make_export_state(SimpleNamespace(hf_path=None, ddp=SimpleNamespace(overlap_param_gather=False)))
-    with pytest.raises(NotImplementedError, match="overlap_param_gather"):
-        make_export_state(SimpleNamespace(hf_path="x", ddp=SimpleNamespace(overlap_param_gather=True)))
+        make_export_state(SimpleNamespace(hf_path=None))
 
 
 def test_make_export_state_rejects_multimodal_sources_and_passes_the_revision(monkeypatch):

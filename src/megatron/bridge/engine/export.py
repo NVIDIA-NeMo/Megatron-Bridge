@@ -47,14 +47,11 @@ def make_export_state(recipe: TrainingRecipe) -> ExportState:
 
     Raises:
         ValueError: If the recipe names no HF source.
-        NotImplementedError: With ``ddp.overlap_param_gather``, or when a text-only model names a
-            multimodal wrapper (its config carries ``text_config``) as the source.
+        NotImplementedError: When a text-only model names a multimodal wrapper (its config carries
+            ``text_config``) as the source.
     """
     if recipe.hf_path is None:
         raise ValueError("export needs recipe.hf_path (the HF checkpoint whose layout is written).")
-    if getattr(recipe.ddp, "overlap_param_gather", False):
-        # TODO(export): force start_param_sync(force_sync=True) on every chunk before reading the weights.
-        raise NotImplementedError("export with ddp.overlap_param_gather=True is not supported yet.")
     revision = getattr(recipe, "hf_revision", None)
     multimodal_source = hasattr(AutoConfig.from_pretrained(recipe.hf_path, revision=revision), "text_config")
     if multimodal_source and not is_multimodal(recipe):

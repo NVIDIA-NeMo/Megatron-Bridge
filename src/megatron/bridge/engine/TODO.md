@@ -42,6 +42,11 @@ sharing one runtime.
   need one pack per call; replaying a generation backend's routing is checked).
 - **Gradient-reduce overlap** (`TODO(overlap)`): `ddp.overlap_grad_reduce=True` is rejected in
   `forward_backward`. Bucket reductions have to be deferred across accumulation calls.
+- **Parameter-gather overlap** (`ddp.overlap_param_gather=True`) is supported: the all-gathers run
+  during the next forward pass, and `save_state`, `load_state`, `export` and `cpu()` finish them first.
+  Not run: `ddp.align_param_gather` (the pipeline schedule starts the gathers, once per
+  `forward_backward` call), `optimizer.overlap_param_gather_with_optimizer_step`, pipeline parallelism
+  with more than one data-parallel replica, and a value-head engine.
 - **Dense `bshd` layout** (`TODO(bshd)`): `batch_layout="bshd"` raises in packing and CP sharding; only
   THD packing works.
 - **Dynamic context parallelism** (`TODO(dynamic-cp)`): one CP degree per call; a per-microbatch degree
@@ -208,10 +213,8 @@ the text recipe. Missing:
   window to be closed.
 - **Export of a value-head engine** (`TODO(value-export)`): the HF causal-LM layout has no slot for the
   head; a critic layout is undefined.
-- **Export with `overlap_param_gather`** (`TODO(export)`) and **export of a text-only model through a
-  multimodal source** (`TODO(export)`) raise.
-- **`cpu()`/`cuda()` with** `overlap_param_gather` (`TODO(overlap)`), MXFP8 grad-buffer reuse
-  (`TODO(mxfp8)`), `nccl_ub` (`TODO(nccl-ub)`), `optimizer_cpu_offload` (`TODO(hdo)`) or the
+- **Export of a text-only model through a multimodal source** (`TODO(export)`) raises.
+- **`cpu()`/`cuda()` with** MXFP8 grad-buffer reuse (`TODO(mxfp8)`), `nccl_ub` (`TODO(nccl-ub)`), `optimizer_cpu_offload` (`TODO(hdo)`) or the
   precision-aware optimizer (`TODO(precision-aware)`) raise.
 - **Checkpoint save strategy** (`TODO(checkpoint-config)`): torch_dist with CPU shared-memory staging is
   seeded by hand in `checkpoint.py`; it should come from a Bridge `CheckpointConfig` knob after measuring

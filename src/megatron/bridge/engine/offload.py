@@ -55,10 +55,6 @@ class HostState:
 def check_movable(recipe: Any, optimizer: Any) -> None:
     """Raise NotImplementedError for configurations whose buffers or optimizer cannot be moved yet."""
     ddp, optim_cfg = recipe.ddp, recipe.optimizer
-    if getattr(ddp, "overlap_param_gather", False) or getattr(optim_cfg, "overlap_param_gather", False):
-        # TODO(overlap): force start_param_sync(force_sync=True) before moving so the buffers hold the
-        # updated weights and no all-gather is in flight.
-        raise NotImplementedError("cpu()/cuda() with overlap_param_gather=True is not supported yet.")
     if getattr(ddp, "reuse_grad_buf_for_mxfp8_param_ag", False):
         # TODO(mxfp8): the all-gather buffer aliases gradient storage and cannot be resized.
         raise NotImplementedError("cpu()/cuda() with reuse_grad_buf_for_mxfp8_param_ag=True is not supported yet.")

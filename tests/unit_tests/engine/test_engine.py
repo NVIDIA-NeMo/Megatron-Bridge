@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.distributed import DistributedDataParallel
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker, get_moe_metrics_tracker
 from megatron.core.transformer.moe.router_replay import RouterReplay
 
@@ -9,7 +10,12 @@ from megatron.bridge.engine import AdamParams, Datum, ForwardBackwardOutput, Tra
 from megatron.bridge.engine.accumulation import AccumulationWindow
 from megatron.bridge.engine.batching import MicrobatchMapping, SequenceMapping, local_sample_count
 from megatron.bridge.engine.datum import NormalizationPolicy, PreparedMicrobatch
-from megatron.bridge.engine.engine import Topology, _build_frozen_model, _SharedRuntime
+from megatron.bridge.engine.engine import (
+    Topology,
+    _build_frozen_model,
+    _release_ddp_autograd_refs,
+    _SharedRuntime,
+)
 from megatron.bridge.engine.recipes import check_supported, data_parallel_size
 from megatron.bridge.engine.router_replay import RouterReplayState
 
@@ -659,12 +665,53 @@ def test_offloaded_engine_rejects_compute_and_state_calls(monkeypatch):
 
 def test_cpu_rejects_unsupported_modes_before_moving(monkeypatch):
     engine = _unbuilt_engine()
-    engine._recipe = SimpleNamespace(ddp=SimpleNamespace(overlap_param_gather=True), optimizer=SimpleNamespace())
+    engine._recipe = SimpleNamespace(ddp=SimpleNamespace(nccl_ub=True), optimizer=SimpleNamespace())
     engine._optimizer = None
     monkeypatch.setattr("megatron.bridge.engine.engine.offload_to_cpu", lambda *a, **k: pytest.fail("moved"))
-    with pytest.raises(NotImplementedError, match="overlap_param_gather"):
+    with pytest.raises(NotImplementedError, match="nccl_ub"):
         engine.cpu()
     assert engine.device == "cuda"
+
+
+def test_overlapped_param_gathers_finish_before_weights_are_read_or_moved(monkeypatch):
+    events = []
+    overlapped, plain = (DistributedDataParallel.__new__(DistributedDataParallel) for _ in range(2))
+    overlapped.use_forward_hook, plain.use_forward_hook = True, False
+    overlapped.start_param_sync = lambda force_sync: events.append(("gather", force_sync))
+    plain.start_param_sync = lambda force_sync: pytest.fail("this chunk does not overlap its gathers")
+    engine = _unbuilt_engine()
+    engine._recipe = SimpleNamespace(ddp=SimpleNamespace(), optimizer=SimpleNamespace())
+    engine._model = [overlapped, plain]
+    engine._optimizer = SimpleNamespace(prepare_model_params_for_param_sync=lambda: events.append("prepare"))
+    engine._window = AccumulationWindow()
+    engine._pending_save = None
+    engine._host_state = None
+    engine._step = 0
+    engine._peft = None
+    engine._async_checkpoint_state = None
+    engine._export_state = object()
+    engine._runtime.pg_collection = None
+    target = "megatron.bridge.engine.engine."
+    monkeypatch.setattr(target + "save_engine_state", lambda *a, **k: events.append("save") or SimpleNamespace())
+    monkeypatch.setattr(target + "load_engine_state", lambda *a, **k: events.append("load") or (0, None))
+    monkeypatch.setattr(target + "export_hf_weights", lambda *a, **k: events.append("export"))
+    monkeypatch.setattr(target + "offload_to_cpu", lambda *a, **k: events.append("cpu") or 0)
+    engine.save_state("/a")
+    engine.load_state("/a")
+    engine.export(path="/a")
+    engine.cpu()
+    gather = ["prepare", ("gather", True)]
+    assert events == gather + ["save"] + gather + ["load"] + gather + ["export"] + gather + ["cpu"]
+
+
+def test_release_removes_forward_hooks_of_modules_no_longer_in_the_model():
+    # Switching LoRA adapters off and on rebuilds ModuleList containers; the old ones still hold a hook.
+    removed = []
+    chunk = DistributedDataParallel.__new__(DistributedDataParallel)
+    chunk.remove_forward_pre_hook_handles = {object(): SimpleNamespace(remove=lambda: removed.append(1))}
+    chunk.grad_accs = [object()]
+    _release_ddp_autograd_refs(chunk)
+    assert removed == [1] and not chunk.remove_forward_pre_hook_handles and not chunk.grad_accs
 
 
 def test_shared_runtime_tracks_attached_engines():
