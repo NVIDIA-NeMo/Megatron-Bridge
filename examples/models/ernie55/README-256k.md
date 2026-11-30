@@ -315,6 +315,46 @@ The table records the original same-rack integration measurement. The runs used 
 
 Reusing the original forward's selected IDs, valid counts and FP32 scores within the same layer and microbatch reduced dense indexer selections from 112 to 56 per rank per update. The sparse KL teacher and indexer gradients still execute. Throughput increased 15.93% and peak allocated memory dropped 0.82 GiB. Overlapping the latent KV all-gather added 0.30% throughput relative to the mean step time of the replay-only runs on either side.
 
+### Single-document 1M with GBS16 and GA16
+
+This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP, CP64/EP64, TP1/PP1/DP1, MBS1, MTP and eager execution. Each optimizer step accumulates 16 single-document rows of 1,048,576 positions. Full uniform recomputation groups two symbols. Bridge retains the original D selection for replay, overlaps the latent KV gather and computes the chunked main and MTP losses.
+
+1. Prepare the environment, checkpoint and `source-12.jsonl` in steps 1–3. Create `$DATA/single1m.jsonl` with the Python fixture builder in the preceding 1M section. The same node-local copy can be used on every worker.
+2. Select the paired sources. The Bridge revision below includes the configurable token count in the benchmark reporter.
+
+```bash
+git -C "$MCORE" fetch origin refs/pull/9506/head
+git -C "$MCORE" checkout --detach 27ed6f19c608e3ed53add792645aa58699f4a062
+git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" checkout --detach 6947e6d85657b04135f0328621942b6eacb0d084
+export EX="$BRIDGE/examples/models/ernie55"
+export PYTHONPATH="$MCORE:$BRIDGE/src:${PYTHONPATH:-}"
+export INPUT="$DATA/single1m.jsonl" DOCS=1 LOGS="$WORK/ernie1m-gbs16"
+printf '%s  %s\n' ada96a152ce369d3896729a8d4b21662fd6e2a3ce39e77758b455f87db2afe02 "$INPUT" | sha256sum -c -
+```
+
+3. On each of the 16 nodes, set the environment and define `run_arm` as in step 4. Set `INPUT`, `DOCS` and `LOGS` to the values above after defining the function. Use a new log directory for each run. To record W&B, set `WANDB_ENTITY` to your entity and log in before launching.
+
+```bash
+export CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_NVLS_ENABLE=0
+export MCORE_DSA_STABLE_INDEXER_TOPK=0 MCORE_DSV4_GROUP_PROJ_BMM=1
+unset ERNIE55_COMPARE_HEADS MCORE_NVTX MCORE_DSA_PRESERVE_SELECTED_SLOT_ORDER
+mkdir -p "$LOGS"
+run_arm gbs16 true model.seq_length=1048576 dataset.seq_length=1048576 \
+  model.context_parallel_size=64 dataset.pad_to_multiple_of=128 train.global_batch_size=16 \
+  model.cp_partition_mode=zigzag model.dsv4_cp_zigzag=true model.recompute_num_layers=2 \
+  model.ernie_reuse_checkpoint_topk=true model.ernie_overlap_latent_kv_gather=true \
+  train.train_iters=6 logger.log_interval=1 profiling.use_nsys_profiler=false profiling.nvtx_ranges=false \
+  logger.wandb_project=ernie55-perf "logger.wandb_entity=$WANDB_ENTITY" logger.wandb_exp_name=ernie55-1m-gbs16
+```
+
+4. After all workers finish, summarize updates 4–6. The numerator is 16,777,216 physical positions per optimizer update, or 262,144 per GPU. The reporter's allocated and reserved fields are full-run PyTorch peaks; the throughput window is chosen independently.
+
+```bash
+python "$EX/benchmark_256k.py" summarize --first-step 4 --last-step 6 \
+  --tokens-per-update 16777216 "$LOGS"/gbs16-node*.log
+```
+
 ## 5. Compare time and memory
 
 ```bash
