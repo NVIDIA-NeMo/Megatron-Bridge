@@ -148,16 +148,15 @@ The `false` and `true` arms use identical MoK macrobatches (16,384), expert rout
 
 #### Variable packed lengths with a fixed MoK workspace
 
-For training with variable packed lengths, install the MoK wheel from the MCore workspace fix, then set `max_local_tokens` to the largest **physical token count per EP rank in one microbatch**. Keep the historical environment from step 1 if you also need the original timing baselines. In the environment for your variable-length run, build the wheel from the companion installer:
+For training with variable packed lengths, set `max_local_tokens` to the largest **physical token count per EP rank in one microbatch**. The following optional helper builds the pinned standalone MoK wheel with the workspace backport. Run it inside the training environment even if the base image has its own MoK wheel. A separate checkout gives access to the build helper while the historical training sources in step 1 stay pinned.
 
 ```bash
-export MCORE_MOK_CAPACITY=$WORK/Megatron-LM-mok-capacity
-git -C "$MCORE" fetch origin refs/pull/9506/head
-git -C "$MCORE" worktree add --detach "$MCORE_MOK_CAPACITY" 1b3027de9ca4f42d67d26d7c8d5e2dba7993b393
+export BRIDGE_MOK_TOOLS=$WORK/Megatron-Bridge-mok-tools
+git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" worktree add --detach "$BRIDGE_MOK_TOOLS" FETCH_HEAD
 export UV_PROJECT_ENVIRONMENT=$(python -c 'import sys; print(sys.prefix)')
 export MOK_ARCH=SM103
-bash "$MCORE_MOK_CAPACITY/docker/common/install_mok.sh" \
-  ee7bdaba515fd3d557105d71809ec74cd523d5a1 "$WORK/mok-capacity-wheels"
+bash "$BRIDGE_MOK_TOOLS/examples/models/ernie55/install_mok_workspace.sh" "$WORK/mok-capacity-wheels"
 python -c 'from mok.functional import MoKConfig; assert MoKConfig(max_local_tokens=16384).max_local_tokens == 16384'
 ```
 
