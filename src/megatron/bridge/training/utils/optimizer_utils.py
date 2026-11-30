@@ -20,10 +20,11 @@ from megatron.core.optimizer.emerging_optimizers import _EMERGING_OPTIMIZERS
 
 def uses_padded_layer_wise_layout(config: OptimizerConfig) -> bool:
     """Read the Bridge boolean alias or Core's native padded/compact selection."""
-    return (
-        getattr(config, "use_layer_wise_param_layout", False)
-        or getattr(config, "layer_wise_param_layout", None) == "padded"
-    )
+    legacy = getattr(config, "use_layer_wise_param_layout", None)
+    if legacy is not None and not uses_layer_wise_optimizer(config):
+        # Plain Adam/SGD carry Core's padded default for validation, but ignore the layout when wrapping.
+        return legacy
+    return bool(legacy) or getattr(config, "layer_wise_param_layout", None) == "padded"
 
 
 def core_layer_wise_layout_kwargs(padded: bool) -> dict:

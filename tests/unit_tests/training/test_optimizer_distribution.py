@@ -19,6 +19,7 @@ from megatron.bridge.training.utils.optimizer_utils import (
     normalize_optimizer_config,
     uses_distributed_optimizer,
     uses_layer_wise_optimizer,
+    uses_padded_layer_wise_layout,
 )
 
 
@@ -234,6 +235,7 @@ def test_mimo_setup_preserves_layout_override_with_core_optimizer_config(
 def test_non_layerwise_optimizer_uses_native_default_layout(name, distributed):
     cfg = OptimizerConfig(optimizer=name, use_distributed_optimizer=distributed)
     cfg.finalize()
+    assert not uses_padded_layer_wise_layout(cfg)
     if hasattr(cfg, "layer_wise_param_layout"):
         assert cfg.layer_wise_param_layout == "padded"
         with pytest.raises(ValueError, match="requires the layer-wise distributed optimizer"):
