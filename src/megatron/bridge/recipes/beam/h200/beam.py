@@ -292,8 +292,8 @@ def _check_expert_checkpoint_format(hf_path: str | None, expert_weight_format: s
         )
     if expert_weight_format == "bf16" and nvfp4_export:
         raise ValueError(
-            f"{hf_path} is an NVFP4 export; expert_weight_format='bf16' (the control arm) needs the bf16 "
-            "checkpoint, as the packed experts are not dequantized on load."
+            f"{hf_path} is an NVFP4 export; the bf16 recipes need the bf16 checkpoint, as the packed experts are "
+            "not dequantized on load."
         )
 
 
@@ -315,7 +315,7 @@ def _beam_nvfp4_lora_config(
     if expert_weight_format == "nvfp4" and isinstance(peft_cfg, DoRA):
         raise ValueError(
             "DoRA is not supported on packed NVFP4 experts (its magnitude is initialized from the base weight, "
-            "which packed experts do not hold); use peft_scheme='lora' or expert_weight_format='bf16'."
+            "which packed experts do not hold); use peft_scheme='lora' or the bf16 recipe."
         )
     if isinstance(peft_scheme, str) and peft_scheme.lower() in ["lora", "dora"]:
         peft_cfg.dim = 128
@@ -408,27 +408,16 @@ def beam_peft_8gpu_h200_nvfp4_config(
     return cfg
 
 
-def beam_peft_32gpu_h200_nvfp4_config(
-    hf_path: str | None = None,
-    peft_scheme: str | PEFT = "lora",
-    expert_weight_format: str = "nvfp4",
+def _beam_peft_32gpu_h200_config(
+    hf_path: str | None, peft_scheme: str | PEFT, expert_weight_format: str
 ) -> ConfigContainer:
-    """Return the four-node PEFT config that mirrors the LoRA arms of Automodel PR 4657.
+    """Shared four-node layout of the two LoRA arms of Automodel PR 4657 (TP=1, PP=1, EP=32, ETP=1, DP=32).
 
     Same adapters and optimizer as :func:`beam_peft_8gpu_h200_nvfp4_config` (rank-128 per-expert LoRA, alpha 256, no
-    dropout, constant LR 1e-4, fp32 optimizer state, bf16 mixed precision) on 4 H200 nodes with TP=1, PP=1, EP=32,
-    ETP=1 (DP=32), the torch (all-to-all) expert dispatcher and the PR's Tulu 3 setup: 4K packed tokens, GBS 64,
-    100 steps, validation every 25 steps on ``train[100000:102048]``, checkpoints every 50 steps, shuffle seed 42.
-
-    Args:
-        hf_path: Local directory of the checkpoint matching ``expert_weight_format``: the experts-only NVFP4 export
-            for ``"nvfp4"``, the bf16 checkpoint for ``"bf16"``; a mismatch is refused. Required to train, as in
-            :func:`beam_peft_8gpu_h200_nvfp4_config`.
-        peft_scheme: PEFT scheme - 'lora' or a PEFT instance. Default: 'lora'. 'dora' only with bf16 experts.
-        expert_weight_format: ``"nvfp4"`` for the packed experts or ``"bf16"`` for the control arm on bf16 experts.
-
-    Returns:
-        ConfigContainer for Beam parameter-efficient fine-tuning on 32 GPUs.
+    dropout, constant LR 1e-4 without weight decay, fp32 optimizer state, bf16 mixed precision, 120-minute collective
+    timeout) with the torch (all-to-all) expert dispatcher and the PR's Tulu 3 setup: 4K packed tokens from
+    ``train[:100000]``, validation every 25 steps on ``train[100000:102048]``, GBS 64, 100 steps, checkpoints every
+    50 steps, shuffle seed 42. ``expert_weight_format`` selects the expert storage and the checkpoint it loads.
     """
     seq_length = 4096
     cfg = _beam_nvfp4_lora_config(hf_path, peft_scheme, expert_weight_format)
@@ -451,3 +440,44 @@ def beam_peft_32gpu_h200_nvfp4_config(
     cfg.scheduler.lr_decay_iters = 100
     cfg.checkpoint.save_interval = 50
     return cfg
+
+
+def beam_peft_32gpu_h200_nvfp4_config(
+    hf_path: str | None = None,
+    peft_scheme: str | PEFT = "lora",
+) -> ConfigContainer:
+    """Return the four-node PEFT config with the routed experts kept in NVFP4, the NVFP4 arm of Automodel PR 4657.
+
+    See :func:`_beam_peft_32gpu_h200_config` for the shared layout and :func:`beam_peft_32gpu_h200_bf16_config` for
+    the control arm on bf16 experts.
+
+    Args:
+        hf_path: Local directory of the experts-only NVFP4 export (``reflection/Beam-1.0-501B-A23B-NVFP4`` on the
+            Hub, downloaded); a bf16 checkpoint is refused. Required to train, as in
+            :func:`beam_peft_8gpu_h200_nvfp4_config`.
+        peft_scheme: PEFT scheme - 'lora' or a PEFT instance. Default: 'lora'. DoRA is refused on packed experts.
+
+    Returns:
+        ConfigContainer for Beam parameter-efficient fine-tuning on 32 GPUs with packed NVFP4 experts.
+    """
+    return _beam_peft_32gpu_h200_config(hf_path, peft_scheme, "nvfp4")
+
+
+def beam_peft_32gpu_h200_bf16_config(
+    hf_path: str | None = None,
+    peft_scheme: str | PEFT = "lora",
+) -> ConfigContainer:
+    """Return the four-node PEFT config with bf16 experts, the control arm of the NVFP4 comparison.
+
+    Identical to :func:`beam_peft_32gpu_h200_nvfp4_config` except for the expert storage and the checkpoint it loads.
+
+    Args:
+        hf_path: Local directory of the bf16 checkpoint (``reflection/Beam-1.0-501B-A23B`` on the Hub, downloaded);
+            an NVFP4 export is refused, as the packed experts are not dequantized on load. Required to train, as in
+            :func:`beam_peft_8gpu_h200_nvfp4_config`.
+        peft_scheme: PEFT scheme - 'lora', 'dora' or a PEFT instance. Default: 'lora'.
+
+    Returns:
+        ConfigContainer for Beam parameter-efficient fine-tuning on 32 GPUs with bf16 experts.
+    """
+    return _beam_peft_32gpu_h200_config(hf_path, peft_scheme, "bf16")

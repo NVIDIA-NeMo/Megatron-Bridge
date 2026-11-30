@@ -196,7 +196,9 @@ Per-expert LoRA (`share_expert_adapters=False`) wraps the packed linears like an
 linear and trains in bf16 on top of exactly the expert weights an NVFP4 inference engine serves.
 For Beam-1.0-501B-A23B at EP=8 the experts take about 32 GiB per GPU instead of about 115 GiB,
 which fits a rank-128 per-expert LoRA on one 8xH200 node
-(`beam_peft_8gpu_h200_nvfp4_config`).
+(`beam_peft_8gpu_h200_nvfp4_config`). The four-node recipes `beam_peft_32gpu_h200_nvfp4_config`
+and `beam_peft_32gpu_h200_bf16_config` run the same LoRA at EP=32 on packed NVFP4 and on bf16 experts, the
+latter being the bf16 control of the comparison.
 
 Constraints of this version:
 

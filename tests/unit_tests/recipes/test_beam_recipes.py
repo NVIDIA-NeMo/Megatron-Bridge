@@ -330,7 +330,7 @@ def test_nvfp4_recipes_refuse_dora_on_packed_experts() -> None:
             NVFP4_PEFT(peft_scheme=scheme)
         with pytest.raises(ValueError, match="DoRA is not supported on packed NVFP4 experts"):
             NVFP4_PEFT_4NODE(peft_scheme=scheme)
-    control = NVFP4_PEFT_4NODE(peft_scheme="dora", expert_weight_format="bf16")
+    control = BF16_PEFT_4NODE(peft_scheme="dora")
     assert isinstance(control.peft, DoRA) and (control.peft.dim, control.peft.alpha) == (128, 256)
     custom = LoRA(dim=4, alpha=8, target_modules=["linear_proj"])
     assert NVFP4_PEFT(peft_scheme=custom).peft is custom
@@ -340,7 +340,7 @@ def test_beam_nvfp4_recipe_effective_adapter_weight_decay() -> None:
     """The scheduler, not optimizer.weight_decay, sets the live weight decay: both endpoints must be zero."""
     from megatron.bridge.training.optim import _get_scheduler
 
-    for cfg in (NVFP4_PEFT(), NVFP4_PEFT_4NODE(), NVFP4_PEFT_4NODE(expert_weight_format="bf16")):
+    for cfg in (NVFP4_PEFT(), NVFP4_PEFT_4NODE(), BF16_PEFT_4NODE()):
         assert cfg.optimizer.weight_decay == 0.0
         assert (cfg.scheduler.start_weight_decay, cfg.scheduler.end_weight_decay) == (0.0, 0.0)
         cfg._calculate_scheduler_steps()  # lr_decay_steps / wd_incr_steps as ConfigContainer.validate derives them
@@ -377,12 +377,14 @@ def test_nvfp4_recipes_take_a_local_checkpoint_per_expert_format(tmp_path) -> No
     with pytest.raises(ValueError, match="not an NVFP4 export"):
         NVFP4_PEFT(hf_path=bf16_dir)
 
-    control = NVFP4_PEFT_4NODE(hf_path=bf16_dir, expert_weight_format="bf16")
+    control = BF16_PEFT_4NODE(hf_path=bf16_dir)
     assert control.checkpoint.pretrained_checkpoint == bf16_dir
     control.checkpoint.finalize()
     with pytest.raises(ValueError, match="is an NVFP4 export"):
-        NVFP4_PEFT_4NODE(hf_path=nvfp4_dir, expert_weight_format="bf16")
+        BF16_PEFT_4NODE(hf_path=nvfp4_dir)
     assert NVFP4_PEFT_4NODE(hf_path=nvfp4_dir).checkpoint.pretrained_checkpoint == nvfp4_dir
+    with pytest.raises(ValueError, match="not an NVFP4 export"):
+        NVFP4_PEFT_4NODE(hf_path=bf16_dir)
 
     # A path that does not exist is left to checkpoint finalization.
     missing = NVFP4_PEFT(hf_path=str(tmp_path / "missing"))
@@ -392,11 +394,12 @@ def test_nvfp4_recipes_take_a_local_checkpoint_per_expert_format(tmp_path) -> No
 
 
 NVFP4_PEFT_4NODE = beam_recipes.beam_peft_32gpu_h200_nvfp4_config
+BF16_PEFT_4NODE = beam_recipes.beam_peft_32gpu_h200_bf16_config
 
 
-@pytest.mark.parametrize("arm", ["nvfp4", "bf16"])
-def test_nvfp4_four_node_recipe_mirrors_the_pr_arms(arm) -> None:
-    cfg = NVFP4_PEFT_4NODE(hf_path="/checkpoints/beam", expert_weight_format=arm)
+@pytest.mark.parametrize(("recipe", "arm"), [(NVFP4_PEFT_4NODE, "nvfp4"), (BF16_PEFT_4NODE, "bf16")])
+def test_nvfp4_four_node_recipes_mirror_the_pr_arms(recipe, arm) -> None:
+    cfg = recipe(hf_path="/checkpoints/beam")
     layout = _layout(cfg)
     assert (layout["tensor"], layout["pipeline"], layout["expert"], layout["expert_tensor"]) == (1, 1, 32, 1)
     assert _field(cfg.model, "expert_weight_format") == arm
@@ -412,5 +415,6 @@ def test_nvfp4_four_node_recipe_mirrors_the_pr_arms(arm) -> None:
     assert (cfg.peft.dim, cfg.peft.alpha, cfg.peft.share_expert_adapters) == (128, 256, False)
     assert (cfg.optimizer.lr, cfg.scheduler.lr_decay_style) == (1e-4, "constant")
     assert cfg.dist.distributed_timeout_minutes == 120
-    with pytest.raises(ValueError, match="nvfp4"):
-        NVFP4_PEFT_4NODE(hf_path="/checkpoints/beam", expert_weight_format="mxfp4")
+    # The expert storage is fixed per recipe; no recipe switches it through an argument.
+    with pytest.raises(TypeError):
+        recipe(hf_path="/checkpoints/beam", expert_weight_format=arm)
