@@ -319,16 +319,23 @@ Reusing the original forward's selected IDs, valid counts and FP32 scores within
 
 This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP, CP64/EP64, TP1/PP1/DP1, MBS1, MTP and eager execution. Each optimizer step accumulates 16 single-document rows of 1,048,576 positions. Full uniform recomputation groups two symbols. Bridge retains the original D selection for replay, overlaps the latent KV gather and computes the chunked main and MTP losses.
 
-1. Prepare the environment, checkpoint and `source-12.jsonl` in steps 1–3. Create `$DATA/single1m.jsonl` with the Python fixture builder in the preceding 1M section. The same node-local copy can be used on every worker.
-2. Select the paired sources. The Bridge revision below includes the configurable token count in the benchmark reporter.
+1. Use the training environment from step 1. Set `WORK`, `MCORE` and `BRIDGE` to the shared workspace and both clones. Select the following sources and build the CUDA head before preparing inputs.
 
 ```bash
 git -C "$MCORE" fetch origin refs/pull/9506/head
 git -C "$MCORE" checkout --detach 27ed6f19c608e3ed53add792645aa58699f4a062
 git -C "$BRIDGE" fetch origin refs/pull/7000/head
-git -C "$BRIDGE" checkout --detach 6947e6d85657b04135f0328621942b6eacb0d084
+git -C "$BRIDGE" checkout --detach 4d5d1de0babccc41a04ec110fe8a5f26b28b2837
 export EX="$BRIDGE/examples/models/ernie55"
 export PYTHONPATH="$MCORE:$BRIDGE/src:${PYTHONPATH:-}"
+export ERNIE55_CUDA_HEAD_LIBRARY="$WORK/libernie55_multimax_sm103.so"
+python "$BRIDGE/src/megatron/bridge/models/ernie/modeling_ernie55/cuda_head.py" \
+  --arch sm_103 --output "$ERNIE55_CUDA_HEAD_LIBRARY"
+```
+
+2. Create or reuse the converted checkpoint and `source-12.jsonl` from steps 2–3. Run the Python fixture builder in the preceding 1M section using these same checkouts, then verify the file. A node-local copy with the same digest can be used on every worker.
+
+```bash
 export INPUT="$DATA/single1m.jsonl" DOCS=1 LOGS="$WORK/ernie1m-gbs16"
 printf '%s  %s\n' ada96a152ce369d3896729a8d4b21662fd6e2a3ce39e77758b455f87db2afe02 "$INPUT" | sha256sum -c -
 ```
@@ -340,12 +347,16 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_NVLS_ENABLE=0
 export MCORE_DSA_STABLE_INDEXER_TOPK=0 MCORE_DSV4_GROUP_PROJ_BMM=1
 unset ERNIE55_COMPARE_HEADS MCORE_NVTX MCORE_DSA_PRESERVE_SELECTED_SLOT_ORDER
 mkdir -p "$LOGS"
+wandb_args=()
+if [[ -n "${WANDB_ENTITY:-}" ]]; then
+  wandb_args=(logger.wandb_project=ernie55-perf "logger.wandb_entity=$WANDB_ENTITY" logger.wandb_exp_name=ernie55-1m-gbs16)
+fi
 run_arm gbs16 true model.seq_length=1048576 dataset.seq_length=1048576 \
   model.context_parallel_size=64 dataset.pad_to_multiple_of=128 train.global_batch_size=16 \
   model.cp_partition_mode=zigzag model.dsv4_cp_zigzag=true model.recompute_num_layers=2 \
-  model.ernie_reuse_checkpoint_topk=true model.ernie_overlap_latent_kv_gather=true \
+  optimizer.layer_wise_param_layout=compact model.ernie_reuse_checkpoint_topk=true model.ernie_overlap_latent_kv_gather=true \
   train.train_iters=6 logger.log_interval=1 profiling.use_nsys_profiler=false profiling.nvtx_ranges=false \
-  logger.wandb_project=ernie55-perf "logger.wandb_entity=$WANDB_ENTITY" logger.wandb_exp_name=ernie55-1m-gbs16
+  "${wandb_args[@]}"
 ```
 
 4. After all workers finish, summarize updates 4–6. The numerator is 16,777,216 physical positions per optimizer update, or 262,144 per GPU. The reporter's allocated and reserved fields are full-run PyTorch peaks; the throughput window is chosen independently.
