@@ -129,6 +129,15 @@ from megatron.bridge.utils.cuda_graph import is_full_iteration_cuda_graph
 from megatron.bridge.utils.instantiate_utils import _resolve_target
 
 
+try:
+    from megatron.core.transformer.cuda_graphs import get_vision_te_cuda_graph_seq_length
+except ImportError:
+    # Earlier Megatron-Core versions expose the same TE vision helper under this name.
+    from megatron.core.transformer.cuda_graphs import (
+        get_vision_cuda_graph_seq_length as get_vision_te_cuda_graph_seq_length,
+    )
+
+
 # For Paged Stashing support
 try:
     from megatron.core.transformer.moe.paged_stash import PagedStashRunner
