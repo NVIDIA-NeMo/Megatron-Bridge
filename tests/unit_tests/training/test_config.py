@@ -34,6 +34,7 @@ from megatron.bridge.data.builders import (
     MockVLMSFTDatasetConfig,
     QwenVLEnergonTaskEncoderConfig,
 )
+from megatron.bridge.data.packing import PackedSequenceSpecs
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.bridge.models.mla_provider import MLAModelProvider
@@ -63,6 +64,7 @@ from megatron.bridge.training.config import (
     SchedulerConfig,
     TrainingConfig,
     ValidationConfig,
+    _sync_mxfp8_reuse_grad_buf_settings,
     _validate_and_sync_distributed_optimizer_settings,
     _validate_mixed_precision_consistency,
     apply_environment_variables,
@@ -106,6 +108,13 @@ def create_test_gpt_config(**kwargs: Any) -> GPTModelProvider:
     }
     defaults.update(kwargs)
     return GPTModelProvider(**defaults)
+
+
+@dataclass
+class _HybridStackModelProvider(GPTModelProvider):
+    """A model provider with the hybrid stack's layer pattern, as the hybrid model configs declare it."""
+
+    hybrid_layer_pattern: str | None = None
 
 
 def create_test_qwen3_vl_config(**kwargs: Any) -> Qwen3VLModelProvider:
@@ -2312,6 +2321,26 @@ class TestConfigContainerValidation:
         finally:
             restore_get_world_size_safe(og_ws, cfg_mod)
 
+    @pytest.mark.unit
+    def test_inter_document_masking_leaves_micro_batch_size_to_the_forward_step(self):
+        """validate() accepts document masking at MBS 2: a custom forward step may flatten micro-batches itself.
+
+        The GPT and DSv4 steps check their own MBS1/CP1 limit when they read a batch.
+        """
+        container, og_ws, cfg_mod = create_test_config_container(
+            world_size_override=1,
+            model_config=create_test_gpt_config(context_parallel_size=1),
+            train_config=create_test_training_config(micro_batch_size=2),
+        )
+        try:
+            if not hasattr(container.dataset, "inter_document_masking"):
+                raise ValueError("Config has no field 'inter_document_masking'")
+            container.dataset.inter_document_masking = True
+            container.validate()
+        finally:
+            restore_get_world_size_safe(og_ws, cfg_mod)
+        assert container.validation.eval_micro_batch_size == 2
+
     @pytest.mark.parametrize(
         "seq_length, context_parallel_size, expect_assertion_error",
         [
@@ -2620,7 +2649,9 @@ class TestConfigContainerValidation:
         )
         try:
             container.ddp.fp8_param_gather = fp8_param_gather
-            container.ddp.reuse_grad_buf_for_mxfp8_param_ag = reuse_grad_buffer
+            # Deliberately disagree: GTP must validate the optimizer's effective setting.
+            container.ddp.reuse_grad_buf_for_mxfp8_param_ag = not reuse_grad_buffer
+            container.optimizer.reuse_grad_buf_for_mxfp8_param_ag = reuse_grad_buffer
             if error_match is None:
                 container.validate()
             else:
@@ -4802,6 +4833,112 @@ class TestDistributedOptimizerValidation:
         finally:
             restore_get_world_size_safe(og_ws, cfg_mod)
 
+    @pytest.mark.parametrize(
+        "model_fp8, ddp_reuse, optimizer_reuse, optimizer_fp8_recipe, expected_reuse, expected_fp8_recipe, warns",
+        [
+            ("e4m3", True, False, None, False, "mxfp8", True),
+            ("e4m3", False, True, None, True, "mxfp8", True),
+            ("e4m3", True, True, "tensorwise", True, "mxfp8", False),
+            (None, True, False, None, False, "mxfp8", True),
+            ("e4m3", False, False, None, False, "mxfp8", False),
+            ("e4m3", False, False, "delayed", False, "mxfp8", False),
+            ("e4m3", True, True, "mxfp8", True, "mxfp8", False),
+        ],
+    )
+    @patch("megatron.bridge.training.config.warn_rank_0")
+    def test_reuse_grad_buf_for_mxfp8_param_ag_sync_scenarios(
+        self,
+        mock_warn_rank_0,
+        model_fp8,
+        ddp_reuse,
+        optimizer_reuse,
+        optimizer_fp8_recipe,
+        expected_reuse,
+        expected_fp8_recipe,
+        warns,
+    ):
+        """The optimizer owns reuse (including False); the model owns FP8 recipe."""
+        gpt_model_cfg = create_test_gpt_config(fp8=model_fp8, fp8_recipe="mxfp8")
+        ddp_cfg = create_test_ddp_config(reuse_grad_buf_for_mxfp8_param_ag=ddp_reuse)
+        optimizer_cfg = create_test_optimizer_config(
+            reuse_grad_buf_for_mxfp8_param_ag=optimizer_reuse, fp8_recipe=optimizer_fp8_recipe
+        )
+
+        container, og_ws, cfg_mod = create_test_config_container(
+            world_size_override=1,
+            model_config=gpt_model_cfg,
+            ddp_config=ddp_cfg,
+            optimizer_config=optimizer_cfg,
+        )
+
+        try:
+            _sync_mxfp8_reuse_grad_buf_settings(container)
+
+            assert container.ddp.reuse_grad_buf_for_mxfp8_param_ag is expected_reuse
+            assert container.optimizer.reuse_grad_buf_for_mxfp8_param_ag is expected_reuse
+            assert container.optimizer.fp8_recipe == expected_fp8_recipe
+
+            reuse_warnings = [
+                call
+                for call in mock_warn_rank_0.call_args_list
+                if call[0] and "reuse_grad_buf_for_mxfp8_param_ag settings were not in sync" in call[0][0]
+            ]
+            assert len(reuse_warnings) == (1 if warns else 0)
+            recipe_warnings = [call for call in mock_warn_rank_0.call_args_list if "fp8_recipe settings" in call[0][0]]
+            assert len(recipe_warnings) == int(optimizer_fp8_recipe not in (None, expected_fp8_recipe))
+
+        finally:
+            restore_get_world_size_safe(og_ws, cfg_mod)
+
+    @pytest.mark.parametrize("optimizer_reuse", [False, True])
+    @pytest.mark.parametrize("optimizer_fp8_recipe", [None, "delayed", "tensorwise"])
+    @patch("megatron.bridge.training.config.warn_rank_0")
+    def test_validate_syncs_reuse_grad_buf_for_mxfp8_param_ag(
+        self, mock_warn_rank_0, optimizer_reuse, optimizer_fp8_recipe
+    ):
+        """Resolve conflicts before optimizer finalization, including the manual MXFP8 path."""
+        gpt_model_cfg = create_test_gpt_config(bf16=True, fp8="e4m3", fp8_recipe="mxfp8")
+        ddp_cfg = create_test_ddp_config(reuse_grad_buf_for_mxfp8_param_ag=not optimizer_reuse)
+        optimizer_cfg = create_test_optimizer_config(
+            bf16=True,
+            use_distributed_optimizer=True,
+            use_precision_aware_optimizer=True,
+            main_params_dtype=torch.float32,
+            optimizer_cpu_offload=False,
+            reuse_grad_buf_for_mxfp8_param_ag=optimizer_reuse,
+            fp8_recipe=optimizer_fp8_recipe,
+        )
+
+        container, og_ws, cfg_mod = create_test_config_container(
+            world_size_override=1,
+            model_config=gpt_model_cfg,
+            ddp_config=ddp_cfg,
+            optimizer_config=optimizer_cfg,
+        )
+
+        try:
+            assert container.mixed_precision is None
+            original_finalize = container.optimizer.finalize
+
+            def check_effective_settings() -> None:
+                assert container.optimizer.fp8_recipe == "mxfp8"
+                assert container.ddp.reuse_grad_buf_for_mxfp8_param_ag is optimizer_reuse
+                original_finalize()
+
+            with patch.object(container.optimizer, "finalize", side_effect=check_effective_settings) as finalize:
+                container.validate()
+                finalize.assert_called_once()
+
+            assert container.ddp.reuse_grad_buf_for_mxfp8_param_ag is optimizer_reuse
+            assert container.optimizer.reuse_grad_buf_for_mxfp8_param_ag is optimizer_reuse
+            assert container.optimizer.fp8_recipe == "mxfp8"
+            # This is the MCore predicate that otherwise omits the main parameter
+            # shards consumed by MXFP8 gradient-buffer reuse (NVBug 7111493).
+            assert container.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is False
+
+        finally:
+            restore_get_world_size_safe(og_ws, cfg_mod)
+
 
 @pytest.mark.unit
 class TestCudnnGdnStackValidationHook:
@@ -6008,6 +6145,128 @@ class TestGlobalBatchPackingValidation:
         assert container.model.sequence_packing_scheduler == "default_dynamic_cp"
         # dp 4 x cp 2 = pool 8 -> 2 * pool
         assert dataset_cfg.global_batch_packing_pad_to_multiple_of == 16
+
+    @pytest.mark.skipif(
+        not hasattr(GPTModelProvider, "dynamic_context_parallel"),
+        reason="dynamic context parallel needs the Megatron-Core dev pin",
+    )
+    def test_offline_packed_rows_feed_dynamic_cp(self):
+        model_cfg = create_test_gpt_config(
+            context_parallel_size=2,
+            calculate_per_token_loss=True,
+            max_seqlen_per_dp_cp_rank=64,
+            dynamic_context_parallel=True,
+        )
+        train_cfg = create_test_training_config(micro_batch_size=1, global_batch_size=8)
+        dataset_cfg = self._gpt_sft_unpacked_dataset(512)
+        dataset_cfg.enable_offline_packing = True
+        dataset_cfg.offline_packing_specs = PackedSequenceSpecs(packed_sequence_size=512, pad_seq_to_mult=4)
+        container, og_ws, cfg_mod = create_test_config_container(
+            world_size_override=8, model_config=model_cfg, train_config=train_cfg, dataset_config_override=dataset_cfg
+        )
+        container.ddp.average_in_collective = False
+        try:
+            container.validate()
+        finally:
+            restore_get_world_size_safe(og_ws, cfg_mod)
+
+        assert container.model.sequence_packing_scheduler == "default_dynamic_cp"
+        # Rows are split into sequences re-padded to the runtime multiple, 2 x (dp 4 x cp 2), not the offline 4.
+        assert dataset_cfg.global_batch_packing_pad_to_multiple_of == 16
+
+    @pytest.mark.parametrize("pattern", ["GE*E", "GEGE|GE*E/*E", "M-M-", None])
+    def test_hybrid_model_is_supported(self, pattern):
+        """Hybrid models, such as Qwen3.5 (Gated DeltaNet and attention positions), pass validation."""
+        model_cfg = _HybridStackModelProvider(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            seq_length=512,
+            apply_rope_fusion=False,
+            context_parallel_size=2,
+            calculate_per_token_loss=True,
+            max_seqlen_per_dp_cp_rank=256,
+            is_hybrid_model=True,
+            hybrid_layer_pattern=pattern,
+        )
+        train_cfg = create_test_training_config(micro_batch_size=1, global_batch_size=8)
+        dataset_cfg = self._gpt_sft_unpacked_dataset(512)
+        container, og_ws, cfg_mod = create_test_config_container(
+            world_size_override=8, model_config=model_cfg, train_config=train_cfg, dataset_config_override=dataset_cfg
+        )
+        container.ddp.average_in_collective = False
+        try:
+            container._validate_global_batch_packing()
+        finally:
+            restore_get_world_size_safe(og_ws, cfg_mod)
+
+        assert container.model.sequence_packing_scheduler == "dp_balanced"
+
+    @pytest.mark.skipif(
+        not hasattr(GPTModelProvider, "dynamic_context_parallel"),
+        reason="dynamic context parallel needs the Megatron-Core dev pin",
+    )
+    @pytest.mark.parametrize(("world_size", "supported"), [(16, True), (32, False)])
+    def test_dynamic_cp_pool_must_divide_gated_delta_net_heads(self, world_size, supported):
+        """Qwen3.5-35B-A3B has 16 Gated DeltaNet key heads: a 16-rank pool splits them, a 32-rank pool cannot."""
+        model_cfg = _HybridStackModelProvider(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            seq_length=512,
+            apply_rope_fusion=False,
+            context_parallel_size=8,
+            calculate_per_token_loss=True,
+            max_seqlen_per_dp_cp_rank=64,
+            dynamic_context_parallel=True,
+            is_hybrid_model=True,
+            hybrid_layer_pattern="GE*E",
+            linear_num_key_heads=16,
+            linear_num_value_heads=32,
+        )
+        train_cfg = create_test_training_config(micro_batch_size=1, global_batch_size=8)
+        dataset_cfg = self._gpt_sft_unpacked_dataset(512)
+        container, og_ws, cfg_mod = create_test_config_container(
+            world_size_override=world_size,
+            model_config=model_cfg,
+            train_config=train_cfg,
+            dataset_config_override=dataset_cfg,
+        )
+        container.ddp.average_in_collective = False
+        try:
+            if supported:
+                container._validate_global_batch_packing()
+                assert container.model.sequence_packing_scheduler == "default_dynamic_cp"
+            else:
+                with pytest.raises(ValueError, match="pool of 32 ranks.*linear_num_key_heads=16"):
+                    container._validate_global_batch_packing()
+        finally:
+            restore_get_world_size_safe(og_ws, cfg_mod)
+
+    def test_offline_packed_row_must_fit_the_bin_capacity(self):
+        model_cfg = create_test_gpt_config(
+            context_parallel_size=2, calculate_per_token_loss=True, max_seqlen_per_dp_cp_rank=256
+        )
+        train_cfg = create_test_training_config(micro_batch_size=1, global_batch_size=8)
+        dataset_cfg = self._gpt_sft_unpacked_dataset(512)
+        dataset_cfg.enable_offline_packing = True
+        dataset_cfg.offline_packing_specs = PackedSequenceSpecs(packed_sequence_size=1024)
+        container, og_ws, cfg_mod = create_test_config_container(
+            world_size_override=8, model_config=model_cfg, train_config=train_cfg, dataset_config_override=dataset_cfg
+        )
+        container.ddp.average_in_collective = False
+        try:
+            with pytest.raises(ValueError, match="Bin capacity"):
+                container.validate()
+        finally:
+            restore_get_world_size_safe(og_ws, cfg_mod)
+
+    def test_offline_packed_global_batch_rejects_padded_cu_seqlens(self):
+        dataset_cfg = self._gpt_sft_unpacked_dataset(512)
+        dataset_cfg.enable_offline_packing = True
+        dataset_cfg.offline_packing_specs = PackedSequenceSpecs(packed_sequence_size=512, pad_cu_seqlens=True)
+        with pytest.raises(ValueError, match="pad_cu_seqlens"):
+            dataset_cfg.validate()
 
     @pytest.mark.skipif(
         not hasattr(GPTModelProvider, "dynamic_context_parallel"),
