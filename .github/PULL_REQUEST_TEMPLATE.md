@@ -1,3 +1,14 @@
+> [!IMPORTANT]
+> **Stop: Megatron Bridge is now in maintenance mode.**
+>
+> Only critical bug fixes are accepted in this repository. Please contribute new features to
+> [Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
+>
+> This repository will become a public archive on **December 21, 2026**.
+>
+> Thank you for your support and contributions over the past year. We look forward to
+> continuing to collaborate with you in Megatron-LM!
+
 # What does this PR do ?
 
 Add a one line overview of what this PR aims to accomplish.
