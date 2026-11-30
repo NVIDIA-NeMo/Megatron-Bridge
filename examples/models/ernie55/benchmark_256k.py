@@ -171,6 +171,8 @@ def summarize(args: argparse.Namespace) -> None:
                     peaks[rank] = allocated, reserved
     if set(peaks) != set(range(64)):
         raise ValueError(f"Incomplete run: found peaks for {len(peaks)}/64 ranks.")
+    if args.tokens_per_update <= 0:
+        raise ValueError("Physical tokens per optimizer update must be positive.")
     window = range(args.first_step, args.last_step + 1)
     if not window or any(i not in steps or steps[i] <= 0 for i in window):
         raise ValueError("The specified interval must contain every requested optimizer update.")
@@ -179,7 +181,8 @@ def summarize(args: argparse.Namespace) -> None:
         "first_step": window.start,
         "last_step": window.stop - 1,
         "step_ms": {i: steps[i] for i in window},
-        "physical_tokens_per_second_per_gpu": len(window) * 32 * 262144 / (64 * wall),
+        "global_physical_tokens_per_update": args.tokens_per_update,
+        "physical_tokens_per_second_per_gpu": len(window) * args.tokens_per_update / (len(peaks) * wall),
         "allocated_gib_max": max(p[0] for p in peaks.values()) / 2**30,
         "reserved_gib_max": max(p[1] for p in peaks.values()) / 2**30,
     }
@@ -209,6 +212,12 @@ def main() -> None:
     ckpt.add_argument("output", type=Path)
     score = sub.add_parser("summarize")
     score.add_argument("logs", type=Path, nargs="+")
+    score.add_argument(
+        "--tokens-per-update",
+        type=int,
+        default=32 * 262144,
+        help="Global batch size times physical positions per packed row (default: the 256K GBS32 recipe).",
+    )
     score.add_argument("--first-step", type=int, default=4)
     score.add_argument("--last-step", type=int, default=12)
     args = p.parse_args()

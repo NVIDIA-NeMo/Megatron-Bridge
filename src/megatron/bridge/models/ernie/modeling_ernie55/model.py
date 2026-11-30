@@ -117,7 +117,9 @@ class Ernie55HybridModel(HybridModel):
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Megatron-Core's ``HybridModel.forward``, with the per-row MTP loss under ``ernie_per_row_loss``.
 
-        Arguments and return value are ``HybridModel.forward``'s. With ``ernie_per_row_loss`` on a stage that runs
+        Arguments and return value are ``HybridModel.forward``'s. With ``ernie_chunked_head_rows`` enabled,
+        its post-decoder output processor computes the main training loss in chunks. A caller-supplied
+        output processor takes precedence. With ``ernie_per_row_loss`` on a stage that runs
         MTP, Megatron-Core's ``process_mtp_loss`` is replaced by
         :func:`~megatron.bridge.models.ernie.modeling_ernie55.mtp_loss.ernie55_process_mtp_loss` for this call
         (Megatron-Core builds without the grouped MTP roll keep their own loss, which is the same at CP = 1; the
