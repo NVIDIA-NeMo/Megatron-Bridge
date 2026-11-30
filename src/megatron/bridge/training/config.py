@@ -147,6 +147,10 @@ class OptimizerConfig(MCoreOptimizerConfig):
     for field modifications after construction but before computed fields are calculated.
     """
 
+    if hasattr(MCoreOptimizerConfig, "layer_wise_param_layout"):
+        # Core defaults to padded. Preserve Bridge's compact layout for existing recipes.
+        layer_wise_param_layout: str = "compact"
+
     use_layer_wise_param_layout: bool = False
     """Use the precomputed shard-aligned layout for the LayerWise optimizer.
 
@@ -2550,9 +2554,7 @@ def _validate_and_sync_distributed_optimizer_settings(config: ConfigContainer) -
     if uses_layer_wise_optimizer(config.optimizer):
         if config.ddp.num_distributed_optimizer_instances != 1:
             raise ValueError("Layer-wise optimizers require num_distributed_optimizer_instances=1.")
-        # This flag selects the ordinary DistributedOptimizer DDP layout. The
-        # model wrapper enables it only when a shard-aligned LayerWise layout is
-        # requested; compact LayerWise mode intentionally leaves it disabled.
+        # The model wrapper sets the DDP buffer flags for the selected LayerWise layout.
         config.ddp.use_distributed_optimizer = False
     elif ddp_setting or optimizer_setting:
         if ddp_setting != optimizer_setting:

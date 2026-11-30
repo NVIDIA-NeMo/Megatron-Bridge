@@ -18,6 +18,21 @@ from megatron.core.optimizer import OptimizerConfig
 from megatron.core.optimizer.emerging_optimizers import _EMERGING_OPTIMIZERS
 
 
+def uses_padded_layer_wise_layout(config: OptimizerConfig) -> bool:
+    """Read the Bridge boolean alias or Core's native padded/compact selection."""
+    return (
+        getattr(config, "use_layer_wise_param_layout", False)
+        or getattr(config, "layer_wise_param_layout", None) == "padded"
+    )
+
+
+def core_layer_wise_layout_kwargs(padded: bool) -> dict:
+    """Translate the Bridge layout option at the boundary with Core."""
+    if hasattr(OptimizerConfig, "layer_wise_param_layout"):
+        return {"layer_wise_param_layout": "padded" if padded else "compact"}
+    return {"use_layer_wise_param_layout": padded}
+
+
 def uses_layer_wise_optimizer(config: OptimizerConfig) -> bool:
     """Return whether optimizer state is distributed by whole parameter tensors."""
     return config.use_layer_wise_distributed_optimizer or config.optimizer.startswith("dist_")
@@ -35,6 +50,11 @@ def normalize_optimizer_config(config: OptimizerConfig, *, ddp_use_distributed_o
     the ordinary distributed optimizer. Match Core's command-line normalization
     for programmatically constructed Bridge configurations as well.
     """
+    if getattr(config, "use_layer_wise_param_layout", False) and hasattr(config, "layer_wise_param_layout"):
+        from megatron.core.optimizer.optimizer_config import validate_layer_wise_param_layout
+
+        validate_layer_wise_param_layout(config.layer_wise_param_layout)
+        config.layer_wise_param_layout = "padded"
     optimizer_name = config.optimizer
     if optimizer_name.startswith("dist_"):
         optimizer_name = optimizer_name.removeprefix("dist_")

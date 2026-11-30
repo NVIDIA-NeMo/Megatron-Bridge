@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.optimizer import OptimizerConfig
 
 from megatron.bridge.models.megatron_mimo.megatron_mimo_config import (
     MegatronMIMOParallelismConfig,
@@ -350,14 +351,14 @@ class TestWrapMegatronMIMOModelDistributed:
     @patch("megatron.core.optimizer.layer_wise_optimizer.LayerWiseDistributedOptimizer.compute_full_param_layout")
     @patch("megatron.core.distributed.DistributedDataParallel")
     @patch("torch.distributed.get_rank")
-    def test_compact_layer_wise_layout_keeps_default_ddp_buffers(self, mock_get_rank, mock_ddp, mock_layout, mock_tag):
-        """Compact LayerWise mode supplies no layout and leaves the DDP mode disabled."""
+    def test_compact_layer_wise_layout(self, mock_get_rank, mock_ddp, mock_layout, mock_tag):
+        """Compact LayerWise buffers use Core's layout and optimizer grouping rules."""
         mock_get_rank.return_value = 0
         model = self._create_mock_megatron_mimo_model(has_language_model=True, modality_names=["images"])
         language_model = model.language_model
         encoder = model.modality_submodules["images"]
         ddp_config = DistributedDataParallelConfig(
-            use_distributed_optimizer=True, overlap_grad_reduce=False, overlap_param_gather=False
+            use_distributed_optimizer=True, overlap_grad_reduce=False, overlap_param_gather=False, bucket_size=128
         )
         parallelism = self._create_megatron_mimo_parallelism_config({"language": {"dp": 2}, "images": {"dp": 2}})
         grids = {
@@ -375,15 +376,21 @@ class TestWrapMegatronMIMOModelDistributed:
             use_layer_wise_distributed_optimizer=True,
         )
 
-        mock_tag.assert_not_called()
-        mock_layout.assert_not_called()
-        for pg in pg_collections.values():
-            pg.setup_process_groups_for_ddp.assert_not_called()
+        native_layout = hasattr(OptimizerConfig, "layer_wise_param_layout")
         assert [call.kwargs["module"] for call in mock_ddp.call_args_list] == [language_model, encoder]
-        assert [call.kwargs["full_param_layout"] for call in mock_ddp.call_args_list] == [None, None]
+        if native_layout:
+            assert mock_tag.call_count == mock_layout.call_count == 2
+            assert all(call.kwargs["param_layout"] == "compact" for call in mock_layout.call_args_list)
+        else:
+            mock_tag.assert_not_called()
+            mock_layout.assert_not_called()
+        for pg in pg_collections.values():
+            assert pg.setup_process_groups_for_ddp.call_count == int(native_layout)
+        expected = mock_layout.return_value if native_layout else None
+        assert all(call.kwargs["full_param_layout"] is expected for call in mock_ddp.call_args_list)
         component_configs = [call.kwargs["ddp_config"] for call in mock_ddp.call_args_list]
         assert all(config is not ddp_config for config in component_configs)
-        assert all(not config.use_distributed_optimizer for config in component_configs)
+        assert all(config.use_distributed_optimizer is native_layout for config in component_configs)
         assert ddp_config.use_distributed_optimizer
 
     @patch("megatron.core.distributed.DistributedDataParallel")
