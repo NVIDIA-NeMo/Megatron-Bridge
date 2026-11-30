@@ -148,8 +148,8 @@ class OptimizerConfig(MCoreOptimizerConfig):
     """
 
     if hasattr(MCoreOptimizerConfig, "layer_wise_param_layout"):
-        # Core defaults to padded. Preserve Bridge's compact layout for existing recipes.
-        layer_wise_param_layout: str = "compact"
+        # Resolve the default after selecting the optimizer. Only LayerWise can use compact buffers.
+        layer_wise_param_layout: str | None = None
 
     use_layer_wise_param_layout: bool = False
     """Use the precomputed shard-aligned layout for the LayerWise optimizer.
@@ -2491,6 +2491,7 @@ def megatron_mimo_runtime_config_update(cfg: ConfigContainer) -> None:
     # Finalize sub-configs that don't depend on model construction order.
     # NOTE: cfg.model.finalize() is NOT called here — it validates parallelism
     # config and is called inside setup_megatron_mimo() right before build_infra().
+    _validate_and_sync_distributed_optimizer_settings(cfg)
     if hasattr(cfg.dataset, "finalize"):
         cfg.dataset.finalize()
     if hasattr(cfg.optimizer, "finalize"):
@@ -2521,8 +2522,6 @@ def megatron_mimo_runtime_config_update(cfg: ConfigContainer) -> None:
             from megatron.core.utils import configure_nvtx_profiling
 
             configure_nvtx_profiling(enabled=True)
-
-    _validate_and_sync_distributed_optimizer_settings(cfg)
 
     # The component training loop does not stage reused gradient buffers before
     # overlapped parameter gathering.

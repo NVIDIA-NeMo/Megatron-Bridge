@@ -251,10 +251,11 @@ def setup_megatron_mimo(
     # deferred-post-init Bridge subclass. MCore's MIMO optimizer copies the config per
     # module with dataclasses.replace(), so normalize it to the native class first.
     optimizer_config = _to_mcore_optimizer_config(cfg.optimizer)
-    if hasattr(optimizer_config, "layer_wise_param_layout"):
-        optimizer_config.layer_wise_param_layout = "padded" if use_layer_wise_param_layout else "compact"
-    else:
-        optimizer_config.use_layer_wise_param_layout = use_layer_wise_param_layout
+    if uses_layer_wise_optimizer(optimizer_config):
+        if hasattr(optimizer_config, "layer_wise_param_layout"):
+            optimizer_config.layer_wise_param_layout = "padded" if use_layer_wise_param_layout else "compact"
+        else:
+            optimizer_config.use_layer_wise_param_layout = use_layer_wise_param_layout
     optimizer = get_mimo_optimizer(unwrapped_model, optimizer_config)
 
     # Auto-create per-module LR schedulers

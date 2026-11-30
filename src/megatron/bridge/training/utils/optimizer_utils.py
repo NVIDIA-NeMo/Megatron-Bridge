@@ -50,11 +50,6 @@ def normalize_optimizer_config(config: OptimizerConfig, *, ddp_use_distributed_o
     the ordinary distributed optimizer. Match Core's command-line normalization
     for programmatically constructed Bridge configurations as well.
     """
-    if getattr(config, "use_layer_wise_param_layout", False) and hasattr(config, "layer_wise_param_layout"):
-        from megatron.core.optimizer.optimizer_config import validate_layer_wise_param_layout
-
-        validate_layer_wise_param_layout(config.layer_wise_param_layout)
-        config.layer_wise_param_layout = "padded"
     optimizer_name = config.optimizer
     if optimizer_name.startswith("dist_"):
         optimizer_name = optimizer_name.removeprefix("dist_")
@@ -63,15 +58,21 @@ def normalize_optimizer_config(config: OptimizerConfig, *, ddp_use_distributed_o
     if optimizer_name in ("adam", "sgd"):
         if config.use_layer_wise_distributed_optimizer:
             raise ValueError("Layer-wise distribution requires an emerging optimizer such as muon, not Adam or SGD.")
-        return
-
-    if optimizer_name not in _EMERGING_OPTIMIZERS:
+    elif optimizer_name not in _EMERGING_OPTIMIZERS:
         supported = ", ".join(sorted(_EMERGING_OPTIMIZERS))
         raise ValueError(f"Unsupported optimizer {optimizer_name!r}. Supported emerging optimizers: {supported}.")
-
-    if config.use_distributed_optimizer or ddp_use_distributed_optimizer:
+    elif config.use_distributed_optimizer or ddp_use_distributed_optimizer:
         config.use_layer_wise_distributed_optimizer = True
     if config.use_layer_wise_distributed_optimizer:
         config.use_distributed_optimizer = False
         if config.overlap_param_gather_with_optimizer_step:
             raise ValueError("Layer-wise optimizers do not support overlap_param_gather_with_optimizer_step.")
+
+    if hasattr(config, "layer_wise_param_layout"):
+        padded = getattr(config, "use_layer_wise_param_layout", False)
+        if config.layer_wise_param_layout is None:
+            config.layer_wise_param_layout = (
+                "compact" if config.use_layer_wise_distributed_optimizer and not padded else "padded"
+            )
+        elif padded and config.layer_wise_param_layout != "padded":
+            raise ValueError("Conflicting layer_wise_param_layout and use_layer_wise_param_layout.")

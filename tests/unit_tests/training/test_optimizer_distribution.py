@@ -230,6 +230,18 @@ def test_mimo_setup_preserves_layout_override_with_core_optimizer_config(
     assert build.call_args.kwargs["use_layer_wise_distributed_optimizer"] is layerwise
 
 
+@pytest.mark.parametrize("name,distributed", [("adam", False), ("adam", True), ("sgd", False), ("muon", False)])
+def test_non_layerwise_optimizer_uses_native_default_layout(name, distributed):
+    cfg = OptimizerConfig(optimizer=name, use_distributed_optimizer=distributed)
+    cfg.finalize()
+    if hasattr(cfg, "layer_wise_param_layout"):
+        assert cfg.layer_wise_param_layout == "padded"
+        with pytest.raises(ValueError, match="requires the layer-wise distributed optimizer"):
+            OptimizerConfig(
+                optimizer=name, use_distributed_optimizer=distributed, layer_wise_param_layout="compact"
+            ).finalize()
+
+
 @pytest.mark.parametrize("padded", [False, True])
 def test_layerwise_optimizer_and_native_builder_agree(padded):
     import inspect
