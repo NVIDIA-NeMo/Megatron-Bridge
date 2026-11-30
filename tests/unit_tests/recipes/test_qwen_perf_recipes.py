@@ -32,6 +32,7 @@ from megatron.bridge.perf_recipes.qwen import (
     qwen3_30b_a3b_pretrain_8gpu_gb300_fp8cs_config,
     qwen3_30b_a3b_pretrain_8gpu_gb300_fp8mx_config,
     qwen3_30b_a3b_pretrain_8gpu_gb300_nvfp4_config,
+    qwen3_30b_a3b_pretrain_8gpu_vrnvl72_bf16_config,
     qwen3_30b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config,
     qwen3_30b_a3b_pretrain_8gpu_vrnvl72_nvfp4_config,
     qwen3_235b_a22b_pretrain_64gpu_b200_fp8cs_config,
@@ -146,3 +147,12 @@ def test_qwen3_30b_vrnvl72_fp8mx_skips_paged_stash_and_fuses_qk_norm_rope():
     assert cfg.model.cuda_graph_impl == "full_iteration"
     assert gb300.model.moe_paged_stash is True
     assert gb300.model.moe_expert_rank_capacity_factor == 1.5
+
+
+def test_qwen3_30b_vrnvl72_bf16_fuses_qk_norm_rope():
+    cfg = qwen3_30b_a3b_pretrain_8gpu_vrnvl72_bf16_config()
+
+    assert cfg.model.fused_single_qkv_rope is True
+    # BF16 is already dropless without paged stash, so the fused kernel is the only change.
+    assert cfg.model.moe_paged_stash is False
+    assert cfg.model.moe_expert_rank_capacity_factor is None
