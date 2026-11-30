@@ -237,7 +237,8 @@ def relative_sink_attention(
         rel_logits = F.pad(rel_logits, (0, 0, 0, pad))
         sink = F.pad(sink, (0, pad))
         docs = torch.cat((docs, docs.new_full((pad,), -1)))
-    cache_key = () if cu_seqlens is None else tuple(cu_seqlens.tolist())
+    # The mask retains docs, including the real-token boundary within the padded bucket.
+    cache_key = (seq_len, () if cu_seqlens is None else tuple(cu_seqlens.tolist()))
     block_mask = _block_mask(padded, window, docs, cache_key)
     output = _attend_with_sink(
         query, key, value, sink, score_mod=score_mod, block_mask=block_mask, out_dtype=out_dtype
