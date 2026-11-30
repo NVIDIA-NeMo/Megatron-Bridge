@@ -1,12 +1,56 @@
-# Compare native optimizer updates on eight equal 256K documents
+# Compare native optimizer updates on 256K and 1M packed inputs
 
-The two trainers process the same eight 32,768-position documents, with four dense replicas × eight microbatches per optimizer step. Both reload the Base checkpoint, run the zero-LR warmup step, retain their own Adam/Muon state, and take a second step at LR 2e-6. The recorder saves the actual native reduced gradient before clipping and the FP32 master values before and after the optimizer. These jobs are instrumented and are separate from throughput measurements.
+Both trainers reload the Base checkpoint, run a zero-LR warmup, retain their own Adam/Muon state and take a second step at LR 2e−6. The recorder samples native reduced gradients before clipping and FP32 masters before and after each update. The 256K fixture uses eight 32,768-position documents, four dense replicas and GA8. The 1M fixture uses one document, one dense replica and GA16.
 
-### Prepare the inputs and public scripts
+### Single-document 1M on 64 GB300 GPUs
+
+The two trainers start from the matching Base weights, seed 42, TP1/PP1/CP64/EP64, BF16 and MTP1. Each native optimizer update consumes 16 identical 1,048,576-token rows with MBS1 and GA16. Use a fresh output directory for each implementation and arithmetic mode. Complete the [published GBS16 environment and fixture setup](README-256k.md#single-document-1m-with-gbs16-and-ga16). Use the [updated capture tools and original Swift input preparation](SWIFT-HEAD-PARITY.md#single-document-1m-input-preparation) to set `EX` and build the 96-row Swift cache. The trainer checkouts and installed MoK binary select the implementation measured.
+
+1. In the original Swift environment, copy the `capture_optimizer_swift` function under [Run original Swift](#run-original-swift) below. Keep `EX` pointing at the updated tools and use a fresh `OPT` directory. Run each command on every node of its own 64-GPU allocation.
+
+   ```bash
+   export OPT_FIXTURE=single-1m
+   PARITY_MODE=native capture_optimizer_swift "$OPT/swift-native" "$WORK/swift-cache/single1m" "$OPT/log-swift-native"
+   PARITY_MODE=deterministic capture_optimizer_swift "$OPT/swift-deterministic" "$WORK/swift-cache/single1m" "$OPT/log-swift-deterministic"
+   ```
+
+   Native leaves the original trainer's PyTorch determinism setting in effect. Deterministic Swift also uses the original trainer's deterministic model flag, TE settings, cuBLAS workspace and NCCL Ring from that guide. Both runs release unused CUDA allocator cache once just before the first native DDP gradient synchronization. Without that release, the original 1M run exhausted memory during NCCL communicator setup after all 16 microbatches had completed forward and backward.
+
+2. In the Bridge environment on each node, set `BRIDGE_PARITY_MODE=native` or `strict` and use the corresponding environment, MoK build and `precision_flags` from the [1M Bridge head comparison](SWIFT-HEAD-PARITY.md#compare-captures). These are model arithmetic settings. Use the following entry point for the optimizer capture.
+
+   ```bash
+   export INPUT="$DATA/single1m.jsonl"
+   unset ERNIE55_COMPARE_HEADS
+   mode=${BRIDGE_PARITY_MODE:-native}
+   torchrun --nnodes=16 --nproc-per-node=4 --node-rank="$NODE_RANK" \
+     --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+     "$EX/optimizer_parity_256k.py" --fixture single-1m bridge "$OPT/bridge-$mode" -- \
+     "dataset.path=$INPUT" "checkpoint.pretrained_checkpoint=$CKPT" \
+     rng.seed=42 train.train_iters=2 model.seq_length=1048576 dataset.seq_length=1048576 \
+     model.context_parallel_size=64 train.global_batch_size=16 dataset.pad_to_multiple_of=128 \
+     model.thd_max_packed_sequences=1 model.moe_virtual_expert_load_balance=true \
+     model.cp_partition_mode=zigzag model.dsv4_cp_zigzag=true model.recompute_num_layers=2 \
+     optimizer.layer_wise_param_layout=compact model.ernie_reuse_checkpoint_topk=true \
+     model.ernie_overlap_latent_kv_gather=true profiling.use_nsys_profiler=false "${precision_flags[@]}"
+   ```
+
+3. After both trainers finish, compare their capture directories on a CPU host with NumPy.
+
+   ```bash
+   python "$EX/compare_optimizer_256k.py" --fixture single-1m \
+     "$OPT/swift-native" "$OPT/bridge-native" --json "$OPT/1m-native.json" --check
+   python "$EX/compare_optimizer_256k.py" --fixture single-1m \
+     "$OPT/swift-deterministic" "$OPT/bridge-strict" --json "$OPT/1m-strict.json" --check
+   ```
+
+The comparator checks actual tokens and targets across all 16 microbatches on both updates. It checks the complete physical sequence despite Swift's contiguous CP and Bridge's zigzag CP, confirms matching starting masters, and verifies that each optimizer carries its state between updates. The `first_step` object reports preclip gradients and verifies zero weight change at applied LR 0. The top-level `matrices` report compares the second step's preclip gradients and actual FP32 `post - pre` updates at applied LR 2e−6. The existing `--check` exit status applies to the second-step matrices. Relative L2 and peak-relative limits are 0.5% and 1%. These observations cover sampled positions in three parameters, including the complete BOS embedding row. Each trainer carries its own optimizer moments and router state. Whole-model grad norm is also reported separately. [Measured 1M results](README-256k.md#numerical-comparisons-at-1m)
+
+### Prepare the eight-document 256K fixture and public scripts
 
 Follow steps 1–3 and section 6c steps 1–2 of the [256K benchmark](README-256k.md) to build the environment and reference-arithmetic MoK, obtain the weights and prepare `uniform.jsonl`. Use a fresh output directory per run. The source revision below includes the recorder and NumPy comparator. Fetch the PR before switching the shared accuracy worktree.
 
 ```bash
+unset OPT_FIXTURE PARITY_MODE
 git -C "$BRIDGE" fetch origin refs/pull/7000/head
 git -C "$BRIDGE" checkout --detach 54a9641a46af01040bd9a80c797b24d53f88b555
 export EX=$BRIDGE/examples/models/ernie55
@@ -72,9 +116,27 @@ In the original environment, execute the following on each of the 16 nodes. Keep
 export PYTHONPATH="$MCORE_BRIDGE_INT/src:$MS_SWIFT_INT"
 export CUBLAS_WORKSPACE_CONFIG=:4096:8 NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 NCCL_ALGO=Ring
 export CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_NVLS_ENABLE=0 PYTORCH_ALLOC_CONF=expandable_segments:True
-capture_optimizer_swift() {
+capture_optimizer_swift() (
   local capture=$1 cache=$2 log=$3 iters=2 mode=${4:-optimizer}
   local -a recorder=("$EX/optimizer_parity_256k.py")
+  local length=262144 cp_size=16 gbs=32
+  case ${OPT_FIXTURE:-uniform-256k} in
+    uniform-256k) ;;
+    single-1m) length=1048576 cp_size=64 gbs=16; recorder+=(--fixture single-1m) ;;
+    *) echo "Set OPT_FIXTURE to uniform-256k or single-1m." >&2; return 2 ;;
+  esac
+  local model_flags='{"ernie_router_bias_update_rate":0.0001,"deterministic_mode":true}'
+  local -a head_flags=(--deterministic)
+  case ${PARITY_MODE:-deterministic} in
+    native)
+      unset CUBLAS_WORKSPACE_CONFIG NVTE_ALLOW_NONDETERMINISTIC_ALGO NCCL_ALGO
+      recorder+=(--native-swift)
+      head_flags=()
+      model_flags='{"ernie_router_bias_update_rate":0.0001}' ;;
+    deterministic)
+      export CUBLAS_WORKSPACE_CONFIG=:4096:8 NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 NCCL_ALGO=Ring ;;
+    *) echo "Set PARITY_MODE to native or deterministic." >&2; return 2 ;;
+  esac
   local -a save_options=(--save_steps 1000000)
   case "$mode" in
     optimizer)
@@ -90,7 +152,7 @@ capture_optimizer_swift() {
       iters=3
       ;;
     reload-heads)
-      recorder=("$EX/swift_head_parity_256k.py" record "$capture" --deterministic --)
+      recorder=("$EX/swift_head_parity_256k.py" record "$capture" "${head_flags[@]}" --)
       iters=1
       ;;
     *) echo "Unknown Swift capture mode: $mode" >&2; return 2 ;;
@@ -99,18 +161,18 @@ capture_optimizer_swift() {
     --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
     "${recorder[@]}" \
     --model "$SWIFT_MODEL" --model_type ernie5_5 --template ernie5_5 \
-    --cached_dataset "$cache" --max_length 262144 --truncation_strategy split \
+    --cached_dataset "$cache" --max_length "$length" --truncation_strategy split \
     --packing false --padding_free true --split_dataset_ratio 0 \
     --dataset_shuffle false --train_dataloader_shuffle false --tuner_type full \
-    --tensor_model_parallel_size 1 --pipeline_model_parallel_size 1 --context_parallel_size 16 \
+    --tensor_model_parallel_size 1 --pipeline_model_parallel_size 1 --context_parallel_size "$cp_size" \
     --cp_partition_mode contiguous --sequence_packing_scheduler dp_balanced \
     --expert_model_parallel_size 64 --expert_tensor_parallel_size 1 --sequence_parallel false \
-    --micro_batch_size 1 --global_batch_size 32 --mtp_num_layers 1 --bf16 true \
+    --micro_batch_size 1 --global_batch_size "$gbs" --mtp_num_layers 1 --bf16 true \
     --attention_backend local --apply_rope_fusion false --masked_softmax_fusion false \
     --bias_activation_fusion false --gradient_accumulation_fusion false \
     --moe_grouped_gemm true --csa_dense_mode true --moe_permute_fusion false \
     --moe_token_dispatcher_type alltoall --moe_aux_loss_coeff 0 --moe_z_loss_coeff 0 \
-    --megatron_extra_kwargs '{"ernie_router_bias_update_rate":0.0001,"deterministic_mode":true}' \
+    --megatron_extra_kwargs "$model_flags" \
     --calculate_per_row_loss true --dsa_indexer_loss_coeff 0.01 --dsa_indexer_use_sparse_loss true \
     --recompute_granularity full --recompute_method uniform --recompute_num_layers 1 \
     --optimizer dist_muon --muon_momentum 0.95 --muon_use_nesterov true --muon_scale_mode spectral \
@@ -120,7 +182,7 @@ capture_optimizer_swift() {
     --lr_decay_style constant --weight_decay 0.1 --clip_grad 1.0 --seed 42 \
     --logging_steps 1 "${save_options[@]}" --no_save_optim true --no_save_rng true \
     --output_dir "$log" --check_model false
-}
+)
 capture_optimizer_swift "$OPT/swift-capture" "$OPT/swift-cache-64" "$OPT/swift-log"
 ```
 

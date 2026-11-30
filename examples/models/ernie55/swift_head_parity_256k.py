@@ -13,25 +13,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Export the first ms-swift-int ERNIE 5.5 training microbatch in head_parity_256k.py's schema."""
+"""Measure original ERNIE 5.5 Swift training steps or capture a first microbatch for head parity."""
 
 import argparse
+import functools
 import inspect
 import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
 
 
-def prepare(jsonl: Path, directory: Path) -> None:
-    """Build the original Swift trainer's cached, padding-free 256K row from the Bridge fixture."""
+def prepare(
+    jsonl: Path, directory: Path, *, cp_size: int = 16, sequence_length: int = 262144, num_rows: int = 32
+) -> None:
+    """Build the original Swift trainer's cached, padding-free row from the Bridge fixture."""
     from datasets import Dataset
 
     if directory.exists():
         raise FileExistsError(directory)
+    if cp_size < 1 or 64 % cp_size or sequence_length <= 0 or num_rows <= 0:
+        raise ValueError("Expected a CP size dividing 64 and a positive sequence length and number of rows.")
+    alignment = 2 * cp_size
     tokens, labels, positions = [], [], []
     with jsonl.open() as stream:
         for line in stream:
@@ -39,16 +46,16 @@ def prepare(jsonl: Path, directory: Path) -> None:
             ids, targets = doc["input_ids"], doc["labels"]
             if not ids or len(ids) != len(targets):
                 raise ValueError("Each document needs equal nonzero lengths for input_ids and labels.")
-            padded = (len(ids) + 31) // 32 * 32
+            padded = (len(ids) + alignment - 1) // alignment * alignment
             tokens.extend([*ids, *([0] * (padded - len(ids)))])
             labels.extend([*targets, *([-100] * (padded - len(ids)))])
             positions.extend(range(padded))
-    if len(tokens) != 262144:
-        raise ValueError("Expected exactly 262144 positions after aligning each document to 2 * CP.")
+    if len(tokens) != sequence_length:
+        raise ValueError(f"Expected exactly {sequence_length} positions after aligning each document to 2 * CP.")
 
     # A prepared row preserves document order and resets positions at each document's first token.
     def rows():
-        for _ in range(32):
+        for _ in range(num_rows):
             yield {
                 "input_ids": tokens,
                 "labels": labels,
@@ -60,18 +67,20 @@ def prepare(jsonl: Path, directory: Path) -> None:
     Dataset.from_generator(rows).save_to_disk(str(directory))
 
 
-def physical_rows(bounds: np.ndarray, positions: np.ndarray, cp: int) -> np.ndarray:
+def physical_rows(bounds: np.ndarray, positions: np.ndarray, cp: int, cp_size: int = 16) -> np.ndarray:
     """Join the active contiguous CP partition to padded global token positions."""
-    if bounds[0] != 0 or bounds[-1] != 262144 or np.any(np.diff(bounds) <= 0):
+    if len(bounds) < 2 or bounds[0] != 0 or np.any(np.diff(bounds) <= 0):
         raise ValueError("Invalid global padded document boundaries.")
-    if positions.size != 16384 or not 0 <= cp < 16:
-        raise ValueError("Expected 16384 local positions on a CP16 shard.")
+    if bounds[-1] != positions.size * cp_size or not 0 <= cp < cp_size:
+        raise ValueError(f"Local positions do not match the packed length on CP{cp_size} rank {cp}.")
     whole = np.arange(cp * positions.size, (cp + 1) * positions.size)
     spans = np.diff(bounds)
     choices = [whole]
-    if np.all(spans % 16 == 0):
+    if np.all(spans % cp_size == 0):
         choices.append(
-            np.concatenate([np.arange(lo + cp * (n // 16), lo + (cp + 1) * (n // 16)) for lo, n in zip(bounds, spans)])
+            np.concatenate(
+                [np.arange(lo + cp * (n // cp_size), lo + (cp + 1) * (n // cp_size)) for lo, n in zip(bounds, spans)]
+            )
         )
     matches = [g for g in choices if np.array_equal(positions, g - bounds[np.searchsorted(bounds[1:], g, "right")])]
     if not matches or any(not np.array_equal(g, matches[0]) for g in matches[1:]):
@@ -120,8 +129,9 @@ class HeadCapture:
                 if not self.saved:
                     params = signature.bind(model, *args, **kwargs).arguments
                     packed = params["packed_seq_params"]
-                    if dist.get_world_size() != 64 or ps.get_context_parallel_world_size() != 16:
-                        raise ValueError("Expected 64 ranks with CP16.")
+                    cp_size = ps.get_context_parallel_world_size()
+                    if dist.get_world_size() != 64 or cp_size != model.config.context_parallel_size:
+                        raise ValueError("Expected 64 ranks and the configured CP group.")
                     if (
                         ps.get_tensor_model_parallel_world_size(),
                         ps.get_pipeline_model_parallel_world_size(),
@@ -138,6 +148,7 @@ class HeadCapture:
                         bounds,
                         cpu(params["position_ids"]).ravel(),
                         ps.get_context_parallel_rank(),
+                        cp_size,
                     )
                     select = np.flatnonzero(np.isin(pos % 2048, (15, 1023)) | np.isin(pos, bounds[1:] - 2))
                     ids = params["input_ids"]
@@ -163,8 +174,8 @@ class HeadCapture:
                         raise ValueError("Unexpected extra output projection during the first microbatch.")
                     tag = ("mtp", "main")[len(self.heads)]
                     self.heads.append(tag)
-                    if logits.shape != (16384, 1, 201216) or hidden.shape != (
-                        16384,
+                    if logits.shape != (len(self.data["pos"]), 1, 201216) or hidden.shape != (
+                        len(self.data["pos"]),
                         1,
                         4096,
                     ):
@@ -252,6 +263,54 @@ class HeadCapture:
                 delattr(owner, attr)
 
 
+def time_training(directory, train):
+    """Measure native optimizer steps on each rank, including all gradient accumulation."""
+    import torch
+    from megatron.core.distributed import DistributedDataParallel
+    from swift.megatron.trainers.base import BaseMegatronTrainer
+
+    rank = int(os.environ["RANK"])
+    directory.mkdir(parents=True, exist_ok=True)
+    synchronize = DistributedDataParallel.finish_grad_sync
+    step = BaseMegatronTrainer.run_train_step
+
+    @functools.wraps(synchronize)
+    def first_sync(model, *args, **kwargs):
+        # Return unused PyTorch cache to the driver before NCCL allocates its first gradient buffer.
+        DistributedDataParallel.finish_grad_sync = synchronize
+        torch.cuda.empty_cache()
+        return synchronize(model, *args, **kwargs)
+
+    with (directory / f"steps-{rank:02}.jsonl").open("x") as stream:
+
+        @functools.wraps(step)
+        def timed(trainer, *args, **kwargs):
+            iteration = int(trainer.state.iteration) + 1
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            result = step(trainer, *args, **kwargs)
+            torch.cuda.synchronize()
+            row = dict(
+                iteration=iteration,
+                rank=rank,
+                elapsed_s=time.perf_counter() - start,
+                peak_allocated=torch.cuda.max_memory_allocated(),
+                peak_reserved=torch.cuda.max_memory_reserved(),
+            )
+            stream.write(json.dumps(row) + "\n")
+            stream.flush()
+            return result
+
+        try:
+            DistributedDataParallel.finish_grad_sync = first_sync
+            BaseMegatronTrainer.run_train_step = timed
+            train()
+        finally:
+            DistributedDataParallel.finish_grad_sync = synchronize
+            BaseMegatronTrainer.run_train_step = step
+
+
 def main():
     """Prepare the reference input or run its trainer with the capture hooks."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -259,9 +318,16 @@ def main():
     cache = commands.add_parser("prepare", help="Prepare one public JSONL fixture for Swift.")
     cache.add_argument("jsonl", type=Path)
     cache.add_argument("directory", type=Path)
-    run = commands.add_parser("record", help="Pass ordinary megatron_sft_main arguments after --.")
-    run.add_argument("directory", type=Path)
-    run.add_argument("--deterministic", action="store_true")
+    cache.add_argument("--cp-size", type=int, default=16)
+    cache.add_argument("--sequence-length", type=int, default=262144)
+    cache.add_argument("--num-rows", type=int, default=32)
+    for action, help_text in (
+        ("record", "Capture one pre-update microbatch."),
+        ("time", "Time full optimizer steps."),
+    ):
+        run = commands.add_parser(action, help=help_text)
+        run.add_argument("directory", type=Path)
+        run.add_argument("--deterministic", action="store_true")
     own, sep, swift_args = sys.argv[1:], False, []
     if "--" in own:
         i = own.index("--")
@@ -270,7 +336,13 @@ def main():
     if args.action == "prepare":
         if sep:
             parser.error("prepare does not take trainer options.")
-        prepare(args.jsonl, args.directory)
+        prepare(
+            args.jsonl,
+            args.directory,
+            cp_size=args.cp_size,
+            sequence_length=args.sequence_length,
+            num_rows=args.num_rows,
+        )
         return
     if not sep or not swift_args:
         parser.error("Pass the original Swift training arguments after --.")
@@ -281,10 +353,13 @@ def main():
 
     if args.deterministic:
         torch.use_deterministic_algorithms(True)
+    sys.argv[1:] = swift_args
+    if args.action == "time":
+        time_training(args.directory, megatron_sft_main)
+        return
     cap = HeadCapture(args.directory)
     cap.install()
     try:
-        sys.argv[1:] = swift_args
         megatron_sft_main()
         raise RuntimeError("Trainer returned before the first complete pre-update capture.")
     except CaptureComplete:

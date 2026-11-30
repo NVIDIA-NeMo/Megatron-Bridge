@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Record two native ERNIE optimizer updates for the eight-document 256K fixture."""
+"""Record two native ERNIE optimizer updates on a published 64-GPU fixture."""
 
 import argparse
 import functools
@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.distributed as dist
+from compare_optimizer_256k import DEFAULT_FIXTURE, FIXTURES
 from megatron.core import parallel_state as ps
 
 
@@ -55,7 +56,7 @@ def indices(name, start, end):
     return selected
 
 
-def track_batches(role, batches):
+def track_batches(role, batches, fixture=DEFAULT_FIXTURE):
     """Map actual contiguous or per-document zigzag CP rows back to physical positions."""
 
     def observe(tokens, labels, positions, packed):
@@ -64,21 +65,15 @@ def track_batches(role, batches):
 
         bounds = getattr(packed, "cu_seqlens_q_padded", None)
         bounds = cpu(packed.cu_seqlens_q if bounds is None else bounds)
-        if not np.array_equal(bounds, np.arange(0, 262145, 32768)) or len(batches) >= 8:
-            raise ValueError("Expected eight equal documents and eight microbatches per update.")
-        cp = ps.get_context_parallel_rank()
-        if role == "swift":
-            physical = np.arange(cp * 16384, (cp + 1) * 16384)
-        else:
-            physical = np.concatenate(
-                [
-                    np.arange(start + part * 1024, start + (part + 1) * 1024)
-                    for start in bounds[:-1]
-                    for part in (cp, 31 - cp)
-                ]
+        expected = np.arange(0, fixture.length + 1, fixture.document_length)
+        if not np.array_equal(bounds, expected) or len(batches) >= fixture.ga:
+            raise ValueError(
+                f"Expected {fixture.documents} documents of {fixture.document_length} and GA{fixture.ga}."
             )
-        if not np.array_equal(cpu(positions), physical % 32768):
-            raise ValueError("Observed CP positions differ from the eight-document fixture.")
+        cp = ps.get_context_parallel_rank()
+        physical = fixture.physical_positions(cp, zigzag=(role == "bridge"))
+        if not np.array_equal(cpu(positions), physical % fixture.document_length):
+            raise ValueError("Observed position IDs disagree with the declared CP layout.")
         batches.append((physical.astype(np.int32), cpu(tokens), cpu(labels)))
 
     if role == "swift":
@@ -211,9 +206,9 @@ def state_signature(optimizer, master, coordinate):
 
 
 class Recorder:
-    """Observe one native optimizer and its two uninterrupted GA8 steps."""
+    """Observe one native optimizer and its two uninterrupted updates."""
 
-    def __init__(self, role, output, models, optimizer):
+    def __init__(self, role, output, models, optimizer, fixture=DEFAULT_FIXTURE):
         self.role, self.output = role, output
         self.step = 0
         self.batches, self.observed, self.values = [], {}, {}
@@ -225,11 +220,11 @@ class Recorder:
             for name, master, start, _, _, _ in self.shards
         }
         self.rank = dist.get_rank()
-        if dist.get_world_size() != 64 or ps.get_context_parallel_world_size() != 16:
-            raise ValueError("Expected 64 GPUs and CP16.")
+        if dist.get_world_size() != 64 or ps.get_context_parallel_world_size() != fixture.cp:
+            raise ValueError(f"Expected 64 GPUs and CP{fixture.cp}.")
         self.output.mkdir(exist_ok=True, parents=True)
         write_new(self.output / f"initial-{self.rank:02}.json", {"rank": self.rank, "role": role})
-        self.hooks = [track_batches(role, self.batches)]
+        self.hooks = [track_batches(role, self.batches, fixture)]
         # Observe the same FP32 gradient tensors the trainer sends to its native norm calculation.
         for node in optimizer_nodes(optimizer):
             original = node.get_grads_for_grad_norm
@@ -246,8 +241,8 @@ class Recorder:
 
         @functools.wraps(original_step)
         def step(*args, **kwargs):
-            if len(self.batches) != 8 or self.step >= 2:
-                raise ValueError("The probe requires exactly two sequential GA8 optimizer updates.")
+            if len(self.batches) != fixture.ga or self.step >= 2:
+                raise ValueError(f"The probe requires two sequential GA{fixture.ga} optimizer updates.")
             self.step += 1
             pre_state = self.states()
             rates = {name: {"lr": float(group["lr"])} for name, _, _, _, group, _ in self.shards}
@@ -279,7 +274,7 @@ class Recorder:
                     "dp": ps.get_data_parallel_rank(with_context_parallel=False),
                     "cp": ps.get_context_parallel_rank(),
                     "update_success": True,
-                    "mb": 8,
+                    "mb": len(self.batches),
                     "optimizer_step_count": self.step,
                     "logical": {k: {"shape": v} for k, v in SHAPES.items()},
                     "grad_norm": float(result[1]),
@@ -329,7 +324,7 @@ class Recorder:
                 break
 
 
-def install(role, output, next_heads=False):
+def install(role, output, next_heads=False, fixture=DEFAULT_FIXTURE):
     """Attach to the native training step and retain its optimizer across both updates."""
     if role == "swift":
         from swift.megatron.trainers.base import BaseMegatronTrainer
@@ -356,7 +351,7 @@ def install(role, output, next_heads=False):
             optimizer, models = bound["optimizer"], bound["model"]
         if audit is None:
             recorded_optimizer = optimizer
-            audit = Recorder(role, output, models, optimizer)
+            audit = Recorder(role, output, models, optimizer, fixture)
         elif optimizer is not recorded_optimizer:
             raise ValueError("Optimizer identity changed between updates.")
         count = audit.step
@@ -403,17 +398,28 @@ def main():
         action="store_true",
         help="Capture both heads on the first microbatch after the two optimizer updates. Set train_iters to 3.",
     )
+    parser.add_argument("--fixture", choices=FIXTURES, default="uniform-256k")
+    parser.add_argument(
+        "--native-swift",
+        action="store_true",
+        help="Leave the Swift training environment's PyTorch determinism setting in effect.",
+    )
     parser.add_argument("role", choices=("bridge", "swift"))
     parser.add_argument("output", type=Path)
     parser.add_argument("training_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.native_swift and args.role != "swift":
+        parser.error("--native-swift applies to the original Swift trainer; Bridge arithmetic follows its recipe.")
     tail = args.training_args[1:] if args.training_args[:1] == ["--"] else args.training_args
     if int(os.environ.get("WORLD_SIZE", 0)) != 64:
         parser.error("Use torchrun on all 64 GPUs.")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     if args.role == "bridge":
-        finish_capture = install(args.role, args.output, args.next_heads)
-        source = Path(__file__).resolve().parents[3] / "scripts/training/run_recipe.py"
+        finish_capture = install(args.role, args.output, args.next_heads, FIXTURES[args.fixture])
+        from megatron import bridge
+
+        # Capture tools may be staged separately from the checkout under test.
+        source = Path(bridge.__file__).resolve().parents[3] / "scripts/training/run_recipe.py"
         sys.path.insert(0, str(source.parent))
         from run_recipe import main as run_recipe
 
@@ -436,9 +442,10 @@ def main():
         from swift_head_parity_256k import CaptureComplete
 
         # Load the original pipeline and its argument definitions before importing trainer adapters.
-        finish_capture = install(args.role, args.output, args.next_heads)
+        finish_capture = install(args.role, args.output, args.next_heads, FIXTURES[args.fixture])
 
-        torch.use_deterministic_algorithms(True)
+        if not args.native_swift:
+            torch.use_deterministic_algorithms(True)
         # Release allocator cache once before the original synchronization on this 288 GB setup.
         original = DistributedDataParallel.finish_grad_sync
         first = True

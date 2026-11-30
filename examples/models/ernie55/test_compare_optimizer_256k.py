@@ -17,7 +17,7 @@
 
 import numpy as np
 import pytest
-from compare_optimizer_256k import SHAPES, coordinates, errors, read_arrays
+from compare_optimizer_256k import DEFAULT_FIXTURE, FIXTURES, SHAPES, coordinates, errors, read_arrays
 
 
 def test_master_shards_are_joined_by_logical_coordinate(tmp_path, monkeypatch):
@@ -56,3 +56,28 @@ def test_relative_peak_and_l2_gate_each_apply():
     assert first["relative_l2"] < 0.005 < 0.01 < first["peak_relative"] and not first["passed"]
     assert 0.005 < second["relative_l2"] and second["peak_relative"] < 0.01 and not second["passed"]
     assert errors(ref, ref)["passed"]
+
+
+@pytest.mark.parametrize(
+    "name,cp,ga,docs,doc_length",
+    [
+        ("uniform-256k", 16, 8, 8, 32768),
+        ("single-1m", 64, 16, 1, 1048576),
+    ],
+)
+def test_optimizer_fixture_positions(name, cp, ga, docs, doc_length):
+    fixture = FIXTURES[name]
+    assert (fixture.cp, fixture.ga, fixture.documents, fixture.document_length) == (cp, ga, docs, doc_length)
+    assert DEFAULT_FIXTURE == FIXTURES["uniform-256k"]
+    expected = np.arange(fixture.length)
+    for zigzag in (False, True):
+        shards = [fixture.physical_positions(rank, zigzag=zigzag) for rank in range(cp)]
+        np.testing.assert_array_equal(np.sort(np.concatenate(shards)), expected)
+        if zigzag:
+            tile = doc_length // (2 * cp)
+            np.testing.assert_array_equal(shards[0][:tile], np.arange(tile))
+            np.testing.assert_array_equal(shards[0][tile : 2 * tile], np.arange(doc_length - tile, doc_length))
+        else:
+            np.testing.assert_array_equal(np.concatenate(shards), expected)
+    with pytest.raises(ValueError, match="Invalid CP rank"):
+        fixture.physical_positions(cp, zigzag=False)

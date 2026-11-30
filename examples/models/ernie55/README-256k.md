@@ -329,7 +329,7 @@ This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP
 git -C "$MCORE" fetch origin refs/pull/9506/head
 git -C "$MCORE" checkout --detach f60f7f8c2a6c7041520c0922c2e411186e539cde
 git -C "$BRIDGE" fetch origin refs/pull/7000/head
-git -C "$BRIDGE" checkout --detach 4d5d1de0babccc41a04ec110fe8a5f26b28b2837
+git -C "$BRIDGE" checkout --detach 4888dd5df5019fcc63e562d68b8f0620d776ec57
 export EX="$BRIDGE/examples/models/ernie55"
 export PYTHONPATH="$MCORE:$BRIDGE/src:${PYTHONPATH:-}"
 export ERNIE55_CUDA_HEAD_LIBRARY="$WORK/libernie55_multimax_sm103.so"
@@ -372,20 +372,50 @@ python "$EX/benchmark_256k.py" summarize --first-step 4 --last-step 6 \
 
 #### Before and after moving the head and checkpoint cache into Bridge
 
-Both runs loaded the same pretrained checkpoint and single-document fixture on the same 64 GPUs. Each ran six updates with W&B enabled and profiling disabled. The table uses total elapsed time across updates 4–6 and the largest PyTorch allocation and reservation observed across those updates and all ranks. The report command above also includes warmup in its allocator watermarks.
+All three runs loaded the same pretrained checkpoint and single-document fixture. The first two ran consecutively on the same 64 GPUs. The final PR pair ran on another NVL72 rack. Each ran six updates with W&B enabled and profiling disabled. The table uses total elapsed time across updates 4–6 and the largest PyTorch allocation and reservation observed across those updates and all ranks. The report command above also includes warmup in its allocator watermarks.
 
 | Training implementation | Mean step (s) | Physical tokens/s/GPU | Trainer TFLOP/s/GPU | Max allocated / reserved (GiB) |
 | --- | ---: | ---: | ---: | ---: |
 | [Before the move](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/4z82edwi) | 98.654 | 2,657.19 | 373.53 | 239.561 / 241.760 |
-| [After the move](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/7u34vfjx) | 98.610 | 2,658.38 | 373.70 | 239.561 / 242.014 |
+| [After the move, before history rewrite](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/7u34vfjx) | 98.610 | 2,658.38 | 373.70 | 239.561 / 242.014 |
+| [Final three-commit MCore + Bridge](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/ib5cax8n) | 98.803 | 2,653.19 | 372.97 | 239.561 / 242.014 |
 
-The measured throughput change was approximately +0.045%. On each update, every rank saved 112 D selections, consumed all 112 during backward replay, and computed 16 chunked losses for each of the main and MTP heads.
+Moving the two components into Bridge changed measured throughput by +0.045% on the same allocation. The final run was 0.195% below the first post-move run and reproduced its peak allocated and reserved bytes exactly. On each update, every rank saved 112 D selections, consumed all 112 during backward replay, and computed 16 chunked losses for each of the main and MTP heads.
+
+The original Swift reference completed six GA16 updates on 64 GB300s. Its all-rank maximum step times for updates 4–6 were 412.950, 421.156 and 435.725 seconds (mean 423.277 s, **619.32 physical tokens/s/GPU**). Peak allocation and reservation during those updates were 242.874 / 246.299 GiB. The final Bridge throughput was **4.28×** that of the original Swift recipe. Swift used contiguous CP, all-to-all expert dispatch and G1 full recomputation, while Bridge used zigzag CP, MoK + MoonEP and G2. Reference timing covers the original trainer step, including the optimizer, with a CUDA synchronization at each boundary. Precision observers were removed after update 2. [Original Swift timing run](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/noy7a720) · [Reproduce the reference timing](SWIFT-HEAD-PARITY.md#time-six-native-swift-optimizer-updates-at-1m)
 
 A separate optimized run added experimental D, H and mHC kernels to these PRs. It measured 2,731.89 tokens/s/GPU and 185.952 GiB allocated at GBS16. An earlier GBS8 ablation found that tiled D-indexer prefix scoring alone reduced the peak from 239.56 to 185.95 GiB. Directly writing BF16 for the mHC pre-norm consumer changed the peak from 239.56 to 239.44 GiB with the original D kernel. The public recipe above uses the public D selector and the fused FP32 mHC aggregate. [Optimized 1M](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/29iqsnjz) · [D indexer ablation](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/ncq0var1) · [mHC ablation](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/mowabfdo)
 
-The measured post-move run used MCore `27ed6f19c6`. The three-commit MCore revision in the launch instructions has the identical `megatron/` source tree; the history rewrite also moved one test function within its file. Both six-update jobs completed without skipped updates. Across the six independently updated steps, the largest absolute differences in logged main and MTP losses were 0.002601 and 0.002650. On step 6 the preclip gradient norm was 231.771 before and 299.891 after the move. These runs establish throughput and allocator behavior.
+The measured post-move run used MCore `27ed6f19c6`. The three-commit MCore revision in the launch instructions has the identical `megatron/` source tree; the history rewrite also moved one test function within its file. All three six-update jobs completed without skipped updates. Across the six independently updated steps, the largest absolute differences in logged main and MTP losses were 0.002601 and 0.002650. On step 6 the preclip gradient norm was 231.771 before and 299.891 after the move. These runs establish throughput and allocator behavior.
 
 The control used MCore `6952172135d6` and Bridge `d45d00f0a960` with the same four Bridge compatibility fixes as the post-move run. To reconstruct it, cherry-pick `6641460d9`, `d0147e0e5`, `c76d6c053` and `4d5d1de0b` in that order. The original MCore snapshots for the comparison are available with `git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git refs/heads/codex/archive-pr9506-trained-27ed6f19`. Both runs used the compact distributed Muon layout and the public PR kernels.
+
+#### Numerical comparisons at 1M
+
+The candidate and both controls loaded the same BF16 model weights and the same single-document fixture. The head comparison used seed 42 and the first microbatch before training. The scorer reconstructed all 1,048,576 physical positions from 64 ranks and checked token IDs, shifted targets and masks. Each head had 1,048,568 valid targets. Raw projection logits were sampled at 163 vocabulary columns and 1,025 main / 1,024 MTP positions. Head-input gradients used every hidden dimension at those positions. [Reproduce the head comparison](SWIFT-HEAD-PARITY.md#single-document-1m-input-preparation)
+
+| Reference → candidate | Main / MTP mean CE relative difference | Main / MTP raw logit relative L2 | Main / MTP head-input gradient relative L2 |
+| --- | ---: | ---: | ---: |
+| Pre-move native → final native | 0.00367% / 0.00434% | 2.193% / 2.834% | 5.435% / 12.342% |
+| Pre-move native → pre-move native repeat | 0.01041% / 0.01043% | 2.250% / 3.708% | 5.976% / 6.341% |
+| Pre-move strict → final strict | 0% / 0% | 0% / 0% | 0% / 0% |
+| Original Swift native → final native | 0.09521% / 0.06268% | 2.933% / 3.295% | 12.799% / 12.039% |
+| Original Swift native → original Swift native repeat | 0.00442% / 0.00212% | 3.924% / 3.789% | 11.170% / 11.255% |
+| Original Swift deterministic → final strict | 7.41e−7% / 6.28e−7% | 0% / 0% | 0% / 0% |
+
+The deterministic Swift and strict Bridge first-microbatch heads passed every threshold. All sampled raw logits and head-input gradients matched bitwise. Relative L2 across every valid token CE was 6.56e−8 for the main head and 1.38e−7 for MTP. The strict configuration includes reference arithmetic for BF16 experts, D attention, mHC, norms and head backward. Its diagnostics run separately from the native throughput measurements. [Strict Bridge run](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/v0qtucxz)
+
+The production recipe exceeded the numerical thresholds against both controls. In the Swift repeat, sampled logits varied by more than in the cross-framework comparison. The cross-framework differences in mean loss and head-input gradients exceeded that repeat. Original Swift used contiguous CP, all-to-all experts and one-symbol recomputation. The Bridge performance run used zigzag CP, MoK + MoonEP and two-symbol recomputation. [Original Swift](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/e4q63kiw) · [Final native precision run](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/nsn0bldb)
+
+Each trainer also took two uninterrupted GA16 optimizer steps. Both applied LR 0 on the first and 2e−6 on the second. All 16 microbatch token and label hashes matched on both updates. Sampled FP32 starting masters matched bitwise at each step. Each trainer accumulated its own optimizer moments and updated its router biases. The gradient values below come from the reduced FP32 gradients before clipping. Each update is the measured change in the FP32 master weights.
+
+| Step 2, reference → final Bridge | LM head grad / update L2 | Input embedding grad / update L2 | Last shared-expert FC2 grad / update L2 |
+| --- | ---: | ---: | ---: |
+| Pre-move native → final native | 0.363% / 1.020% | 4.095% / 7.245% | 0.121% / 5.866% |
+| Original Swift native → final native | 1.148% / 7.806% | 44.260% / 38.425% | 0.339% / 9.274% |
+| Original Swift deterministic → final strict | 0.00000465% / 0.177% | 1.042% / 1.865% | 0.072% / 4.255% |
+
+The sample covered 807,229 LM output weights, 811,321 token embedding weights and 8,217 shared FC2 weights. The strict Swift comparison passed both update gates on the LM output weight. Embedding and FC2 updates exceeded the limits. The maximum absolute update differences as a fraction of the reference peak were 0.372%, 166.08% and 22.68%, respectively. Against pre-move strict Bridge, the LM and FC2 updates passed, while the embedding update reached 0.502% relative L2 and 36.03% peak-relative error. Repeating the pre-move strict build on the same hosts also exceeded the embedding update gates (0.902% L2, 125.20% peak) and the FC2 peak gate (1.173%). The pre-move and final strict first-microbatch captures matched byte for byte. [Reproduce the single-document two-update comparison](OPTIMIZER-PARITY.md#single-document-1m-on-64-gb300-gpus)
 
 ## 5. Compare time and memory
 

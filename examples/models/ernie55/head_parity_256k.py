@@ -56,8 +56,8 @@ def install(dest: Path, *, model_parts=(), observe_ce_gradient=None) -> Callable
             data["dp"] = np.asarray(parallel_state.get_data_parallel_rank(with_context_parallel=False))
             bounds = cpu(result.packed_seq_params.cu_seqlens_q_padded).astype("int64")
             data["bounds"] = bounds
-            if config.cp_partition_mode != "zigzag" or size != 16:
-                raise ValueError("The example head probe requires CP16 zigzag.")
+            if config.cp_partition_mode != "zigzag" or size != config.context_parallel_size:
+                raise ValueError("The head probe requires the configured zigzag CP group.")
             blocks = []
             for lo, hi in zip(bounds[:-1], bounds[1:]):
                 width, rem = divmod(hi - lo, 2 * size)
@@ -162,23 +162,31 @@ def install(dest: Path, *, model_parts=(), observe_ce_gradient=None) -> Callable
     return save
 
 
-def compare(a: Path, b: Path) -> dict:
+def compare(a: Path, b: Path, *, cp_size: int = 16, sequence_length: int = 262144) -> dict:
     """Require identical global coordinates, masks, tokens and targets; compare all valid rows."""
+    if cp_size < 1 or 64 % cp_size or sequence_length <= 0 or sequence_length % cp_size:
+        raise ValueError("Expected a CP size dividing 64 and a positive packed length divisible by CP.")
+    total_dp = 64 // cp_size
     totals = {k: np.zeros(14, dtype="float64") for k in ("main", "mtp")}
 
     def globally_ordered(path: Path):
-        # Keep four replicas separate even when an example repeats the same row on all four.
+        # Keep dense replicas separate even when the packed row repeats.
         shards = {}
         for rank in range(64):
             with np.load(path / f"rank{rank:02}.npz") as record:
                 dp = int(record["dp"])
                 shards.setdefault(dp, []).append({k: record[k] for k in record.files if k != "dp"})
-        if len(shards) != 4:
-            raise ValueError(f"{path}: expected four dense replicas.")
+        if set(shards) != set(range(total_dp)) or any(len(group) != cp_size for group in shards.values()):
+            raise ValueError(f"{path}: expected {total_dp} dense replicas with {cp_size} CP shards each.")
         for dp, ranks in shards.items():
             if any(not np.array_equal(r["bounds"], ranks[0]["bounds"]) for r in ranks):
                 raise ValueError(f"{path}: inconsistent document boundaries in DP{dp}.")
-            combined = {"bounds": ranks[0]["bounds"]}
+            bounds = ranks[0]["bounds"]
+            if len(bounds) < 2 or bounds[0] != 0 or bounds[-1] != sequence_length or np.any(np.diff(bounds) <= 0):
+                raise ValueError(f"{path}: invalid packed boundaries for length {sequence_length} in DP{dp}.")
+            if any(len(r["pos"]) != sequence_length // cp_size for r in ranks):
+                raise ValueError(f"{path}: inconsistent shard length for CP{cp_size} in DP{dp}.")
+            combined = {"bounds": bounds}
             for coord, fields in (
                 ("pos", ["tokens", "main_labels", "mtp_labels", "main_ce", "mtp_ce"]),
                 ("sample", ["main_dh", "mtp_dh"]),
@@ -200,7 +208,7 @@ def compare(a: Path, b: Path) -> dict:
                     combined[key] = np.concatenate([r[key] for r in ranks])[order]
             if not np.array_equal(combined["sample"], combined["logit_sample"]):
                 raise ValueError(f"{path}: logits and dHidden cover different global sample coordinates in DP{dp}.")
-            if not np.array_equal(combined["pos"], np.arange(262144)):
+            if not np.array_equal(combined["pos"], np.arange(sequence_length)):
                 raise ValueError(f"{path}: incomplete global coordinates in DP{dp}.")
             yield dp, combined
 
@@ -254,9 +262,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("--check", action="store_true", help="Exit with a failure if a 256K BF16 head gate fails.")
+    parser.add_argument("--cp-size", type=int, default=16)
+    parser.add_argument("--sequence-length", type=int, default=262144)
+    parser.add_argument("--check", action="store_true", help="Exit with a failure if a BF16 head gate fails.")
     files = parser.parse_args()
-    results = compare(files.reference, files.candidate)
+    results = compare(files.reference, files.candidate, cp_size=files.cp_size, sequence_length=files.sequence_length)
     if files.check:
         for metrics in results.values():
             metrics["passed"] = bool(
