@@ -351,8 +351,11 @@ class TestGPTProvider:
             pp_rank=None,
         )
 
+    @pytest.mark.unit
     @pytest.mark.parametrize("pp_rank", [0, 1])
-    def test_gpt_provider_places_mtp_on_explicit_last_stage(self, mock_gpt_args, pp_rank):
+    def test_gpt_provider_places_mtp_on_explicit_last_stage(
+        self, mock_gpt_args: argparse.Namespace, pp_rank: int
+    ) -> None:
         mock_gpt_args.mtp_num_layers = 1
         config = TransformerConfig(
             num_layers=2,
