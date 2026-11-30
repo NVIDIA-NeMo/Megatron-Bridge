@@ -144,6 +144,7 @@ class RefitPlan:
     def atoms(self) -> list[list[RefitAtom]]:
         """Per bucket, the atoms every rank issues, in order; both sides derive the same list.
 
+        One atom bucket corresponds to one nccl.m2n.group().
         Each destination block reads from one source row; blocks rotate over the replicas to spread the load.
         """
         buckets: list[list[RefitAtom]] = [[] for _ in range(self.num_buckets)]
@@ -154,7 +155,10 @@ class RefitPlan:
         return buckets
 
     def _targets(self, entry: RefitEntry) -> list[tuple[Mesh, int | None]]:
-        """Destination blocks of ``entry``: contiguous blocks of rollout ranks, each with its split dim."""
+        """Destination blocks of ``entry``: contiguous blocks of rollout ranks, each with its split dim.
+
+        Currently, only rollout with EP > 1 produces multiple atoms.
+        """
         offset, layout = self.trainer_world_size, self.layout
         ranks = tuple(range(offset, offset + layout.world_size))
         if entry.expert is not None and layout.expert_parallel_size > 1:
@@ -313,6 +317,7 @@ class _Channel:
         self.handle = m2n.init()
         self.aborted = False
         self.stream = torch.cuda.Stream()
+        # One bucket corresponds to one nccl.m2n.group()
         self.buckets = [[self._compile(atom) for atom in atoms] for atoms in plan.atoms()]
 
     @classmethod
@@ -370,7 +375,9 @@ class _Channel:
         """Record one bucket's atoms as one group; the dicts hold this rank's buffers by HF name."""
         from nccl import m2n
 
-        with m2n.group():
+        # TODO(experiment): REFIT_M2N_NO_GROUP=1 issues every reshard on its own; remove after the M2N NVLink test.
+        group = contextlib.nullcontext() if os.environ.get("REFIT_M2N_NO_GROUP") == "1" else m2n.group()
+        with group:
             for entry, src, dst in self.buckets[bucket]:
                 descriptors = []
                 for side, buffers in ((src, sources), (dst, destinations)):
@@ -469,8 +476,17 @@ def _reshard_views(tasks: list[Any], pg_collection: Any) -> tuple[dict[str, _Vie
     return views, reports
 
 
+def _natural_key(name: str) -> tuple:
+    return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name))
+
+
 def _reshard_entries(reports_by_rank: list[list[tuple]]) -> list[RefitEntry]:
-    """Merge every trainer rank's reports into entries, in a rank-independent order."""
+    """Merge every trainer rank's reports into entries, in natural name order.
+
+    The order is rank-independent and keeps each layer's tensors (e.g. all its experts, whichever expert-parallel
+    rank holds them) together, so a bucket draws from every trainer rank and the rollout can finish a layer
+    (e.g. convert its experts into a kernel layout) before the next one arrives.
+    """
     merged: dict[str, tuple[tuple, dict[int, list[int]]]] = {}
     for reports in reports_by_rank:
         for name, *meta, index, rank, _ in reports:
@@ -480,7 +496,9 @@ def _reshard_entries(reports_by_rank: list[list[tuple]]) -> list[RefitEntry]:
             owners.setdefault(index, []).append(rank)
 
     entries = []
-    for name, ((shape, dtype, tp_dim, count, expert), owners) in merged.items():
+    for name, ((shape, dtype, tp_dim, count, expert), owners) in sorted(
+        merged.items(), key=lambda item: _natural_key(item[0])
+    ):
         replicas = {len(ranks) for ranks in owners.values()}
         if sorted(owners) != list(range(count)) or len(replicas) != 1:
             raise RuntimeError(f"{name}: shards {sorted(owners)} of {count} with replica counts {replicas}.")
@@ -663,8 +681,8 @@ class RefitReceiver:
 
         Bucket by bucket, it enqueues the transfer on the refit stream, orders the current stream after it,
         and yields the bucket's staged tensors, so the iterator can go straight to the engine's weight
-        loader (vLLM: ``model_runner.reload_weights(weights_iterator=...)``). Once it is exhausted the
-        current stream is ordered after the whole refit.
+        loader. The next bucket is enqueued before a bucket is yielded, so its transfer overlaps the
+        caller's loading. Once it is exhausted the current stream is ordered after the whole refit.
 
         Args:
             destination: ``destination(entry, local_shape)`` returns a contiguous tensor of that shape and
@@ -680,6 +698,8 @@ class RefitReceiver:
         """
         channel, current = self._channel, torch.cuda.current_stream()
         with channel.guarded(timeout_s) as watchdog:
+            # Bucket k + 1 is enqueued before bucket k is yielded, so its transfer runs while the caller loads k.
+            pending: tuple[torch.cuda.Event, list[tuple[RefitEntry, torch.Tensor]]] | None = None
             for bucket, atoms in enumerate(channel.buckets):
                 buffers: dict[str, torch.Tensor] = {}
                 staged: list[tuple[RefitEntry, torch.Tensor]] = []
@@ -693,8 +713,14 @@ class RefitReceiver:
                     buffers[entry.name] = buffer
                 channel.stream.wait_stream(current)
                 channel.issue(bucket, {}, buffers)
-                current.wait_stream(channel.stream)
-                yield from staged
+                landed = channel.stream.record_event()
+                if pending is not None:
+                    current.wait_event(pending[0])
+                    yield from pending[1]
+                pending = (landed, staged)
+            if pending is not None:
+                current.wait_event(pending[0])
+                yield from pending[1]
         self._last = channel.fence(watchdog)
 
     def synchronize(self) -> None:

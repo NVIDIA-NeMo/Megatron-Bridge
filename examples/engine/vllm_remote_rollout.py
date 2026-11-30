@@ -17,7 +17,7 @@ Run this file once per rollout GPU (``--rank r``); each process is one TP-1 vllm
 side is ``RemoteVllmRollout``, a drop-in for ``VllmRollout`` (``vllm_rollout.py``) in the RL examples' round:
 
 - ``refresh_from(policy)`` refits the rollout with the refit API (``TrainingEngine.refit``; the rollout
-  ranks stream ``RefitReceiver.receive`` into vllm's ``reload_weights``) and returns once the transfer
+  ranks stream ``RefitReceiver.receive`` into ``vllm_weights.load_weights``) and returns once the transfer
   is enqueued; ``optim_step`` orders itself after it.
 - ``generate(...)`` deals the prompt groups round-robin to the rollout ranks and returns the samples in
   prompt order on every trainer rank.
@@ -36,6 +36,7 @@ import time
 from datetime import timedelta
 
 import torch
+import vllm_weights
 from dapo_math import Sample
 
 from megatron.bridge.engine.refit import RefitReceiver, RolloutLayout
@@ -241,10 +242,7 @@ def serve() -> None:
         start = time.perf_counter()
         if command["op"] == "refit":
             staged = receiver.receive(timeout_s=args.refit_timeout)
-            # vllm repacks expert weights after loading, so checkpoint-format tensors go through the layerwise reload.
-            runner.reload_weights(
-                weights_iterator=((entry.name, tensor) for entry, tensor in staged), is_checkpoint_format=True
-            )
+            vllm_weights.load_weights(runner, ((entry.name, tensor) for entry, tensor in staged))
             receiver.synchronize()
         else:
             mine = dict(command, prompts=command["prompts"][args.rank :: args.rollout_world])
