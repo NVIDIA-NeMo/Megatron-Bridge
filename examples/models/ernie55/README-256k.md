@@ -203,6 +203,10 @@ Across the six measured variable-length updates, step times ranged from 25.70 to
 
 ### 4b. Reproduce the two MoonEP-enabled arms in the throughput and memory table
 
+The public BF16 recipe already sets `model.recompute_granularity=full`, `model.recompute_method=uniform` and `model.recompute_num_layers=2`. Each checkpoint therefore covers two hybrid symbols. In the split hybrid attention branch, MCore also clears the attention norm manager reference after its last use. This takes effect with the patched source. The recipe leaves CPU activation offload disabled and uses `model.ernie_fused_mhc=true` for the Bridge mHC kernels. Keep the generic MCore `model.use_fused_mhc=false` for this model.
+
+On one 256K document with GA8, one-symbol checkpoints peaked at 236.377 GiB with the manager retained and 225.627 GiB after releasing it. Grouping two symbols with the release fix reduced the peak to 182.627 GiB. These are peak allocated bytes over all 64 ranks. [Retained, one symbol](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/5al9ay7k) · [Released, one symbol](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/kp9h02ay) · [Released, two symbols](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/pvbyapll)
+
 Prepare a separate checkout **once on the shared workspace** for the retain-source baseline. Both checkouts begin at the same verified MCore commit. Reverse just the release commit in the baseline checkout. It removes one runtime assignment and the corresponding unit-test assertion. All packed attention, MoK, MoonEP, CUDA-head and other source changes are shared between the arms. The normal checkout used in step 4 stays intact.
 
 ```bash
@@ -323,7 +327,7 @@ This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP
 
 ```bash
 git -C "$MCORE" fetch origin refs/pull/9506/head
-git -C "$MCORE" checkout --detach 27ed6f19c608e3ed53add792645aa58699f4a062
+git -C "$MCORE" checkout --detach f60f7f8c2a6c7041520c0922c2e411186e539cde
 git -C "$BRIDGE" fetch origin refs/pull/7000/head
 git -C "$BRIDGE" checkout --detach 4d5d1de0babccc41a04ec110fe8a5f26b28b2837
 export EX="$BRIDGE/examples/models/ernie55"
@@ -365,6 +369,23 @@ run_arm gbs16 true model.seq_length=1048576 dataset.seq_length=1048576 \
 python "$EX/benchmark_256k.py" summarize --first-step 4 --last-step 6 \
   --tokens-per-update 16777216 "$LOGS"/gbs16-node*.log
 ```
+
+#### Before and after moving the head and checkpoint cache into Bridge
+
+Both runs loaded the same pretrained checkpoint and single-document fixture on the same 64 GPUs. Each ran six updates with W&B enabled and profiling disabled. The table uses total elapsed time across updates 4–6 and the largest PyTorch allocation and reservation observed across those updates and all ranks. The report command above also includes warmup in its allocator watermarks.
+
+| Training implementation | Mean step (s) | Physical tokens/s/GPU | Trainer TFLOP/s/GPU | Max allocated / reserved (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| [Before the move](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/4z82edwi) | 98.654 | 2,657.19 | 373.53 | 239.561 / 241.760 |
+| [After the move](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/7u34vfjx) | 98.610 | 2,658.38 | 373.70 | 239.561 / 242.014 |
+
+The measured throughput change was approximately +0.045%. On each update, every rank saved 112 D selections, consumed all 112 during backward replay, and computed 16 chunked losses for each of the main and MTP heads.
+
+A separate optimized run added experimental D, H and mHC kernels to these PRs. It measured 2,731.89 tokens/s/GPU and 185.952 GiB allocated at GBS16. An earlier GBS8 ablation found that tiled D-indexer prefix scoring alone reduced the peak from 239.56 to 185.95 GiB. Directly writing BF16 for the mHC pre-norm consumer changed the peak from 239.56 to 239.44 GiB with the original D kernel. The public recipe above uses the public D selector and the fused FP32 mHC aggregate. [Optimized 1M](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/29iqsnjz) · [D indexer ablation](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/ncq0var1) · [mHC ablation](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/mowabfdo)
+
+The measured post-move run used MCore `27ed6f19c6`. The three-commit MCore revision in the launch instructions has the identical `megatron/` source tree; the history rewrite also moved one test function within its file. Both six-update jobs completed without skipped updates. Across the six independently updated steps, the largest absolute differences in logged main and MTP losses were 0.002601 and 0.002650. On step 6 the preclip gradient norm was 231.771 before and 299.891 after the move. These runs establish throughput and allocator behavior.
+
+The control used MCore `6952172135d6` and Bridge `d45d00f0a960` with the same four Bridge compatibility fixes as the post-move run. To reconstruct it, cherry-pick `6641460d9`, `d0147e0e5`, `c76d6c053` and `4d5d1de0b` in that order. The original MCore snapshots for the comparison are available with `git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git refs/heads/codex/archive-pr9506-trained-27ed6f19`. Both runs used the compact distributed Muon layout and the public PR kernels.
 
 ## 5. Compare time and memory
 

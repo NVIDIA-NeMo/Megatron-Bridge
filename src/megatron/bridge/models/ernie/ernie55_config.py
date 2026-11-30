@@ -314,7 +314,7 @@ class Ernie55TransformerConfig(MLATransformerConfig):
     kernels sum in their own order, so results match the eager path to fp32 rounding, not bitwise; they are
     deterministic and replay bitwise under full recompute. CUDA tensors the kernels do not take, and every CPU
     tensor, run the eager operations. This is not Megatron-Core's ``use_fused_mhc``, which stays rejected. Off by
-    default; no recipe turns it on. There is no Hugging Face key; on the command line,
+    default on the model config. The 256K BF16 recipe enables it. The command-line override is
     ``model.ernie_fused_mhc=true``."""
 
     ernie_reuse_checkpoint_topk: bool = False
