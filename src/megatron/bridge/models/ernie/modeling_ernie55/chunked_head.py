@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -207,3 +209,24 @@ def chunked_training_loss(
         losses = owners.to_zigzag(losses, seq_dim=1)
         predictions = owners.to_zigzag(predictions)
     return losses, predictions
+
+
+def process_main_training_loss(
+    *,
+    hidden_states: Tensor,
+    output_layer: torch.nn.Module,
+    output_weight: Tensor | None,
+    labels: Tensor,
+    runtime_gather_output: bool | None,
+    compute_language_model_loss: Callable[[Tensor, Tensor], Tensor],
+    scale_logits: Callable[[Tensor], Tensor],
+    **kwargs: Any,
+) -> Tensor:
+    """Compute the ERNIE main-head loss at HybridModel's post-decoder boundary, after MTP."""
+    result = output_layer.chunked_training_loss(hidden_states, labels, output_weight)
+    if result is not None:
+        return result[0]
+
+    # The automatic backend can decline after seeing the decoder output or the weight's grad layout.
+    logits, _ = output_layer(hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output)
+    return compute_language_model_loss(labels, scale_logits(logits))

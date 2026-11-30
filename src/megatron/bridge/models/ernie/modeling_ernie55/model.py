@@ -16,12 +16,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict, ShardedTensor, ShardedTensorFactory
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid import hybrid_model as mcore_hybrid_model
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.tensor_observation import is_observing_tensor
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 from megatron.bridge.models.ernie.modeling_ernie55.cuda_graph import use_ernie55_d_layer_cuda_graphs
@@ -127,15 +130,50 @@ class Ernie55HybridModel(HybridModel):
                 return self._forward_with_mtp_loss(*args, **kwargs)
         return self._forward_with_mtp_loss(*args, **kwargs)
 
-    def _forward_with_mtp_loss(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+    def _forward_with_mtp_loss(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        decoder_input: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        inference_context: Any = None,
+        runtime_gather_output: bool | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         if (
+            labels is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and getattr(getattr(self, "output_layer", None), "chunked_training_loss", None) is not None
+            and kwargs.get("output_processor") is None
+            and inference_context is None
+            and kwargs.get("inference_params") is None
+            and not InferenceMode.is_active()
+            and not self.config.use_mup
+            and not (self.config.cross_entropy_loss_fusion and self.config.cross_entropy_fusion_impl == "linear")
+            and not is_observing_tensor("output_logits")
+        ):
+            from .chunked_head import process_main_training_loss
+
+            kwargs["output_processor"] = process_main_training_loss
+
+        use_row_loss = (
             PER_ROW_MTP_LOSS_SUPPORTED
             and getattr(self.config, "ernie_per_row_loss", False)
             and getattr(self, "mtp_process", False)
-        ):
-            with per_row_mtp_loss_in(mcore_hybrid_model):
-                return super().forward(*args, **kwargs)
-        return super().forward(*args, **kwargs)
+        )
+        with per_row_mtp_loss_in(mcore_hybrid_model) if use_row_loss else nullcontext():
+            return super().forward(
+                input_ids,
+                position_ids,
+                attention_mask,
+                decoder_input,
+                labels,
+                inference_context,
+                runtime_gather_output,
+                **kwargs,
+            )
 
     def peft_excluded_module_paths(self) -> frozenset[str]:
         """Modules PEFT leaves untouched: the SD-MTP body and the decoder layers it aliases.
