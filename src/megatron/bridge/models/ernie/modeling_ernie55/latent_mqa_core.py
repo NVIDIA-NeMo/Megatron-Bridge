@@ -1101,7 +1101,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
             and self.loss_coeff > 0
             and getattr(self.config, "ernie_reuse_checkpoint_topk", False)
         ):
-            from megatron.core.recompute import current_checkpoint_topk_cache
+            from .checkpoint_topk import current_checkpoint_topk_cache
 
             selections = current_checkpoint_topk_cache()
             if selections is not None:

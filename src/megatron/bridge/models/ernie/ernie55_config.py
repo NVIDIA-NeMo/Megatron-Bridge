@@ -25,7 +25,7 @@
   (``"H-DEHEDE/DE"`` for the 4-layer proxy with one MTP depth).
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -374,6 +374,14 @@ class Ernie55TransformerConfig(MLATransformerConfig):
     norms bitwise but is slower, so the recipe leaves it off; set it for bitwise parity runs against the
     reference. Parameter names and checkpoints are the same either way. There is no Hugging Face key; on the
     command line, ``model.ernie_reference_rmsnorm=true``."""
+
+    def wrap_full_recompute(self, function: Callable) -> Callable:
+        """Retain D-layer selections for the forward and replay of this decoder or MTP checkpoint."""
+        if self.ernie_reuse_checkpoint_topk:
+            from .modeling_ernie55.checkpoint_topk import with_checkpoint_topk_cache
+
+            return with_checkpoint_topk_cache(function)
+        return function
 
     def finalize(self) -> None:
         """Run the deferred Megatron-Core post-init, then validate the ERNIE 5.5 envelopes.

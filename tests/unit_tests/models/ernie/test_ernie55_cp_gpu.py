@@ -489,12 +489,7 @@ def _run(
     try:
         hidden = hidden.detach().clone().requires_grad_(True)
         if recompute:
-            checkpoint_forward = forward
-            if module.config.ernie_reuse_checkpoint_topk:
-                from megatron.core.recompute import with_checkpoint_topk_cache
-
-                checkpoint_forward = with_checkpoint_topk_cache(forward)
-            output = tensor_parallel.checkpoint(checkpoint_forward, False, hidden)
+            output = tensor_parallel.checkpoint(module.config.wrap_full_recompute(forward), False, hidden)
         else:
             output = forward(hidden)
         output.backward(grad_output * scale)
