@@ -121,6 +121,15 @@ NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... router_replay_gate.py --parquet /data/dap
     --rounds 1 --prompts-per-round 8 --group-size 2 --max-tokens 2048
 ```
 
+### `refit_vllm.py` (refit to vllm on other GPUs: performance and accuracy)
+
+A trainer on M GPUs (`--tp/--ep/--pp`, optionally `--fp8` or `--lora`) perturbs its weights and refits N
+TP-1 vllm engines started separately (one `refit_vllm.py rollout --rank r` per GPU). It times each refit
+on both sides (the rollout's time includes `reload_weights`) next to `export(streaming=True)`; checks that
+vllm samples scored by `forward_only` stay within `--max-logprob-diff` of vllm's logprobs (skipped with
+`--fp8`); and that every vllm parameter equals, bit for bit, what the same engine holds after loading the
+trainer's export. Prints `REFIT VLLM PASSED`. The launch is in the module docstring.
+
 ### `grpo_vllm.py` (GRPO + truncated importance sampling, vllm colocated)
 
 Per round: refresh vllm's weights from the policy's streaming export, offload the policy, sample

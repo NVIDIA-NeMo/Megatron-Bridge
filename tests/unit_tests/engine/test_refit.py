@@ -43,7 +43,15 @@ def _plan(layout: RolloutLayout) -> RefitPlan:
 
 def test_plan_merges_shards_into_replica_rows_and_targets_the_rollout_layout():
     plan = _plan(RolloutLayout(world_size=4, tensor_parallel_size=2, expert_parallel_size=4))
-    dense, expert0 = plan.entries[0], plan.entries[1]
+    # Natural name order keeps a layer's experts together whichever trainer rank holds them; the rollout's
+    # loader finishes a layer when the next one starts.
+    assert [entry.name for entry in plan.entries] == [
+        *(f"experts.{e}.down_proj.weight" for e in range(4)),
+        "mlp.gate_proj.weight",
+        "embed.weight",
+    ]
+    entries = {entry.name: entry for entry in plan.entries}
+    dense, expert0 = entries["mlp.gate_proj.weight"], entries["experts.0.down_proj.weight"]
     # Two TP shards per replica, two replicas: the global shape is restored along the TP dim.
     assert dense.shape == (16, 16) and dense.sources == ((0, 1), (2, 3)) and dense.split_dim == 0
     assert expert0.sources == ((0,),) and expert0.split_dim is None and expert0.expert == 0
