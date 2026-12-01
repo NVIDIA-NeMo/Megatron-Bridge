@@ -12,7 +12,7 @@ At identical updated weights, original Swift and strict MoK + MoonEP matched eve
 
 Use a Linux GPU container supporting SM103/SM103a on **every** node. The measured base was NGC PyTorch 26.04 (Python 3.12, CUDA 13.2, PyTorch 2.12.0a0, Triton 3.6). The training stack used Transformer Engine 2.20.2, FlashMLA with sparse sink attention (commit `b7643bd`), DeepEP hybrid-ep (`10d4dd7`), cuDNN frontend 1.29.1 with CUTLASS DSL 4.8.1, fast-hadamard-transform 1.1.0, Emerging Optimizers 0.3.0 and Transformers 5.20.2. The base NGC image alone needs these additions. Install the dependencies in the same Python environment used by torchrun. [NGC PyTorch](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/pytorch) · [FlashMLA source and build instructions](https://github.com/deepseek-ai/FlashMLA/tree/b7643bd54521f563b839b98289b5cd048c062ba2) · [DeepEP HybridEP source and build instructions](https://github.com/deepseek-ai/DeepEP/tree/10d4dd7377d5bce900fbb4b80cce863764892b95) · [Transformer Engine](https://github.com/NVIDIA/TransformerEngine)
 
-Run the following from a shared workspace visible on all nodes. `BRIDGE` is the checkout of [Bridge #7000](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000) containing this README and its helpers. The performance runs and their helpers in steps 1–6b use `aeec72b844cbb8b951300b738cea6ab4fddb59c5` (training implementation introduced in `43acf2daf25ab96870fb530dad546f9dbb201ad4`). The companion [MCore #9506](https://github.com/NVIDIA/Megatron-LM/pull/9506) supplies the MoonEP backend, packed H support and stable D-indexer selection.
+Run the following from a shared workspace visible on all nodes. `BRIDGE` is the checkout of [Bridge #7000](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000) containing this README and its helpers. The performance runs and their helpers in steps 1–6b use `aeec72b844cbb8b951300b738cea6ab4fddb59c5` (training implementation introduced in `43acf2daf25ab96870fb530dad546f9dbb201ad4`). The archived 256K MCore checkout below contains MoonEP, packed H attention and stable D-indexer selection together. The current 1M recipe uses separate upstream MoE and attention PRs. [1M source checkout](#single-document-1m-with-gbs16-and-ga16)
 
 ```bash
 export WORK=$PWD
@@ -248,7 +248,7 @@ done
 
 At 1,048,576 tokens, CP64 and EP64 use the same 64 GB300s in one NVLink domain. TP1/PP1 leaves one dense data replica. Each microbatch contains one document, each rank owns 16,384 positions and eight microbatches form one optimizer update. All arms use BF16 MoK + MoonEP with natural routing, full zigzag, one MTP layer, eager execution and uniform full recomputation in groups of two.
 
-Complete steps 1–3 for the environment, converted checkpoint and `source-12.jsonl`. Then select the following paired revisions of [Bridge #7000](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000) and [Megatron-Core #9506](https://github.com/NVIDIA/Megatron-LM/pull/9506) on the shared workspace. The original 256K instructions above pin earlier revisions. The 1M run reuses the same model configuration, weights and CUDA head library.
+Complete steps 1–3 for the environment, converted checkpoint and `source-12.jsonl`. The GBS8 ablation used the historical paired Bridge and MCore commits below, before MCore’s MoE and attention changes were separated. Fetch those exact sources on the shared workspace. The original 256K instructions above pin earlier revisions. The 1M run reuses the same model configuration, weights and CUDA head library.
 
 ```bash
 git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
@@ -323,7 +323,7 @@ Reusing the original forward's selected IDs, valid counts and FP32 scores within
 
 This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP, CP64/EP64, TP1/PP1/DP1, MBS1, MTP and eager execution. Each optimizer step accumulates 16 single-document rows of 1,048,576 positions. Full uniform recomputation groups two symbols. Bridge retains the original D selection for replay, overlaps the latent KV gather and computes the chunked main and MTP losses.
 
-1. Use the Linux SM103 training environment and the shared `WORK`, `MCORE`, and `BRIDGE` checkouts described in step 1. For this recipe, use the wheel and CUDA head builds below in place of the 256K builds. The MoK revision includes Qi’s routed-only SiTU branch (`7c12704d`) plus the package changes. MoK assembles routed-weight descriptors, MCore supplies expert views and reduces replica gradients, and Bridge configures the ERNIE layers and losses. [MoK package PR](https://github.com/QiZhangNV/mixture-of-kittens/pull/11) · [MCore integration PR](https://github.com/NVIDIA/Megatron-LM/pull/9506) · [Bridge PR](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
+1. Use the Linux SM103 training environment and the shared `WORK`, `MCORE`, and `BRIDGE` checkouts described in step 1. For this recipe, use the wheel and CUDA head builds below in place of the 256K builds. MoK builds routed-weight descriptors on Qi’s routed-only SiTU branch. MCore’s MoE PR provides MoonEP replica placement, expert views and gradient reduction. Its attention PR supplies the packed DSv4 zigzag layout and DSA/recompute controls used by this recipe. Bridge configures the ERNIE layers, same-microbatch top-k replay and chunked main/MTP heads. Both MCore PRs target the same upstream dev commit, `0e9d511edb`. The checkout below fetches their published merge and verifies its two parents and full source tree. [MoK package](https://github.com/QiZhangNV/mixture-of-kittens/pull/11) · [MCore MoE #9506](https://github.com/NVIDIA/Megatron-LM/pull/9506) · [MCore attention #9913](https://github.com/NVIDIA/Megatron-LM/pull/9913) · [Bridge recipe](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
 
 ```bash
 export MOK="$WORK/MoK-1m"
@@ -336,10 +336,16 @@ MOK_ARCH=SM103 python -m pip wheel --no-build-isolation --no-deps --no-cache-dir
   "$MOK" --wheel-dir "$WORK/mok-1m-wheels"
 # Run this install in every worker image/environment, or once in a shared Python environment.
 python -m pip install --force-reinstall --no-deps "$WORK"/mok-1m-wheels/*.whl
-git -C "$MCORE" fetch origin refs/pull/9506/head
-git -C "$MCORE" checkout --detach 5d3a4643f49aa7153cfb8248561354878fe9d732
+MCORE_MOE=1e18d9c971138f09d4afcbadd4ea17938f7ac753
+MCORE_ATTENTION=a6728cb6b4f0ba7f92fbc96e899e9a23f28c4f97
+MCORE_JOINT=4c81fa4bcc4044c6c7bf1cd691e68f27a369ed7d
+git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git refs/heads/codex/ernie55-1m-moe-attn-20261201
+git -C "$MCORE" checkout --detach "$MCORE_JOINT"
+test "$(git -C "$MCORE" rev-parse HEAD^1)" = "$MCORE_MOE"
+test "$(git -C "$MCORE" rev-parse HEAD^2)" = "$MCORE_ATTENTION"
+test "$(git -C "$MCORE" rev-parse 'HEAD^{tree}')" = "cf888f0aaa59795a2901f899c504c1d0adda2006"
 git -C "$BRIDGE" fetch origin refs/pull/7000/head
-git -C "$BRIDGE" checkout --detach ae349ffd6b27a5d796c16e53ce11bb2641a508a1
+git -C "$BRIDGE" checkout --detach 662244a171211f90d5f21afd78ca7b16e04ffbff
 python - <<'PYGPU'
 from mok import _C, functional
 assert callable(functional.split_grouped_routed_weight) and callable(functional.make_split_routed_weight)
@@ -395,9 +401,11 @@ Each full training run uses the same checkpoint and single-document fixture. Eac
 | --- | ---: | ---: | ---: | ---: |
 | [MCore with the original integration](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/ib5cax8n) | 98.803 | 2,653.19 | 372.97 | 239.561 / 242.014 |
 | [Earlier packaged revision, native run at `2caac64e37`](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/sfgdwmxo) | 98.497 | 2,661.45 | 374.10 | 239.561 / 242.014 |
-| [Current MoK PR, `d5a117ca15`](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/jjq6ptq6) | 97.818 | 2,679.92 | 376.70 | 239.561 / 242.014 |
+| [Native MoK `d5a117ca15` before the MCore PR split](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/jjq6ptq6) | 97.818 | 2,679.92 | 376.70 | 239.561 / 242.014 |
 
-The current run paired MCore `5d3a4643f4` and Bridge `ae349ffd6b` with the source-verified native MoK wheel. Every rank used the public descriptor helpers, and all six optimizer updates completed. The measured change in throughput from the preceding packaged revision was +0.69%. Peak allocated / reserved was 239.561 / 242.014 GiB. Both counters match the preceding run to the byte.
+The run before the MCore split paired archived MCore `5d3a4643f4` and Bridge `ae349ffd6b` with the source-verified native MoK wheel. Every rank used the public descriptor helpers, and all six optimizer updates completed. The measured change in throughput from the preceding packaged revision was +0.69%. Peak allocated / reserved was 239.561 / 242.014 GiB. Both counters match the preceding run to the byte.
+
+To rerun that pre-split measurement, use the same native MoK wheel. Fetch `refs/heads/codex/archive-9506-before-moe-attn-split-20261201` from the MCore fork and check out `5d3a4643f49aa7153cfb8248561354878fe9d732`. Use Bridge `ae349ffd6b27a5d796c16e53ce11bb2641a508a1` with the same launch block. [Archived pre-split MCore](https://github.com/jingqiny-99/Megatron-LM/tree/5d3a4643f49aa7153cfb8248561354878fe9d732)
 
 Earlier first-microbatch head comparisons used the archived MoK revision `2caac64e37`. Against previous native Bridge, its sampled main/MTP logits differed by 2.228% / 3.164% relative L2. The archived report also records a separate diagnostic build. [Archived numerical results](https://github.com/jingqiny-99/Megatron-Bridge/blob/4dd9615f2098647b261be3a28eb25f4df5006b57/examples/models/ernie55/README-256k.md#three-repository-1m-reproduction) · [Archived MoK source](https://github.com/jingqiny-99/mixture-of-kittens/tree/codex/archive-mok-pr11-strict-20261201)
 

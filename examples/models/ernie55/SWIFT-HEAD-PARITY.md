@@ -138,9 +138,12 @@ python "$EX/head_parity_256k.py" "$WORK/swift-heads/single1m" "$LOGS/native" \
 
 ### Archived 1M strict comparison
 
-The earlier comparison paired deterministic Swift with a diagnostic MoK build that used reference BF16 expert arithmetic. To reproduce it, start in a separate training environment and use the instructions frozen at Bridge `4dd9615f`. For the MoK clone and fetch in those instructions, use the following archive in a fresh directory. Continue with the archived ThunderKittens preparation and strict wheel build. Use the capture tools at the frozen Bridge revision when the archived guide asks for a tools worktree. [Archived Bridge head comparison](https://github.com/jingqiny-99/Megatron-Bridge/blob/4dd9615f2098647b261be3a28eb25f4df5006b57/examples/models/ernie55/SWIFT-HEAD-PARITY.md#compare-captures) · [Archived MoK source](https://github.com/jingqiny-99/mixture-of-kittens/tree/2caac64e3721bdac5e8d5748c3dc9cb5872a8ede)
+The earlier comparison paired deterministic Swift with a diagnostic MoK build that used reference BF16 expert arithmetic. To reproduce it, start in a separate training environment and use the instructions frozen at Bridge `4dd9615f`. Use the archived MoK and pre-split MCore revisions below for that capture. Continue with the archived ThunderKittens preparation and strict wheel build. Use the capture tools at the frozen Bridge revision when the archived guide asks for a tools worktree. [Archived Bridge head comparison](https://github.com/jingqiny-99/Megatron-Bridge/blob/4dd9615f2098647b261be3a28eb25f4df5006b57/examples/models/ernie55/SWIFT-HEAD-PARITY.md#compare-captures) · [Archived MoK source](https://github.com/jingqiny-99/mixture-of-kittens/tree/2caac64e3721bdac5e8d5748c3dc9cb5872a8ede)
 
 ```bash
+git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git \
+  refs/heads/codex/archive-9506-before-moe-attn-split-20261201
+git -C "$MCORE" checkout --detach 5d3a4643f49aa7153cfb8248561354878fe9d732
 export MOK="$WORK/MoK-1m-archived-strict"
 git clone --branch codex/archive-mok-pr11-strict-20261201 --single-branch \
   https://github.com/jingqiny-99/mixture-of-kittens.git "$MOK"
