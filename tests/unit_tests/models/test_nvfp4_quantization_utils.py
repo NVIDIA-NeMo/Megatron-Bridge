@@ -235,6 +235,9 @@ def write_nvfp4_export(
     return state
 
 
+# TODO(#7199): Add a checkpoint produced by ModelOpt itself and validate import/dequantized
+# values against ModelOpt. The synthetic helper above and local codec round trips do not
+# establish compatibility with real exported codes, calibration, and metadata.
 def test_validate_nvfp4_export_accepts_a_modelopt_export(tmp_path):
     write_nvfp4_export(tmp_path)
     validate_nvfp4_export(str(tmp_path))

@@ -215,6 +215,10 @@ Constraints of this version:
   refused: save the adapter (`also_save_hf_checkpoint=True` writes the HF PEFT directory) and
   merge it onto the bf16 or the dequantized base for serving.
 
+<!-- TODO(#7199): Clarify that matching the trained base requires the dequantized NVFP4
+base or an unmerged adapter on an NVFP4 engine. Merging onto the original BF16 base
+changes the model because the adapter was trained against quantized weights. -->
+
 #### LoRA+
 
 [LoRA+](https://arxiv.org/abs/2402.12354) trains the B matrix (`linear_out`) at a higher learning rate than A (`linear_in`) by a fixed ratio `lr_B = lora_plus_ratio * lr_A` (paper default 16). The ratio is set on the optimizer, not the `LoRA` adapter: when it differs from `1.0`, `get_lora_plus_config_overrides` (`megatron.bridge.peft.lora`) builds Megatron-Core per-group overrides giving the `*.linear_out.weight` group `max_lr`/`min_lr` scaled by the ratio. Pass `1.0` (or skip the call) to keep a single learning rate.

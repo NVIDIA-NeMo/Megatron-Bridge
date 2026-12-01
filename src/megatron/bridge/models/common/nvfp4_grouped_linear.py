@@ -73,6 +73,8 @@ def _grouped_mm(x: torch.Tensor, mat2: torch.Tensor, offs: torch.Tensor) -> torc
     """
     if x.shape[0] == 0:
         return x.new_empty((0, mat2.shape[-1]))
+    # TODO(#7199): Check CUDA capability and operand dtype before the private grouped GEMM;
+    # reject unsupported devices (including sm80) clearly or use the per-group fallback.
     if x.is_cuda:
         return torch._grouped_mm(x, mat2, offs=offs)
     out = x.new_empty((x.shape[0], mat2.shape[-1]))
@@ -91,6 +93,9 @@ def _dequantize_experts(
     dtype: torch.dtype,
 ) -> torch.Tensor:
     """Decode the local experts into one ``[E, out, in]`` tensor of ``dtype``, one expert at a time."""
+    # TODO(#7199): Profile peak memory and decode time across EP/recompute configurations;
+    # evaluate ModelOpt Triton dequantization and avoiding the full local-expert BF16 operand
+    # rebuilt in forward, backward, and activation recompute.
     out_features, half_in = packed[0].shape
     weights = torch.empty((len(packed), out_features, 2 * half_in), dtype=dtype, device=packed[0].device)
     for expert, (codes, scales, global_scale) in enumerate(zip(packed, block_scales, global_scales)):
@@ -130,6 +135,8 @@ class NVFP4GroupedMM(torch.autograd.Function):
         Returns:
             ``[tokens, out]`` in the activation dtype.
         """
+        # TODO(#7199): Use save_for_backward for offsets and frozen tensors to retain autograd
+        # version checks without saving the dequantized operand.
         # Frozen parameters, not autograd inputs: stash them on the context instead of save_for_backward.
         ctx.offs = offs
         ctx.packed = packed
@@ -152,6 +159,9 @@ class NVFP4GroupedMM(torch.autograd.Function):
         return grad_x, None, None, None, None
 
 
+# TODO(#7199): Coordinate compressed TEGroupedMLP + QuantLoRA support in ModelOpt so this
+# implementation can serve other MoE families. Keep Beam wiring in Bridge; moving this into
+# Core must not introduce a ModelOpt dependency (use TE primitives if Core owns the module).
 class NVFP4GroupedLinear(MegatronModule):
     """Frozen grouped expert linear over NVFP4-packed weights with the Transformer Engine grouped-linear contract.
 
@@ -244,6 +254,8 @@ class NVFP4GroupedLinear(MegatronModule):
         else:
             device = torch.device("cuda", torch.cuda.current_device())
 
+        # TODO(#7199): Verify expert_gtp_weight_remat_size against the pinned Core API;
+        # getattr defaults must not silently hide missing expert topology support.
         expert_tp = config.expert_tensor_parallel_size or config.tensor_model_parallel_size
         use_expert_pgs = (
             self.expert_parallel
@@ -268,6 +280,8 @@ class NVFP4GroupedLinear(MegatronModule):
                 param = nn.Parameter(tensor, requires_grad=False)
                 if prefix != "weight_packed":
                     # The attribute name is historical: Float16Module skips marked tensors whatever their dtype.
+                    # TODO(#7199): Verify the pinned Core mark_keep_in_fp32/Float16Module
+                    # contract preserves both FP8 block scales and FP32 global scales.
                     mark_keep_in_fp32(param)
                 # ``allreduce=False`` routes the parameter through the expert data-parallel topology (DDP's
                 # initial broadcast must not copy EP rank 0's experts over the other ranks' experts).
