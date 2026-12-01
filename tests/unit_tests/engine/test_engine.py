@@ -733,11 +733,23 @@ def test_zero_gradients_stages_the_weights_after_zeroing():
     events = []
     chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("zero buffer"))
     optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
+    optimizer.is_stub_optimizer = False
     optimizer.ddp_config = SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True)
     optimizer.zero_grad = lambda: events.append("zero grad")
     optimizer._copy_main_params_to_param_buffer = lambda: events.append("stage")
     zero_gradients([chunk], optimizer)
     assert events == ["zero buffer", "zero grad", "stage"]
+
+
+def test_zero_gradients_skips_a_stub_optimizer():
+    # A rank whose parameters are all frozen gets a stub optimizer, which has no weights to copy.
+    events = []
+    chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("zero buffer"))
+    optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
+    optimizer.is_stub_optimizer = True
+    optimizer.zero_grad = lambda: events.append("zero grad")
+    zero_gradients([chunk], optimizer)
+    assert events == ["zero buffer", "zero grad"]
 
 
 def test_export_rejects_an_open_window_when_mxfp8_gathers_share_the_gradient_buffer():

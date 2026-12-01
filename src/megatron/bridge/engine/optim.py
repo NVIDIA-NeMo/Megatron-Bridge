@@ -117,6 +117,7 @@ def zero_gradients(model: list[MegatronModule], optimizer: Any | None) -> None:
         for child in getattr(optimizer, "chained_optimizers", [optimizer]):
             if (
                 isinstance(child, DistributedOptimizer)
+                and not child.is_stub_optimizer  # a rank whose parameters are all frozen has no weights to copy
                 and child.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
                 and child.ddp_config.overlap_param_gather
             ):

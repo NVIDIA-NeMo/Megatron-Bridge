@@ -30,6 +30,7 @@ from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
+from megatron.core.transformer.module import is_first_microbatch_tracked
 from megatron.core.utils import get_model_config
 
 from megatron.bridge.data.iterator_utils import make_data_iterator_list
@@ -237,11 +238,11 @@ def run_forward_backward(
     if not first_call_of_update:
         if "is_first_fwd_bwd_per_step" in inspect.signature(schedule).parameters:
             schedule_kwargs["is_first_fwd_bwd_per_step"] = False
-        else:
+        elif config.gradient_accumulation_fusion and is_first_microbatch_tracked(config):
             # With fusion, a quantized model's first microbatch overwrites the weight gradients of earlier calls.
-            assert not config.gradient_accumulation_fusion, (
-                "Accumulating gradients over several forward_backward calls with gradient_accumulation_fusion "
-                "needs a Megatron Core whose schedules take is_first_fwd_bwd_per_step."
+            raise RuntimeError(
+                "Accumulating gradients over several forward_backward calls with a quantized model and "
+                "gradient_accumulation_fusion needs a Megatron Core whose schedules take is_first_fwd_bwd_per_step."
             )
     saved = (config.finalize_model_grads_func, config.grad_sync_func, config.no_sync_func)
     config.finalize_model_grads_func = None
