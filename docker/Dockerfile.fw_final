@@ -169,7 +169,9 @@ RUN GO_GIT_VERSION=5.19.2 && \
 
 WORKDIR /workspace
 
-RUN python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json
+RUN --mount=type=bind,source=docker/common/check_flash_attn_4.py,target=/opt/check_flash_attn_4.py \
+    python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
+    python /opt/check_flash_attn_4.py
 
 ARG NVIDIA_BUILD_ID
 ENV NVIDIA_BUILD_ID=${NVIDIA_BUILD_ID:-<unknown>}
