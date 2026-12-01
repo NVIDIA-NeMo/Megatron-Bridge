@@ -15,6 +15,7 @@
 """Tests for the rank-local performance bootstrap and training entrypoints."""
 
 import ast
+import importlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -286,6 +287,57 @@ def test_training_entrypoints_leave_process_group_lifecycle_to_training():
         source = (_PERF_SCRIPTS_DIR / script_name).read_text()
         assert "destroy_process_group" not in source
         assert "torch.distributed.barrier" not in source
+
+
+def test_performance_parser_accepts_nemotron_omni_domain():
+    from argument_parser import parse_cli_args
+
+    action = next(action for action in parse_cli_args()._actions if action.dest == "domain")
+
+    assert "nemotron_omni" in action.choices
+
+
+def test_run_script_runs_nemotron_omni_domain_with_its_forward_step(monkeypatch):
+    nemotron_omni_step = importlib.import_module("megatron.bridge.training.nemotron_omni_step")
+    pretrain_module = importlib.import_module("megatron.bridge.training.pretrain")
+    args = SimpleNamespace(
+        domain="nemotron_omni",
+        task="pretrain",
+        compute_dtype="fp8_mx",
+        dump_env=False,
+        dryrun=False,
+    )
+    recipe = SimpleNamespace()
+    calls = []
+
+    monkeypatch.setattr(run_script, "_prepare_perf_recipe", lambda parsed_args, overrides: recipe)
+    monkeypatch.setattr(
+        pretrain_module, "pretrain", lambda config, forward_step_func: calls.append((config, forward_step_func))
+    )
+
+    run_script._run_training(args, [])
+
+    assert calls == [(recipe, nemotron_omni_step.forward_step)]
+
+
+def test_super_vl_selector_resolves_the_benchmark_recipe():
+    recipe_name = "nemotron_35_super_vl_pretrain_64gpu_gb300_fp8mx_config"
+
+    assert (
+        utils._recipe_function_name(
+            model_recipe_name="nemotron_35_super_vl",
+            task="pretrain",
+            num_gpus=64,
+            gpu="gb300",
+            precision="fp8_mx",
+        )
+        == recipe_name
+    )
+    assert recipe_name in utils.flat_perf_recipe_names()
+    recipe_fn = utils.find_perf_recipe(recipe_name)
+    assert recipe_fn is not None
+    # The selector must reach the benchmark, not the library recipe that shares its name.
+    assert recipe_fn.__module__ == "megatron.bridge.perf_recipes.nemotronh_multimodal.gb300.nemotron_35_super_vl"
 
 
 def test_run_script_defers_training_framework_imports():

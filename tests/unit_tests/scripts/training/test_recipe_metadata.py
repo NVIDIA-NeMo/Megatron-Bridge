@@ -343,6 +343,21 @@ def test_qwen3_30b_gb200_mxfp8_collision_selects_library_recipe():
     assert module.selected_benchmark_recipe(["--recipe", recipe_name]) is None
 
 
+def test_super_vl_gb300_mxfp8_collision_selects_library_recipe():
+    module = _load_module()
+    recipe_name = "nemotron_35_super_vl_pretrain_64gpu_gb300_fp8mx_config"
+
+    assert recipe_name in module.LIBRARY_RECIPE_PRECEDENCE_COLLISIONS
+    metadata = module.available_benchmark_recipe_metadata(recipe_name)
+    assert metadata is not None
+    # The Super VL prefix is matched before the text family that owns every other "nemotron" benchmark.
+    assert metadata.family == "nemotronh_multimodal"
+    assert module.benchmark_recipe_family("nemotron_3_super_pretrain_64gpu_gb300_fp8mx_config") == "nemotronh"
+    assert module.resolved_benchmark_recipe_metadata(recipe_name) is None
+    assert module.selected_benchmark_recipe(["--recipe", recipe_name]) is None
+    assert module.recipe_step(recipe_name) == "nemotron_omni_step"
+
+
 def test_unregistered_recipe_family_is_rejected():
     module = _load_module()
 

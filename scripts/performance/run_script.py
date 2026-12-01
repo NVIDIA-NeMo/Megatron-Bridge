@@ -153,6 +153,7 @@ def _run_training(args, cli_overrides: list[str]) -> None:
     from megatron.bridge.training.config import runtime_config_update
     from megatron.bridge.training.global_batch_packing import fixed_thd_dsv4_packing_enabled
     from megatron.bridge.training.gpt_step import forward_step
+    from megatron.bridge.training.nemotron_omni_step import forward_step as nemotron_omni_forward_step
     from megatron.bridge.training.pretrain import pretrain
     from megatron.bridge.training.vlm_step import forward_step as vlm_forward_step
 
@@ -183,6 +184,9 @@ def _run_training(args, cli_overrides: list[str]) -> None:
         forward_step_func = vlm_forward_step
     elif args.domain == "qwen3vl":
         forward_step_func = qwen3_vl_forward_step
+    elif args.domain == "nemotron_omni":
+        # Nemotron Omni and Nemotron 3.5 Super VL, the step scripts/training selects for the same recipes.
+        forward_step_func = nemotron_omni_forward_step
     elif args.domain == "diffusion":
         forward_step_func = WanForwardStep(mode=args.task)
     elif fixed_thd_dsv4_packing_enabled(recipe.model):
