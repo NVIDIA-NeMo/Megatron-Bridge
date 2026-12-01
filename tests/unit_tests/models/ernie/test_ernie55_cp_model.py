@@ -53,7 +53,7 @@ from megatron.core.transformer.experimental_attention_variant import dsa
 from megatron.bridge.models.ernie.ernie55_context_parallel import IGNORE_LABEL, build_ernie55_thd_cp_batch
 from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
 from tests.unit_tests.models.ernie.ernie55_cp_harness import run_cases
-from tests.unit_tests.models.ernie.ernie55_test_utils import cpu_current_device
+from tests.unit_tests.models.ernie.ernie55_test_utils import CPURotaryTorch, cpu_current_device
 from tests.unit_tests.models.ernie.test_ernie55_cp import _cpu_pos_emb_on_this_cp_rank, _rows_of_rank
 from tests.unit_tests.models.ernie.test_ernie55_mhc_mtp import (
     VOCAB,
@@ -100,6 +100,8 @@ def setup_rank(world_size: int) -> _Rank:
     # Router buffers, RoPE tables and the loss trackers are allocated on torch.cuda.current_device();
     # the router's expert-bias update is torch.compile'd, whose device probes need the real device.
     torch.cuda.current_device = cpu_current_device
+    rotary_pos_embedding.torch = CPURotaryTorch()
+    torch.cuda.is_current_stream_capturing = lambda: False
     dsv4.TELinear = _LocalLinear
     dsv4._q_rms_norm = lambda q, eps: q * torch.rsqrt(q.square().mean(-1, keepdim=True) + eps)
     dsa.rotate_activation = _hadamard

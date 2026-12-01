@@ -121,6 +121,20 @@ def fp8_reference(
 _DEVICE_AWARE_PACKAGES = ("torch", "triton")
 
 
+class CPURotaryTorch:
+    """Adapt the RoPE cache's explicit CUDA device constructor to this CPU fixture."""
+
+    def __getattr__(self, name):
+        return getattr(torch, name)
+
+    @staticmethod
+    def device(*args, **kwargs):
+        # The fixture returns "cpu" for direct allocations as well as the current-device index.
+        if args == ("cuda", "cpu") and not kwargs:
+            return torch.device("cpu")
+        return torch.device(*args, **kwargs)
+
+
 def cpu_current_device() -> int | str:
     """``torch.cuda.current_device`` for CPU tests: ``"cpu"`` for model code, the real index for torch.
 

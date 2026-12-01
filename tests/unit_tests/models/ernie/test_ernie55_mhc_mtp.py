@@ -52,6 +52,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from megatron.core import activations, parallel_state
+from megatron.core.models.common.embeddings import rotary_pos_embedding
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.experimental_attention_variant import deepseek_v4_hybrid_attention as dsv4
@@ -89,6 +90,7 @@ from megatron.bridge.models.ernie.modeling_ernie55.hyper_connection import (
 )
 from tests.unit_tests.models.ernie.ernie55_test_utils import (
     CallRecorder,
+    CPURotaryTorch,
     cpu_current_device,
     isolate_fused_dispatch,
 )
@@ -289,6 +291,8 @@ def pg_collection(tmp_path_factory):
             # Router buffers, RoPE tables and the loss trackers are allocated on torch.cuda.current_device();
             # these tests run on CPU even when a GPU is present (torch's own callers still see the GPU).
             patch.setattr(torch.cuda, "current_device", cpu_current_device)
+            patch.setattr(rotary_pos_embedding, "torch", CPURotaryTorch())
+            patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
             patch.setattr(dsv4, "TELinear", _LocalLinear)
             patch.setattr(dsv4, "_q_rms_norm", lambda q, eps: q * torch.rsqrt(q.square().mean(-1, keepdim=True) + eps))
             patch.setattr(dsa, "rotate_activation", _hadamard)

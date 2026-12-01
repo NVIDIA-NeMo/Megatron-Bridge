@@ -78,7 +78,11 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
     latent_mqa_core,
     ops,
 )
-from tests.unit_tests.models.ernie.ernie55_test_utils import cpu_current_device, record_batched_vha_mixes
+from tests.unit_tests.models.ernie.ernie55_test_utils import (
+    CPURotaryTorch,
+    cpu_current_device,
+    record_batched_vha_mixes,
+)
 
 
 pytestmark = pytest.mark.unit
@@ -145,20 +149,6 @@ def _sylvester_hadamard(x: torch.Tensor) -> torch.Tensor:
     return (x.double() @ hadamard * size**-0.5).to(x.dtype)
 
 
-class _CPURotaryTorch:
-    """Adapt the RoPE cache's explicit CUDA device constructor to this CPU fixture."""
-
-    def __getattr__(self, name):
-        return getattr(torch, name)
-
-    @staticmethod
-    def device(*args, **kwargs):
-        # The fixture returns "cpu" for direct allocations as well as the current-device index.
-        if args == ("cuda", "cpu") and not kwargs:
-            return torch.device("cpu")
-        return torch.device(*args, **kwargs)
-
-
 @pytest.fixture(scope="module")
 def pg_collection(tmp_path_factory):
     """Single-rank process groups plus the CPU stand-ins Megatron-Core needs on a CPU-only run."""
@@ -174,7 +164,7 @@ def pg_collection(tmp_path_factory):
             # RoPE tables and the DSA loss tracker are allocated on torch.cuda.current_device();
             # these tests run on CPU even when a GPU is present (torch's own callers still see the GPU).
             patch.setattr(torch.cuda, "current_device", cpu_current_device)
-            patch.setattr(rotary_pos_embedding, "torch", _CPURotaryTorch())
+            patch.setattr(rotary_pos_embedding, "torch", CPURotaryTorch())
             # Both the cache and its capture-lifetime registry query the active CUDA stream.
             # These tensors live on CPU and cannot be CUDA graph capture constants.
             patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
