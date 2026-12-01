@@ -19,6 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer import MegatronModule
 
 from megatron.bridge.engine.datum import AdamParams
@@ -101,9 +102,23 @@ def finalize_and_step(
 
 
 def zero_gradients(model: list[MegatronModule], optimizer: Any | None) -> None:
-    """Zero the DDP gradient buffers and the optimizer's gradient state (start of a new window)."""
+    """Zero the DDP gradient buffers and the optimizer's gradient state (start of a new window).
+
+    MXFP8 weights gathered during the forward pass (``reuse_grad_buf_for_mxfp8_param_ag`` with
+    ``overlap_param_gather``) use the gradient buffer for that gather, so the optimizer's weights are
+    copied into the emptied buffer here, as Megatron's training loop does after zeroing. The next
+    forward pass gathers them.
+    """
     for chunk in model:
         if hasattr(chunk, "zero_grad_buffer"):
             chunk.zero_grad_buffer()
     if optimizer is not None:
         optimizer.zero_grad()
+        for child in getattr(optimizer, "chained_optimizers", [optimizer]):
+            if (
+                isinstance(child, DistributedOptimizer)
+                and not child.is_stub_optimizer  # a rank whose parameters are all frozen has no weights to copy
+                and child.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+                and child.ddp_config.overlap_param_gather
+            ):
+                child._copy_main_params_to_param_buffer()

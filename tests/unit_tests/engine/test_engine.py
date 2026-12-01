@@ -2,6 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.distributed import DistributedDataParallel
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker, get_moe_metrics_tracker
 from megatron.core.transformer.moe.router_replay import RouterReplay
 
@@ -9,7 +11,13 @@ from megatron.bridge.engine import AdamParams, Datum, ForwardBackwardOutput, Tra
 from megatron.bridge.engine.accumulation import AccumulationWindow
 from megatron.bridge.engine.batching import MicrobatchMapping, SequenceMapping, local_sample_count
 from megatron.bridge.engine.datum import NormalizationPolicy, PreparedMicrobatch
-from megatron.bridge.engine.engine import Topology, _build_frozen_model, _SharedRuntime
+from megatron.bridge.engine.engine import (
+    Topology,
+    _build_frozen_model,
+    _release_ddp_autograd_refs,
+    _SharedRuntime,
+)
+from megatron.bridge.engine.optim import zero_gradients
 from megatron.bridge.engine.recipes import check_supported, data_parallel_size
 from megatron.bridge.engine.router_replay import RouterReplayState
 
@@ -334,8 +342,8 @@ def test_forward_backward_runs_pipeline_and_opens_window(monkeypatch):
     )
     monkeypatch.setattr(
         "megatron.bridge.engine.engine.run_forward_backward",
-        lambda model, mbs, loss_method, pg_collection, mrope, mtp_target_scope, output_head, router_replay: (
-            calls.append(("run", mrope))
+        lambda model, mbs, loss_method, **kwargs: (
+            calls.append(("run", kwargs["mrope"]))
             or (
                 torch.tensor(6.0),
                 torch.tensor(3),
@@ -401,9 +409,7 @@ def test_unknown_sample_count_under_sample_mean_discards_the_window(monkeypatch)
     ran = []
     monkeypatch.setattr(
         "megatron.bridge.engine.engine.run_forward_backward",
-        lambda model, mbs, loss_method, pg_collection, mrope, mtp_target_scope, output_head, router_replay: (
-            ran.append(1) or (torch.tensor(6.0), torch.tensor(3), {})
-        ),
+        lambda model, mbs, loss_method, **kwargs: ran.append(1) or (torch.tensor(6.0), torch.tensor(3), {}),
     )
     engine.normalization = NormalizationPolicy.SAMPLE_MEAN
     with pytest.raises(ValueError, match="needs num_samples"):
@@ -592,8 +598,8 @@ def test_value_head_engine_defaults_to_value_loss_and_rejects_export(monkeypatch
     seen = []
     monkeypatch.setattr(
         "megatron.bridge.engine.engine.run_forward_backward",
-        lambda model, mbs, loss_method, pg_collection, mrope, mtp_target_scope, output_head, router_replay: (
-            seen.append((loss_method.__func__, output_head)) or (torch.tensor(1.0), torch.tensor(2), {})
+        lambda model, mbs, loss_method, **kwargs: (
+            seen.append((loss_method.__func__, kwargs["output_head"])) or (torch.tensor(1.0), torch.tensor(2), {})
         ),
     )
     engine.forward_backward(_datums())
@@ -659,12 +665,114 @@ def test_offloaded_engine_rejects_compute_and_state_calls(monkeypatch):
 
 def test_cpu_rejects_unsupported_modes_before_moving(monkeypatch):
     engine = _unbuilt_engine()
-    engine._recipe = SimpleNamespace(ddp=SimpleNamespace(overlap_param_gather=True), optimizer=SimpleNamespace())
+    engine._recipe = SimpleNamespace(ddp=SimpleNamespace(nccl_ub=True), optimizer=SimpleNamespace())
     engine._optimizer = None
     monkeypatch.setattr("megatron.bridge.engine.engine.offload_to_cpu", lambda *a, **k: pytest.fail("moved"))
-    with pytest.raises(NotImplementedError, match="overlap_param_gather"):
+    with pytest.raises(NotImplementedError, match="nccl_ub"):
         engine.cpu()
     assert engine.device == "cuda"
+
+
+def test_overlapped_param_gathers_finish_before_weights_are_read_or_moved(monkeypatch):
+    events = []
+    overlapped, plain = (DistributedDataParallel.__new__(DistributedDataParallel) for _ in range(2))
+    overlapped.use_forward_hook, plain.use_forward_hook = True, False
+    overlapped.start_param_sync = lambda force_sync: events.append(("gather", force_sync))
+    plain.start_param_sync = lambda force_sync: pytest.fail("this chunk does not overlap its gathers")
+    engine = _unbuilt_engine()
+    engine._recipe = SimpleNamespace(ddp=SimpleNamespace(), optimizer=SimpleNamespace())
+    engine._model = [overlapped, plain]
+    engine._optimizer = SimpleNamespace(prepare_model_params_for_param_sync=lambda: events.append("prepare"))
+    engine._window = AccumulationWindow()
+    engine._pending_save = None
+    engine._host_state = None
+    engine._step = 0
+    engine._peft = None
+    engine._async_checkpoint_state = None
+    engine._export_state = object()
+    engine._runtime.pg_collection = None
+    target = "megatron.bridge.engine.engine."
+    monkeypatch.setattr(target + "save_engine_state", lambda *a, **k: events.append("save") or SimpleNamespace())
+    monkeypatch.setattr(target + "load_engine_state", lambda *a, **k: events.append("load") or (0, None))
+    monkeypatch.setattr(target + "export_hf_weights", lambda *a, **k: events.append("export"))
+    monkeypatch.setattr(target + "offload_to_cpu", lambda *a, **k: events.append("cpu") or 0)
+    engine.save_state("/a")
+    engine.load_state("/a")
+    engine.export(path="/a")
+    engine.cpu()
+    gather = ["prepare", ("gather", True)]
+    assert events == gather + ["save"] + gather + ["load"] + gather + ["export"] + gather + ["cpu"]
+
+
+def test_forward_backward_tells_the_schedule_which_call_starts_an_update(monkeypatch):
+    engine = _unbuilt_engine()
+    engine._recipe = SimpleNamespace(
+        model=SimpleNamespace(mtp_num_layers=0),
+        ddp=SimpleNamespace(overlap_grad_reduce=False),
+        mtp_target_scope="primary",
+    )
+    engine._runtime.pg_collection = SimpleNamespace(dp_cp=None, dp=None)
+    engine._model = []
+    engine._window = AccumulationWindow()
+    engine.preprocess = lambda data, training: [_prepared(mapping=object())]
+    engine.check_microbatches = lambda microbatches: None
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: None)
+    first_calls = []
+    monkeypatch.setattr(
+        "megatron.bridge.engine.engine.run_forward_backward",
+        lambda model, mbs, loss_method, **kwargs: (
+            first_calls.append(kwargs["first_call_of_update"]) or (torch.tensor(6.0), torch.tensor(3), {})
+        ),
+    )
+    engine.forward_backward(_datums())
+    engine.forward_backward(_datums())
+    assert first_calls == [True, False]
+
+
+def test_zero_gradients_stages_the_weights_after_zeroing():
+    events = []
+    chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("zero buffer"))
+    optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
+    optimizer.is_stub_optimizer = False
+    optimizer.ddp_config = SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True)
+    optimizer.zero_grad = lambda: events.append("zero grad")
+    optimizer._copy_main_params_to_param_buffer = lambda: events.append("stage")
+    zero_gradients([chunk], optimizer)
+    assert events == ["zero buffer", "zero grad", "stage"]
+
+
+def test_zero_gradients_skips_a_stub_optimizer():
+    # A rank whose parameters are all frozen gets a stub optimizer, which has no weights to copy.
+    events = []
+    chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("zero buffer"))
+    optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
+    optimizer.is_stub_optimizer = True
+    optimizer.zero_grad = lambda: events.append("zero grad")
+    zero_gradients([chunk], optimizer)
+    assert events == ["zero buffer", "zero grad"]
+
+
+def test_export_rejects_an_open_window_when_mxfp8_gathers_share_the_gradient_buffer():
+    engine = _unbuilt_engine()
+    engine._recipe = SimpleNamespace(
+        ddp=SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True)
+    )
+    engine._peft = None
+    engine._export_state = object()
+    engine._window = AccumulationWindow()
+    engine._window.add(num_loss_tokens=10, num_samples=1, loss_sum=1.0)
+    with pytest.raises(NotImplementedError, match="open accumulation window"):
+        engine.export(path="/a")
+
+
+def test_release_removes_forward_hooks_of_modules_no_longer_in_the_model():
+    # Switching LoRA adapters off and on rebuilds ModuleList containers; the old ones still hold a hook.
+    removed = []
+    chunk = DistributedDataParallel.__new__(DistributedDataParallel)
+    chunk.remove_forward_pre_hook_handles = {object(): SimpleNamespace(remove=lambda: removed.append(1))}
+    chunk.grad_accs = [object()]
+    _release_ddp_autograd_refs(chunk)
+    assert removed == [1] and not chunk.remove_forward_pre_hook_handles and not chunk.grad_accs
 
 
 def test_shared_runtime_tracks_attached_engines():

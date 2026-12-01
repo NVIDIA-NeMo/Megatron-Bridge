@@ -476,6 +476,11 @@ class TrainingEngine:
                 peft_enabled=peft is not None,
             )
             self._finalize_model_grads_func = model_config.finalize_model_grads_func
+            if getattr(recipe.ddp, "fp8_param_gather", False) or getattr(recipe.ddp, "fp4_param_gather", False):
+                # Bridge's loader does this when it loads optimizer state, but not for pretrained weights.
+                # With overlap_param_gather the first forward pass gathers the weights, so they are
+                # gathered from the optimizer here once.
+                self._optimizer.quantize_and_sync_model_params_from_main_params()
         runtime.attach(self)
 
     # ---- compute ------------------------------------------------------------------------------
@@ -576,6 +581,7 @@ class TrainingEngine:
             mtp_target_scope=self._recipe.mtp_target_scope,
             output_head=self._output_head,
             router_replay=self._router_replay,
+            first_call_of_update=not self._window.is_open,
         )
         if self._runtime.topology.pp == 1:
             fwd_bwd_output = self.postprocess_forward_backward(microbatches, loss_sum, num_loss_tokens, metrics)
@@ -941,6 +947,7 @@ class TrainingEngine:
         # not part of it, so a resumed engine redoes the interrupted update's forward_backward calls.
         self._require_closed_window("save_state")
         self._wait_pending_save()
+        self._finish_param_gather()
         handle = save_engine_state(
             self._recipe,
             self._model,
@@ -971,6 +978,8 @@ class TrainingEngine:
         self._require_resident("load_state")
         self._require_closed_window("load_state")
         self._wait_pending_save()
+        # A gather still in flight would overwrite the loaded weights.
+        self._finish_param_gather()
         step, user_state = load_engine_state(self._recipe, self._model, self._optimizer, path=path, peft=self._peft)
         self._step = step
         return user_state
@@ -993,6 +1002,19 @@ class TrainingEngine:
         if self._pending_save is not None:
             self._pending_save.wait()
             self._pending_save = None
+
+    def _finish_param_gather(self) -> None:
+        """Bring every rank's weights up to date before they are read or moved without a forward pass.
+
+        With ``ddp.overlap_param_gather`` an optimizer step leaves each rank with only its own shard of
+        the new weights; the all-gathers that complete them otherwise run during the next forward pass.
+        """
+        overlapped = [c for c in self._model if isinstance(c, DistributedDataParallel) and c.use_forward_hook]
+        if overlapped:
+            self._optimizer.prepare_model_params_for_param_sync()
+            with torch.no_grad():
+                for chunk in overlapped:
+                    chunk.start_param_sync(force_sync=True)
 
     def export(
         self,
@@ -1035,6 +1057,18 @@ class TrainingEngine:
             raise ValueError("base_model_name_or_path only applies to export(adapter_only=True, path=...).")
         if self._export_state is None:
             self._export_state = make_export_state(self._recipe)
+        if (
+            self._window.is_open
+            and getattr(self._recipe.ddp, "reuse_grad_buf_for_mxfp8_param_ag", False)
+            and getattr(self._recipe.ddp, "overlap_param_gather", False)
+        ):
+            # TODO(mxfp8): finishing the gathers zeroes the buffer they share with the window's gradients.
+            raise NotImplementedError(
+                "export during an open accumulation window is not supported with "
+                "reuse_grad_buf_for_mxfp8_param_ag=True and overlap_param_gather=True: call optim_step or "
+                "zero_grad first."
+            )
+        self._finish_param_gather()
         if adapter_only:
             return export_hf_adapter(
                 self._export_state,
@@ -1072,6 +1106,7 @@ class TrainingEngine:
         if self._resident:
             check_movable(self._recipe, self._optimizer)
             self._wait_pending_save()
+            self._finish_param_gather()
             self._offloaded_bytes = offload_to_cpu(
                 self._model, self._optimizer, self._host_state, keep_gradients=self._window.is_open
             )
@@ -1229,8 +1264,11 @@ def _release_ddp_autograd_refs(chunk: MegatronModule) -> None:
     """
     if not isinstance(chunk, DistributedDataParallel):
         return
-    if chunk.use_forward_hook and chunk.remove_forward_pre_hook_handles:
-        chunk.disable_forward_pre_hook(param_sync=False)
+    # Not disable_forward_pre_hook: it expects a handle for every current submodule, and switching LoRA
+    # adapters off and on rebuilds the ModuleList containers, which then have none.
+    for handle in chunk.remove_forward_pre_hook_handles.values():
+        handle.remove()
+    chunk.remove_forward_pre_hook_handles.clear()
     chunk.grad_accs.clear()
 
 

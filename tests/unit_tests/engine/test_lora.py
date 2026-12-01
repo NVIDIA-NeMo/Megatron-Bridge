@@ -23,6 +23,7 @@ import yaml
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker
 
 from megatron.bridge.engine import LoraConfig, TrainingEngine
+from megatron.bridge.engine.accumulation import AccumulationWindow
 from megatron.bridge.engine.checkpoint import _checkpoint_state, load_engine_state, save_engine_state
 from megatron.bridge.engine.engine import Topology
 from megatron.bridge.engine.export import ExportState, export_hf_adapter
@@ -281,13 +282,16 @@ def test_lora_engine_appends_its_hooks_last_and_hands_the_lora_to_build(monkeypa
     assert built["checkpoint_path"] == "/base" and built["runtime"] == "runtime"
 
 
-def _build_engine(monkeypatch, *, peft, checkpoint_path="/base"):
+def _build_engine(monkeypatch, *, peft, checkpoint_path="/base", fp8_param_gather=False):
     """Run TrainingEngine._build with every Megatron-touching collaborator replaced; return (engine, calls)."""
-    calls = {"registered": [], "loads": [], "config_funcs": []}
+    calls = {"registered": [], "loads": [], "config_funcs": [], "weight_syncs": 0}
     prefix = "megatron.bridge.engine.engine."
     monkeypatch.setattr(prefix + "_register_pre_wrap_hook", lambda model_cfg, hook: calls["registered"].append(hook))
     monkeypatch.setattr(prefix + "_build_distributed_model", lambda recipe, pg_collection: ["chunk"])
-    monkeypatch.setattr(prefix + "get_megatron_optimizer", lambda **kwargs: "optimizer")
+    calls["optimizer"] = SimpleNamespace(
+        quantize_and_sync_model_params_from_main_params=lambda: calls.update(weight_syncs=calls["weight_syncs"] + 1)
+    )
+    monkeypatch.setattr(prefix + "get_megatron_optimizer", lambda **kwargs: calls["optimizer"])
     monkeypatch.setattr(prefix + "get_standard_config_overrides", lambda config: None)
     monkeypatch.setattr(prefix + "load_pretrained_weights", lambda *args: calls["loads"].append(args[1:]))
     monkeypatch.setattr(prefix + "get_model_config", lambda chunk: SimpleNamespace(finalize_model_grads_func="fin"))
@@ -301,7 +305,7 @@ def _build_engine(monkeypatch, *, peft, checkpoint_path="/base"):
     recipe = SimpleNamespace(
         model=SimpleNamespace(sequence_parallel=False),
         optimizer=SimpleNamespace(),
-        ddp=SimpleNamespace(),
+        ddp=SimpleNamespace(fp8_param_gather=fp8_param_gather),
         dist=SimpleNamespace(align_grad_reduce=True, use_gloo_process_groups=False, use_decentralized_pg=False),
     )
     runtime = SimpleNamespace(
@@ -332,9 +336,16 @@ def test_build_with_lora_leaves_the_load_to_the_hooks_and_installs_the_expert_ad
 
 def test_build_without_lora_loads_after_the_build_as_before(monkeypatch):
     engine, calls = _build_engine(monkeypatch, peft=None)
-    assert calls["loads"] == [(["chunk"], "optimizer", "/base")]
+    assert calls["loads"] == [(["chunk"], calls["optimizer"], "/base")]
+    assert calls["weight_syncs"] == 0
     assert [kwargs["peft_enabled"] for kwargs in calls["config_funcs"]] == [False]
     assert engine._peft is None
+
+
+def test_build_gathers_quantized_weights_from_the_optimizer_once(monkeypatch):
+    # The pretrained load leaves this to the caller; the first forward pass may otherwise gather them.
+    _, calls = _build_engine(monkeypatch, peft=None, fp8_param_gather=True)
+    assert calls["weight_syncs"] == 1
 
 
 # ---- disable_adapters ---------------------------------------------------------------------------
@@ -524,8 +535,6 @@ def test_load_after_a_newer_save_to_the_same_root_takes_the_newer_step(checkpoin
 
 
 def test_engine_save_and_load_pass_their_lora(monkeypatch):
-    from megatron.bridge.engine.accumulation import AccumulationWindow
-
     engine = TrainingEngine.__new__(TrainingEngine)
     engine._closed = False
     engine._resident = True
@@ -605,6 +614,7 @@ def test_engine_export_adapter_only_needs_lora_and_an_explicit_base_model(monkey
     engine._model = []
     engine._export_state = None
     engine._peft = None
+    engine._window = AccumulationWindow()
     with pytest.raises(ValueError, match="adapter_only=True needs an engine built with lora"):
         engine.export(path="/out", adapter_only=True, base_model_name_or_path="hf/base")
     bridge = _AdapterBridge()
