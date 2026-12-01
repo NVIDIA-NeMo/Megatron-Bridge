@@ -17,7 +17,7 @@ Run the following from a shared workspace visible on all nodes. `BRIDGE` is the 
 ```bash
 export WORK=$PWD
 git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
-git -C Megatron-Bridge fetch origin refs/pull/7000/head
+git -C Megatron-Bridge fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C Megatron-Bridge checkout --detach aeec72b844cbb8b951300b738cea6ab4fddb59c5
 git clone https://github.com/NVIDIA/Megatron-LM.git
 git -C Megatron-LM fetch origin refs/pull/9506/head
@@ -251,7 +251,7 @@ At 1,048,576 tokens, CP64 and EP64 use the same 64 GB300s in one NVLink domain. 
 Complete steps 1–3 for the environment, converted checkpoint and `source-12.jsonl`. Then select the following paired revisions of [Bridge #7000](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000) and [Megatron-Core #9506](https://github.com/NVIDIA/Megatron-LM/pull/9506) on the shared workspace. The original 256K instructions above pin earlier revisions. The 1M run reuses the same model configuration, weights and CUDA head library.
 
 ```bash
-git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" checkout --detach 8bb9cf400372b8eb38ba9b656a8e5215a6f8d492
 git -C "$MCORE" fetch origin refs/pull/9506/head
 git -C "$MCORE" checkout --detach 8882c2a3ee0d76a2a67af23affba89e43c29abf6
@@ -328,7 +328,7 @@ This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP
 ```bash
 git -C "$MCORE" fetch origin refs/pull/9506/head
 git -C "$MCORE" checkout --detach f60f7f8c2a6c7041520c0922c2e411186e539cde
-git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" checkout --detach 4888dd5df5019fcc63e562d68b8f0620d776ec57
 export EX="$BRIDGE/examples/models/ernie55"
 export PYTHONPATH="$MCORE:$BRIDGE/src:${PYTHONPATH:-}"
@@ -562,7 +562,7 @@ The accuracy run uses the original Base weights, real router choices, one MTP la
 **1. Fetch both source revisions.** Run this once in the shared workspace. The Bridge revision includes the native source patch, both head recorders, the comparator and the reference-arithmetic switches.
 
 ```bash
-git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" worktree add --detach "$WORK/Bridge-accuracy" b336a6e6b48e15b5669b070fea1f57082b71fd68
 git -C "$MCORE" fetch origin refs/pull/9506/head
 git -C "$MCORE" worktree add --detach "$WORK/MCore-accuracy" 6ce5dfe9c8c9988972f4a5123e1e6a6c51231636

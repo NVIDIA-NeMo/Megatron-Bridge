@@ -51,7 +51,7 @@ Follow steps 1–3 and section 6c steps 1–2 of the [256K benchmark](README-256
 
 ```bash
 unset OPT_FIXTURE PARITY_MODE
-git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" checkout --detach 54a9641a46af01040bd9a80c797b24d53f88b555
 export EX=$BRIDGE/examples/models/ernie55
 export OPT=$WORK/ernie55-optimizer-check
@@ -224,7 +224,7 @@ All three parameter updates exceeded at least one fixed gate. Comparing the Brid
 This second Bridge run groups two recomputed symbols and enables the original contiguous CP owners for BF16 router-bias accounting, contiguous query/key owners for D attention backward, and the strict MTP head backward. It retains the same eight-document row, weights, optimizer and schedule. Reuse the Swift capture from above. On each Bridge node, keep the training environment and shell function from **Run Bridge**, then select the following source revisions and output path.
 
 ```bash
-git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" checkout --detach c5ac3c22b772db7c433fe42614d60295b0a811b8
 git -C "$MCORE" fetch origin refs/pull/9506/head
 git -C "$MCORE" checkout --detach 3ba272c0e128d6e0b5147142363710fcbcaa2671
@@ -286,7 +286,7 @@ The packed loss masks isolate a small subset of this gradient by branch. At the 
 Run the same natural eight-document G2 optimizer comparison with one additional option. Keep the reference capture, weights and training environment used above. On each Bridge node, run:
 
 ```bash
-git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" checkout --detach 25be9c87f028af2cef2e2a430aba43cc5401635a
 git -C "$MCORE" checkout --detach 3ba272c0e128d6e0b5147142363710fcbcaa2671
 export NCCL_ALGO=Ring
@@ -355,7 +355,7 @@ The optional `--next-heads` flag records the two optimizer updates above, then c
 1. Use the software and checkpoint from **Prepare the inputs and public scripts**. Fetch the recorder and matching MCore from the two PRs. Perform this checkout once in your shared worktrees, before launching either job. Keep the original Swift MCore on the Python path of the Swift job.
 
    ```bash
-   git -C "$BRIDGE" fetch origin refs/pull/7000/head
+   git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
    git -C "$BRIDGE" checkout --detach 2d88bee4a96060994fb4aaaf0d43857d1de8635a
    git -C "$MCORE" fetch origin refs/pull/9506/head
    git -C "$MCORE" checkout --detach 3ba272c0e128d6e0b5147142363710fcbcaa2671
