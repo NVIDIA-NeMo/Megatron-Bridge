@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Packed NVFP4 grouped expert linears: storage, grouped GEMM parity, checkpoint sharding and LoRA wrapping."""
+"""Packed NVFP4 grouped expert linears: storage, grouped GEMM parity, checkpoint sharding, LoRA wrapping and the
+contract a training run must meet to use them."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +32,8 @@ from megatron.bridge.models.common.nvfp4_grouped_linear import (
     NVFP4RowParallelGroupedLinear,
     has_packed_experts,
     nvfp4_grouped_mlp_submodules,
+    packed_expert_replicas,
+    validate_packed_expert_config,
 )
 from megatron.bridge.models.conversion.quantization_utils import NVFP4_BLOCK_SIZE, dequantize_nvfp4, quantize_nvfp4
 from megatron.bridge.models.transformer_config import TransformerConfig
@@ -393,3 +397,131 @@ def test_lora_wraps_packed_experts_with_per_expert_adapters(params_dtype):
     torch.testing.assert_close(out, base_out + adapter_out)
     out.float().sum().backward()
     assert wrapped_fc1.adapter.linear_in.weight.grad is not None
+
+
+# ---------------------------------------------------------------------------
+# The run contract: ConfigContainer hands validate_packed_expert_config the facts of the run.
+# ---------------------------------------------------------------------------
+
+
+def _transformer(**overrides) -> SimpleNamespace:
+    """The transformer-config fields the contract reads, as a Beam config with packed experts sets them."""
+    fields = dict(
+        expert_weight_format="nvfp4",
+        expert_tensor_parallel_size=1,
+        expert_model_parallel_size=8,
+        pipeline_model_parallel_size=1,
+        tensor_model_parallel_size=1,
+        context_parallel_size=1,
+        fp8=None,
+        fp4=None,
+        bf16=True,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def _export(tmp_path, name="export", **kwargs) -> str:
+    from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
+
+    directory = tmp_path / name
+    if not directory.exists():
+        write_nvfp4_export(directory, **kwargs)
+    return str(directory)
+
+
+def _validate(tmp_path, config=None, **run):
+    """Check the v1 contract (a PEFT run with plain DDP on 8 ranks from the export) with the given overrides."""
+    facts = dict(has_peft=True, use_megatron_fsdp=False, use_torch_fsdp2=False, world_size=8)
+    facts.update(run)
+    facts.setdefault("pretrained_checkpoint", _export(tmp_path))
+    validate_packed_expert_config(config or _transformer(), **facts)
+
+
+def test_validate_packed_expert_config_accepts_the_contract(tmp_path):
+    warnings_seen: list[str] = []
+    _validate(tmp_path, warn=warnings_seen.append)
+    assert warnings_seen == []
+
+
+def test_validate_packed_expert_config_leaves_bf16_experts_unconstrained(tmp_path):
+    bf16_dir = _export(tmp_path, "bf16", quant_algo=None, expert_dtype=torch.bfloat16)
+    configs = (
+        _transformer(expert_weight_format="bf16"),
+        _transformer(expert_weight_format="bf16", expert_tensor_parallel_size=2, fp8="hybrid", bf16=False),
+    )
+    for pretrained in (bf16_dir, None):
+        for config in configs:
+            _validate(tmp_path, config, has_peft=False, use_megatron_fsdp=True, pretrained_checkpoint=pretrained)
+    # A config without the field keeps its experts in bf16.
+    config = _transformer()
+    del config.expert_weight_format
+    _validate(tmp_path, config, has_peft=False, pretrained_checkpoint=None)
+
+
+def test_validate_packed_expert_config_refuses_an_nvfp4_export_for_bf16_experts(tmp_path):
+    """The bf16 control arm cannot run against the NVFP4 export (no dequantize-on-load)."""
+    with pytest.raises(ValueError, match="is an NVFP4 export"):
+        _validate(tmp_path, _transformer(expert_weight_format="bf16"), has_peft=False)
+
+
+@pytest.mark.parametrize(
+    "config,run,match",
+    [
+        ({}, {"has_peft": False}, "requires a PEFT config"),
+        ({}, {"use_megatron_fsdp": True}, "plain DDP"),
+        ({}, {"use_torch_fsdp2": True}, "plain DDP"),
+        ({"expert_tensor_parallel_size": 2}, {}, "expert_tensor_parallel_size=1"),
+        ({"fp8": "hybrid"}, {}, "fp8/fp4"),
+        ({"fp4": "e2m1"}, {}, "fp8/fp4"),
+        ({"bf16": False}, {}, "bf16"),
+        ({}, {"pretrained_checkpoint": None}, "HuggingFace directory"),
+    ],
+)
+def test_validate_packed_expert_config_rejections(tmp_path, config, run, match):
+    with pytest.raises(ValueError, match=match):
+        _validate(tmp_path, _transformer(**config), **run)
+
+
+def test_validate_packed_expert_config_needs_the_nvfp4_export_as_base(tmp_path):
+    """Only the experts-only NVFP4 export loads into the packed parameters: no bf16 or Megatron-native base."""
+    bf16_dir = _export(tmp_path, "bf16", quant_algo=None, expert_dtype=torch.bfloat16)
+    megatron_dir = tmp_path / "iter_0000010"
+    megatron_dir.mkdir()
+    for pretrained in (bf16_dir, str(megatron_dir), str(tmp_path / "missing"), "org/model"):
+        with pytest.raises(ValueError, match="HuggingFace directory of that export"):
+            _validate(tmp_path, pretrained_checkpoint=pretrained)
+    # The quantization metadata may sit in config.json instead of hf_quant_config.json.
+    _validate(tmp_path, pretrained_checkpoint=_export(tmp_path, "config_json", config_json_quant=True))
+
+
+def test_replica_warning_follows_the_expert_grid(tmp_path):
+    """Replicas come from the expert grid (ETP x EP x PP), not from the dense data-parallel size."""
+    warnings_seen: list[str] = []
+
+    def check(world_size, **layout):
+        warnings_seen.clear()
+        _validate(tmp_path, _transformer(**layout), world_size=world_size, warn=warnings_seen.append)
+        return warnings_seen
+
+    # 16 ranks, TP2, EP8, ETP1, PP1: the dense DP size equals EP, yet every expert has two replicas.
+    assert packed_expert_replicas(_transformer(tensor_model_parallel_size=2), 16) == 2
+    assert len(check(16, tensor_model_parallel_size=2, expert_model_parallel_size=8)) == 1
+    assert "replicated on 2 expert-data-parallel ranks" in warnings_seen[0]
+    assert "expert_model_parallel_size=8" in warnings_seen[0]
+    # EP spanning the ranks of each pipeline stage: no replica.
+    assert check(8, expert_model_parallel_size=8) == []
+    assert check(32, expert_model_parallel_size=32) == []
+    assert check(32, expert_model_parallel_size=16, pipeline_model_parallel_size=2) == []
+    # Pipeline stages count once: 32 ranks, EP8, PP2 leave two replicas.
+    assert packed_expert_replicas(_transformer(pipeline_model_parallel_size=2), 32) == 2
+    assert "replicated on 2" in check(32, expert_model_parallel_size=8, pipeline_model_parallel_size=2)[0]
+    # A world size the expert grid does not divide is left to Megatron-Core's own check.
+    assert packed_expert_replicas(_transformer(), 12) == 0
+    assert check(12, expert_model_parallel_size=8) == []
+
+
+def test_replica_warning_defaults_to_the_module_logger(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger="megatron.bridge.models.common.nvfp4_grouped_linear"):
+        _validate(tmp_path, world_size=16)
+    assert any("replicated on 2 expert-data-parallel ranks" in record.getMessage() for record in caplog.records)

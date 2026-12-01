@@ -42,7 +42,6 @@ from megatron.bridge.models.common.nvfp4_grouped_linear import (
 from megatron.bridge.models.conversion.model_bridge import _megatron_local_name_to_global
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping
 from megatron.bridge.peft.dora import DoRA
-from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 from tests.unit_tests.models.beam.test_beam_bridge import BEAM_CFG
 from tests.unit_tests.models.common.test_nvfp4_grouped_linear import single_rank_parallel_state  # noqa: F401
@@ -655,115 +654,42 @@ class TestImportValidation:
 
 
 class TestTrainingConfig:
+    """``ConfigContainer.validate`` hands the run to ``validate_packed_expert_config`` and refuses DoRA itself."""
+
     @staticmethod
-    def _cfg(tmp_path, **overrides):
-        from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
-
-        hf_dir = tmp_path / "export"
-        if not hf_dir.exists():
-            write_nvfp4_export(hf_dir)
-        transformer = SimpleNamespace(
-            expert_weight_format="nvfp4",
-            expert_tensor_parallel_size=1,
-            fp8=None,
-            fp4=None,
-            bf16=True,
-            tensor_model_parallel_size=1,
-            pipeline_model_parallel_size=1,
-            context_parallel_size=1,
-            expert_model_parallel_size=8,
-        )
-        cfg = SimpleNamespace(
-            model=SimpleNamespace(transformer=transformer),
-            peft=object(),
-            ddp=SimpleNamespace(use_megatron_fsdp=False),
-            dist=SimpleNamespace(use_torch_fsdp2=False),
-            checkpoint=SimpleNamespace(pretrained_checkpoint=str(hf_dir)),
-        )
-        for key, value in overrides.items():
-            owner, _, name = key.rpartition(".")
-            setattr(eval(f"cfg.{owner}") if owner else cfg, name, value)
-        return cfg
-
-    def test_accepts_the_v1_contract(self, tmp_path):
-        ConfigContainer._validate_packed_expert_config(self._cfg(tmp_path))
-
-    def test_bf16_experts_are_unconstrained(self, tmp_path):
-        from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
-
-        bf16_dir = tmp_path / "bf16"
-        write_nvfp4_export(bf16_dir, quant_algo=None, expert_dtype=torch.bfloat16)
-        for pretrained in (str(bf16_dir), None):
-            cfg = self._cfg(
-                tmp_path,
-                **{
-                    "model.transformer.expert_weight_format": "bf16",
-                    "peft": None,
-                    "checkpoint.pretrained_checkpoint": pretrained,
-                },
-            )
-            ConfigContainer._validate_packed_expert_config(cfg)
-        # Models without the Beam field are untouched.
-        del cfg.model.transformer.expert_weight_format
-        ConfigContainer._validate_packed_expert_config(cfg)
-
-    def test_bf16_experts_refuse_an_nvfp4_export(self, tmp_path):
-        """The bf16 control arm cannot run against the NVFP4 export (no dequantize-on-load)."""
-        cfg = self._cfg(tmp_path, **{"model.transformer.expert_weight_format": "bf16", "peft": None})
-        with pytest.raises(ValueError, match="is an NVFP4 export"):
-            ConfigContainer._validate_packed_expert_config(cfg)
-
-    @pytest.mark.parametrize(
-        "override,match",
-        [
-            ({"peft": None}, "requires a PEFT config"),
-            ({"peft": DoRA()}, "does not support DoRA"),
-            ({"ddp.use_megatron_fsdp": True}, "plain DDP"),
-            ({"dist.use_torch_fsdp2": True}, "plain DDP"),
-            ({"model.transformer.expert_tensor_parallel_size": 2}, "expert_tensor_parallel_size=1"),
-            ({"model.transformer.fp8": "hybrid"}, "fp8/fp4"),
-            ({"model.transformer.bf16": False}, "bf16"),
-            ({"checkpoint.pretrained_checkpoint": None}, "HuggingFace directory"),
-        ],
-    )
-    def test_rejections(self, tmp_path, override, match):
-        with pytest.raises(ValueError, match=match):
-            ConfigContainer._validate_packed_expert_config(self._cfg(tmp_path, **override))
-
-    def test_replica_warning_follows_the_expert_grid(self, tmp_path, monkeypatch):
-        """Replicas come from the expert grid (ETP x EP x PP), not from the dense data-parallel size."""
+    def _recipe(tmp_path, monkeypatch, world_size=8):
+        """The one-node NVFP4 recipe on a synthetic export, at the world size of its layout."""
+        import megatron.bridge.recipes.beam.h200.beam as beam_recipes
         import megatron.bridge.training.config as config_module
+        from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
+        from tests.unit_tests.recipes.test_beam_recipes import _BeamAutoBridge
 
-        warnings_seen: list[str] = []
-        monkeypatch.setattr(config_module, "warn_rank_0", warnings_seen.append)
+        export = tmp_path / "export"
+        if not export.exists():
+            write_nvfp4_export(export)
+        monkeypatch.setattr(beam_recipes, "AutoBridge", _BeamAutoBridge)
+        monkeypatch.setattr(config_module, "get_world_size_safe", lambda: world_size)
+        return beam_recipes.beam_peft_8gpu_h200_nvfp4_config(hf_path=str(export))
 
-        def check(world_size, **layout):
-            warnings_seen.clear()
-            monkeypatch.setattr(config_module, "get_world_size_safe", lambda: world_size)
-            overrides = {f"model.transformer.{name}": value for name, value in layout.items()}
-            ConfigContainer._validate_packed_expert_config(self._cfg(tmp_path, **overrides))
-            return warnings_seen
+    def test_validate_enforces_the_packed_expert_contract(self, tmp_path, monkeypatch):
+        cfg = self._recipe(tmp_path, monkeypatch)
+        assert cfg.model.transformer.expert_weight_format == "nvfp4"
+        cfg.validate()
+        cfg = self._recipe(tmp_path, monkeypatch)
+        cfg.peft = None
+        with pytest.raises(ValueError, match="requires a PEFT config"):
+            cfg.validate()
+        cfg = self._recipe(tmp_path, monkeypatch)
+        cfg.dist.use_torch_fsdp2 = True
+        with pytest.raises(ValueError, match="plain DDP"):
+            cfg.validate()
 
-        # 16 ranks, TP2, EP8, ETP1, PP1: the dense DP size equals EP, yet every expert has two replicas.
-        assert len(check(16, tensor_model_parallel_size=2, expert_model_parallel_size=8)) == 1
-        assert "replicated on 2 expert-data-parallel ranks" in warnings_seen[0]
-        assert "expert_model_parallel_size=8" in warnings_seen[0]
-        # EP spanning the ranks of each pipeline stage: no replica.
-        assert check(8, expert_model_parallel_size=8) == []
-        assert check(32, expert_model_parallel_size=32) == []
-        assert check(32, expert_model_parallel_size=16, pipeline_model_parallel_size=2) == []
-        # Pipeline stages count once: 32 ranks, EP8, PP2 leave two replicas.
-        assert "replicated on 2" in check(32, expert_model_parallel_size=8, pipeline_model_parallel_size=2)[0]
-        # A world size the expert grid does not divide is left to Megatron-Core's own check.
-        assert check(12, expert_model_parallel_size=8) == []
-
-    def test_megatron_checkpoint_as_base_is_rejected(self, tmp_path):
-        megatron_dir = tmp_path / "iter_0000010"
-        megatron_dir.mkdir()
-        with pytest.raises(ValueError, match="HuggingFace directory"):
-            ConfigContainer._validate_packed_expert_config(
-                self._cfg(tmp_path, **{"checkpoint.pretrained_checkpoint": str(megatron_dir)})
-            )
+    def test_validate_refuses_dora_before_the_base_load(self, tmp_path, monkeypatch):
+        """DoRA.transform refuses packed experts too, but only after the base checkpoint has been loaded."""
+        cfg = self._recipe(tmp_path, monkeypatch)
+        cfg.peft = DoRA(dim=4, alpha=8)
+        with pytest.raises(ValueError, match="does not support DoRA"):
+            cfg.validate()
 
 
 # ---------------------------------------------------------------------------

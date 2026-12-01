@@ -32,6 +32,8 @@ needed: the GEMMs run in bf16 on Hopper or Blackwell alike. The weights receive 
 LoRA), and the scale parameters are marked ``keep_in_fp32`` so ``Float16Module`` leaves their dtypes alone.
 
 The module only imports Megatron-Core and the pack/unpack helpers, so it can move next to ``TEGroupedMLP`` later.
+:func:`validate_packed_expert_config` states what a training run needs to use the packed experts;
+``ConfigContainer`` calls it with the facts of the run.
 """
 
 import dataclasses
@@ -53,6 +55,7 @@ from torch import nn
 from megatron.bridge.models.conversion.quantization_utils import (
     NVFP4_BLOCK_SIZE,
     dequantize_nvfp4,
+    is_nvfp4_export,
     quantize_nvfp4_modelopt,
 )
 
@@ -512,3 +515,91 @@ def iter_packed_expert_modules(model: nn.Module | Iterable[nn.Module]) -> Iterab
 def has_packed_experts(model: nn.Module | Iterable[nn.Module]) -> bool:
     """Return whether any routed expert linear of ``model`` keeps its weights packed (NVFP4)."""
     return next(iter(iter_packed_expert_modules(model)), None) is not None
+
+
+def packed_expert_replicas(config: TransformerConfig, world_size: int) -> int:
+    """Return how many expert-data-parallel ranks hold a copy of every packed expert.
+
+    Megatron-Core lays the experts out on their own grid, ``expert_tensor_parallel_size x
+    expert_model_parallel_size x pipeline_model_parallel_size``; the ranks left over replicate every packed expert,
+    whatever the dense TP/CP layout. Returns 0 when the grid does not divide ``world_size`` (Megatron-Core's own
+    checks report that).
+    """
+    expert_grid = (
+        (config.expert_tensor_parallel_size or 1)
+        * (config.expert_model_parallel_size or 1)
+        * (config.pipeline_model_parallel_size or 1)
+    )
+    return world_size // expert_grid if world_size % expert_grid == 0 else 0
+
+
+def validate_packed_expert_config(
+    config: TransformerConfig,
+    *,
+    has_peft: bool,
+    use_megatron_fsdp: bool,
+    use_torch_fsdp2: bool,
+    pretrained_checkpoint: str | None,
+    world_size: int,
+    warn: Callable[[str], None] | None = None,
+) -> None:
+    """Check a training run against the contract of packed NVFP4 experts (``expert_weight_format="nvfp4"``).
+
+    The packed experts stay frozen and are loaded from an experts-only ModelOpt NVFP4 export through the HF import,
+    so the run must be a PEFT run initialized from that export, wrapped with plain DDP (no Megatron-FSDP, no Torch
+    FSDP2), with ``expert_tensor_parallel_size=1`` and bf16 execution without an fp8/fp4 recipe. Megatron-native
+    checkpoints of the packed base are not supported in this version; resume uses the HF base load plus the
+    adapter-only training checkpoints. Conversely, a model that keeps its experts in bf16 cannot start from an
+    NVFP4 export: the packed experts are not dequantized on load. A model whose config does not declare
+    ``expert_weight_format`` keeps its experts in bf16.
+
+    Args:
+        config: Transformer config of the model; ``expert_weight_format`` selects the expert storage.
+        has_peft: Whether the run trains adapters (``cfg.peft`` is set).
+        use_megatron_fsdp: Whether the model is wrapped with Megatron-FSDP.
+        use_torch_fsdp2: Whether the model is wrapped with Torch FSDP2.
+        pretrained_checkpoint: ``cfg.checkpoint.pretrained_checkpoint``, the base checkpoint of the run.
+        world_size: Number of ranks of the run.
+        warn: Receives the warning when the expert grid leaves every packed expert replicated across
+            expert-data-parallel ranks; defaults to this module's logger.
+
+    Raises:
+        ValueError: If the run does not meet the contract.
+    """
+    expert_weight_format = getattr(config, "expert_weight_format", "bf16")
+    if expert_weight_format != "nvfp4":
+        if pretrained_checkpoint is not None and is_nvfp4_export(pretrained_checkpoint):
+            raise ValueError(
+                f"checkpoint.pretrained_checkpoint={pretrained_checkpoint!r} is an NVFP4 export, but the model keeps "
+                f"its experts in {expert_weight_format}; set expert_weight_format='nvfp4' to load the packed experts "
+                "or start from the bf16 checkpoint (an NVFP4 export is not dequantized on load)."
+            )
+        return
+    prefix = "expert_weight_format='nvfp4'"
+    if not has_peft:
+        raise ValueError(f"{prefix} keeps the routed experts frozen and packed; it requires a PEFT config (cfg.peft).")
+    if use_megatron_fsdp or use_torch_fsdp2:
+        raise ValueError(f"{prefix} supports plain DDP only (no Megatron-FSDP, no Torch FSDP2).")
+    if (config.expert_tensor_parallel_size or 1) != 1:
+        raise ValueError(f"{prefix} requires expert_tensor_parallel_size=1.")
+    if getattr(config, "fp8", None) or getattr(config, "fp4", None):
+        raise ValueError(
+            f"{prefix} runs bf16 grouped GEMMs on dequantized experts; use a mixed-precision recipe without fp8/fp4."
+        )
+    if not getattr(config, "bf16", False):
+        raise ValueError(f"{prefix} expects bf16 execution (model.bf16=True).")
+    if pretrained_checkpoint is None or not is_nvfp4_export(pretrained_checkpoint):
+        raise ValueError(
+            f"{prefix} loads the packed experts from an experts-only ModelOpt NVFP4 export; "
+            "checkpoint.pretrained_checkpoint must be the HuggingFace directory of that export (bf16 checkpoints and "
+            f"Megatron-native checkpoints of the packed base are not supported), got {pretrained_checkpoint!r}."
+        )
+    replicas = packed_expert_replicas(config, world_size)
+    if replicas > 1:
+        (warn or logger.warning)(
+            f"{prefix}: with {world_size} ranks, expert_model_parallel_size={config.expert_model_parallel_size or 1}, "
+            f"expert_tensor_parallel_size={config.expert_tensor_parallel_size or 1} and "
+            f"pipeline_model_parallel_size={config.pipeline_model_parallel_size or 1}, every packed expert is "
+            f"replicated on {replicas} expert-data-parallel ranks. Raise expert_model_parallel_size to spread the "
+            "packed experts over more GPUs."
+        )

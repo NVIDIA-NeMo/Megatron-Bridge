@@ -2023,79 +2023,34 @@ class ConfigContainer(Container):
                 setattr(self.validation, f.name, train_val)
 
     def _validate_packed_expert_config(self) -> None:
-        """Enforce the contract of packed NVFP4 experts (``expert_weight_format="nvfp4"`` on the model config).
+        """Check a model with packed NVFP4 experts (``expert_weight_format`` on the model config) against this run.
 
-        The packed experts stay frozen and are loaded from an experts-only ModelOpt NVFP4 export through the HF
-        import, so the run must be a PEFT run initialized from that HF directory, wrapped with plain DDP (no
-        Megatron-FSDP, no Torch FSDP2), with ``expert_tensor_parallel_size=1`` and a bf16 recipe without fp8/fp4.
-        Megatron-native checkpoints of the packed base are not supported in this version; resume uses the HF base
-        load plus the adapter-only training checkpoints. Conversely, a model with bf16 experts cannot start from an
-        NVFP4 export: the packed experts are not dequantized on load.
+        The contract lives next to the packed experts,
+        :func:`~megatron.bridge.models.common.nvfp4_grouped_linear.validate_packed_expert_config`; this hook hands
+        it the facts of the run. DoRA is refused here, before the base model is built and loaded: its magnitude is
+        initialized from the base weight, which packed experts do not hold.
         """
-        model_cfg = self.model
-        transformer = getattr(model_cfg, "transformer", model_cfg)
+        transformer = getattr(self.model, "transformer", self.model)
         expert_weight_format = getattr(transformer, "expert_weight_format", None)
         if expert_weight_format is None:
             return
-        from megatron.bridge.training.utils.checkpoint_utils import is_hf_checkpoint_dir
-
-        if expert_weight_format != "nvfp4":
-            pretrained = self.checkpoint.pretrained_checkpoint
-            if pretrained is not None and is_hf_checkpoint_dir(pretrained):
-                from megatron.bridge.models.conversion.quantization_utils import is_nvfp4_export
-
-                if is_nvfp4_export(pretrained):
-                    raise ValueError(
-                        f"checkpoint.pretrained_checkpoint={pretrained!r} is an NVFP4 export, but the model keeps its "
-                        f"experts in {expert_weight_format}; set expert_weight_format='nvfp4' to load the packed "
-                        "experts or start from the bf16 checkpoint (an NVFP4 export is not dequantized on load)."
-                    )
-            return
-        prefix = "expert_weight_format='nvfp4'"
-        if self.peft is None:
-            raise ValueError(
-                f"{prefix} keeps the routed experts frozen and packed; it requires a PEFT config (cfg.peft)."
-            )
+        from megatron.bridge.models.common.nvfp4_grouped_linear import validate_packed_expert_config
         from megatron.bridge.peft.dora import DoRA
 
-        if isinstance(self.peft, DoRA):
+        if expert_weight_format == "nvfp4" and isinstance(self.peft, DoRA):
             raise ValueError(
-                f"{prefix} does not support DoRA: its magnitude is initialized from the base weight, which packed "
-                "experts do not hold. Use LoRA."
+                "expert_weight_format='nvfp4' does not support DoRA: its magnitude is initialized from the base "
+                "weight, which packed experts do not hold. Use LoRA."
             )
-        if self.ddp.use_megatron_fsdp or self.dist.use_torch_fsdp2:
-            raise ValueError(f"{prefix} supports plain DDP only (no Megatron-FSDP, no Torch FSDP2).")
-        if (transformer.expert_tensor_parallel_size or 1) != 1:
-            raise ValueError(f"{prefix} requires expert_tensor_parallel_size=1.")
-        if getattr(transformer, "fp8", None) or getattr(transformer, "fp4", None):
-            raise ValueError(
-                f"{prefix} runs bf16 grouped GEMMs on dequantized experts; use a mixed-precision recipe without fp8/fp4."
-            )
-        if not getattr(transformer, "bf16", False):
-            raise ValueError(f"{prefix} expects bf16 execution (model.bf16=True).")
-        pretrained = self.checkpoint.pretrained_checkpoint
-        if pretrained is None or not is_hf_checkpoint_dir(pretrained):
-            raise ValueError(
-                f"{prefix} loads the packed experts from an experts-only ModelOpt NVFP4 export; "
-                "checkpoint.pretrained_checkpoint must be that HuggingFace directory (Megatron-native checkpoints "
-                f"of the packed base are not supported), got {pretrained!r}."
-            )
-        # Megatron-Core lays the experts out on their own grid (ETP x EP x PP); the ranks left over are the
-        # expert-data-parallel replicas of every packed expert, whatever the dense TP/CP layout.
-        world_size = get_world_size_safe()
-        expert_parallel = transformer.expert_model_parallel_size or 1
-        expert_tensor_parallel = transformer.expert_tensor_parallel_size or 1
-        pipeline_parallel = transformer.pipeline_model_parallel_size or 1
-        expert_grid = expert_tensor_parallel * expert_parallel * pipeline_parallel
-        if world_size % expert_grid == 0 and world_size // expert_grid > 1:
-            replicas = world_size // expert_grid
-            warn_rank_0(
-                f"{prefix}: with {world_size} ranks, expert_model_parallel_size={expert_parallel}, "
-                f"expert_tensor_parallel_size={expert_tensor_parallel} and "
-                f"pipeline_model_parallel_size={pipeline_parallel}, every packed expert is replicated on {replicas} "
-                "expert-data-parallel ranks. Raise expert_model_parallel_size to spread the packed experts over "
-                "more GPUs."
-            )
+        validate_packed_expert_config(
+            transformer,
+            has_peft=self.peft is not None,
+            use_megatron_fsdp=self.ddp.use_megatron_fsdp,
+            use_torch_fsdp2=self.dist.use_torch_fsdp2,
+            pretrained_checkpoint=self.checkpoint.pretrained_checkpoint,
+            world_size=get_world_size_safe(),
+            warn=warn_rank_0,
+        )
 
     def _validate_cp_comm_type(self) -> None:
         """Validate cp_comm_type and hierarchical_context_parallel_sizes consistency."""
