@@ -31,6 +31,10 @@ on:
         description: "MCore commit SHA to test against"
         required: false
         type: string
+      mcore_branch:
+        description: "MCore source branch (for logging)"
+        required: false
+        type: string
       mcore_repo:
         description: "MCore repository URL (for fetching from forks)"
         required: false
@@ -100,6 +104,8 @@ jobs:
       expect_l1:         ${{ steps.configure.outputs.expect_l1 }}
       expect_l2:         ${{ steps.configure.outputs.expect_l2 }}
       perf_scripts_only: ${{ steps.configure.outputs.perf_scripts_only }}
+      dependency_only:   ${{ steps.coverage-scope.outputs.dependency_only }}
+      pr_head_sha:       ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').head.sha || github.sha }}
       skip_queue:        ${{ steps.configure.outputs.skip_queue }}
       merge_sha:         ${{ steps.merge-sha.outputs.merge_sha }}
     steps:
@@ -107,6 +113,31 @@ jobs:
         id: get-pr-info
         if: startsWith(github.ref, 'refs/heads/pull-request/')
         uses: nv-gha-runners/get-pr-info@090577647b8ddc4e06e809e264f7881650ecdccf # main
+
+      - name: Determine PR coverage scope
+        id: coverage-scope
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          PR_INFO: ${{ steps.get-pr-info.outputs.pr-info || '{}' }}
+        with:
+          script: |
+            const pr = JSON.parse(process.env.PR_INFO);
+            let dependencyOnly = false;
+            if (pr.number && pr.head.sha === context.sha) {
+              const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                basehead: `${pr.base.sha}...${pr.head.sha}`
+              });
+              const files = comparison.files || [];
+              const dependencyPaths = new Set([
+                '.main.commit', '.dev.commit', '3rdparty/Megatron-LM', 'uv.lock'
+              ]);
+              dependencyOnly = files.length > 0 && files.length === pr.changed_files
+                && files.every(file => dependencyPaths.has(file.filename)
+                  && (!file.previous_filename || dependencyPaths.has(file.previous_filename)));
+            }
+            core.setOutput('dependency_only', String(dependencyOnly));
 
       - name: Resolve merge commit sha
         id: merge-sha
@@ -304,12 +335,14 @@ jobs:
           .github/scripts/test_cache_keys.sh
           .github/scripts/test_docker_dependency_layers.sh
           .github/scripts/test_queue_bypass.sh
+          .github/scripts/test_workflow_result.sh
 
       - name: Check lint
         run: |
           pip install pre-commit==3.6.0
           pre-commit install
           pre-commit run --all-files --show-diff-on-failure --color=always
+          python3 .github/scripts/test_coverage_config.py
 
   cicd-wait-in-queue:
     needs: [pre-flight, lint-check, configure]
@@ -443,6 +476,9 @@ jobs:
 
           # Store for Docker build arg
           echo "MCORE_COMMIT_SHA=${EXPECTED_COMMIT}" | tee -a "$GITHUB_ENV"
+
+      - name: Exclude upstream Bridge from the MCore build context
+        run: bash scripts/prepare_mcore.sh
 
       - name: Set environment for MCore testing
         if: ${{ github.event.inputs.mcore_ref != '' }}
@@ -609,6 +645,8 @@ jobs:
     needs: [pre-flight, configure, cicd-container-build]
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
     name: Launch_Unit_Tests_Core_${{ matrix.shard-id }}
+    permissions:
+      contents: read
     env:
       TRANSFORMERS_OFFLINE: "1"
       HF_HUB_OFFLINE: "1"
@@ -618,13 +656,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -634,7 +666,6 @@ jobs:
           is_unit_test: "true"
           shard-id: ${{ matrix.shard-id }}
           num-shards: 3
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ needs.pre-flight.outputs.registry }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
@@ -653,6 +684,8 @@ jobs:
     needs: [pre-flight, configure, cicd-container-build]
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
     name: Launch_Unit_Tests_Diffusion
+    permissions:
+      contents: read
     env:
       TRANSFORMERS_OFFLINE: "1"
       HF_HUB_OFFLINE: "1"
@@ -662,13 +695,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -676,7 +703,6 @@ jobs:
           script: Launch_Unit_Tests_Diffusion
           timeout: 18
           is_unit_test: "true"
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ needs.pre-flight.outputs.registry }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
@@ -729,7 +755,9 @@ jobs:
               name=$(basename "$f" .sh)
               timeout=$(get_timeout "$f")
               runner=$(get_runner "$f")
-              entries="${entries}{\"script\":\"${name}\",\"timeout\":${timeout},\"runner\":\"${runner}\"},"
+              entry=$(jq -cn --arg script "$name" --argjson timeout "$timeout" --arg runner "$runner" \
+                '{script: $script, timeout: $timeout, runner: $runner}')
+              entries="${entries}${entry},"
             done
             matrix="{\"include\":[${entries%,}]}"
             echo "matrix_${tier,,}=${matrix}" | tee -a "$GITHUB_OUTPUT"
@@ -740,7 +768,9 @@ jobs:
             name=$(basename "$f" .sh)
             timeout=$(get_timeout "$f")
             runner=$(get_runner "$f")
-            entries="${entries}{\"script\":\"${name}\",\"timeout\":${timeout},\"runner\":\"${runner}\"},"
+            entry=$(jq -cn --arg script "$name" --argjson timeout "$timeout" --arg runner "$runner" \
+              '{script: $script, timeout: $timeout, runner: $runner}')
+            entries="${entries}${entry},"
           done
           echo "matrix_flaky={\"include\":[${entries%,}]}" | tee -a "$GITHUB_OUTPUT"
 
@@ -763,6 +793,8 @@ jobs:
       && !cancelled()
       && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L0 L1 L2', github.event.inputs.test_suite))
     name: ${{ matrix.script }}
+    permissions:
+      contents: read
     env:
       HF_HOME: /home/TestData/HF_HOME
       TRANSFORMERS_OFFLINE: "1"
@@ -773,13 +805,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -787,7 +813,6 @@ jobs:
           script: ${{ matrix.script }}
           timeout: ${{ fromJSON(matrix.timeout || '30') }}
           is_unit_test: "false"
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ needs.pre-flight.outputs.registry }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
@@ -812,6 +837,8 @@ jobs:
       && (github.ref == 'refs/heads/main' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || needs.configure.outputs.needs_more_tests == 'true' || needs.configure.outputs.full_test_suite == 'true')
       && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L1 L2', github.event.inputs.test_suite))
     name: ${{ matrix.script }}
+    permissions:
+      contents: read
     env:
       HF_HOME: /home/TestData/HF_HOME
       TRANSFORMERS_OFFLINE: "1"
@@ -822,13 +849,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -836,7 +857,6 @@ jobs:
           script: ${{ matrix.script }}
           timeout: ${{ fromJSON(matrix.timeout || '30') }}
           is_unit_test: "false"
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ needs.pre-flight.outputs.registry }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
@@ -861,6 +881,8 @@ jobs:
       && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.configure.outputs.full_test_suite == 'true')
       && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L2', github.event.inputs.test_suite))
     name: ${{ matrix.script }}
+    permissions:
+      contents: read
     env:
       HF_HOME: /home/TestData/HF_HOME
       TRANSFORMERS_OFFLINE: "1"
@@ -871,13 +893,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -885,7 +901,6 @@ jobs:
           script: ${{ matrix.script }}
           timeout: ${{ fromJSON(matrix.timeout || '30') }}
           is_unit_test: "false"
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ needs.pre-flight.outputs.registry }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
@@ -899,6 +914,8 @@ jobs:
     needs: [pre-flight, configure, generate-test-matrix, cicd-unit-tests-core, cicd-unit-tests-diffusion]
     runs-on: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
     name: ${{ matrix.script }}
+    permissions:
+      contents: read
     env:
       HF_HOME: /home/TestData/HF_HOME
       TRANSFORMERS_OFFLINE: "1"
@@ -909,13 +926,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -924,7 +935,6 @@ jobs:
           script: ${{ matrix.script }}
           timeout: ${{ fromJSON(matrix.timeout || '30') }}
           is_unit_test: "false"
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ needs.pre-flight.outputs.registry }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
@@ -978,7 +988,9 @@ jobs:
               name=$(basename "$f" .sh)
               timeout=$(get_timeout "$f")
               runner=$(get_runner "$f")
-              entries="${entries}{\"script\":\"${name}\",\"timeout\":${timeout},\"runner\":\"${runner}\"},"
+              entry=$(jq -cn --arg script "$name" --argjson timeout "$timeout" --arg runner "$runner" \
+                '{script: $script, timeout: $timeout, runner: $runner}')
+              entries="${entries}${entry},"
             done
             echo "matrix_gb200_${tier,,}={\"include\":[${entries%,}]}" | tee -a "$GITHUB_OUTPUT"
           done
@@ -988,7 +1000,9 @@ jobs:
             name=$(basename "$f" .sh)
             timeout=$(get_timeout "$f")
             runner=$(get_runner "$f")
-            entries="${entries}{\"script\":\"${name}\",\"timeout\":${timeout},\"runner\":\"${runner}\"},"
+            entry=$(jq -cn --arg script "$name" --argjson timeout "$timeout" --arg runner "$runner" \
+              '{script: $script, timeout: $timeout, runner: $runner}')
+            entries="${entries}${entry},"
           done
           echo "matrix_gb200_flaky={\"include\":[${entries%,}]}" | tee -a "$GITHUB_OUTPUT"
 
@@ -1014,6 +1028,9 @@ jobs:
       && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L0 L1 L2', github.event.inputs.test_suite))
     name: gb200_${{ matrix.script }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       HF_HOME: /home/TestData/HF_HOME
       TRANSFORMERS_OFFLINE: "1"
@@ -1024,13 +1041,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -1043,7 +1054,6 @@ jobs:
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ env.container-registry-gb200 }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
@@ -1071,6 +1081,9 @@ jobs:
       && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L1 L2', github.event.inputs.test_suite))
     name: gb200_${{ matrix.script }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       HF_HOME: /home/TestData/HF_HOME
       TRANSFORMERS_OFFLINE: "1"
@@ -1081,13 +1094,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -1100,7 +1107,6 @@ jobs:
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ env.container-registry-gb200 }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
@@ -1128,6 +1134,9 @@ jobs:
       && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L2', github.event.inputs.test_suite))
     name: gb200_${{ matrix.script }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       HF_HOME: /home/TestData/HF_HOME
       TRANSFORMERS_OFFLINE: "1"
@@ -1138,13 +1147,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -1157,7 +1160,6 @@ jobs:
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ env.container-registry-gb200 }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
@@ -1172,6 +1174,9 @@ jobs:
     runs-on: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
     name: gb200_${{ matrix.script }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       HF_HOME: /home/TestData/HF_HOME
       TRANSFORMERS_OFFLINE: "1"
@@ -1182,13 +1187,7 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ needs.configure.outputs.merge_sha }}
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -1201,7 +1200,6 @@ jobs:
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          github-token: ${{ steps.app-token.outputs.token }}
           container-image: ${{ env.container-registry-gb200 }}/megatron-bridge:${{ needs.configure.outputs.merge_sha }}
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
           runner: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
@@ -1210,6 +1208,15 @@ jobs:
     needs:
       - pre-flight
       - configure
+      - ephemeral-runner-routing
+      - lint-check
+      - cicd-wait-in-queue
+      - cicd-compute-build-matrix
+      - cicd-container-build
+      - generate-test-matrix
+      - generate-gb200-test-matrix
+      - cicd-functional-tests-flaky
+      - cicd-functional-tests-gb200-flaky
       - cicd-import-check
       - cicd-unit-tests-core
       - cicd-unit-tests-diffusion
@@ -1221,7 +1228,8 @@ jobs:
       - cicd-functional-tests-gb200-l2
     if: always() && !cancelled()
     runs-on: ubuntu-latest
-    permissions: write-all
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1232,56 +1240,14 @@ jobs:
         id: result
         shell: bash -e -u -o pipefail {0}
         env:
-          GH_TOKEN:  ${{ github.token }}
-          GH_REPO:   ${{ github.repository }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
           EXPECT_L0: ${{ needs.configure.outputs.expect_l0 }}
           EXPECT_L1: ${{ needs.configure.outputs.expect_l1 }}
           EXPECT_L2: ${{ needs.configure.outputs.expect_l2 }}
           IS_MEMBER: ${{ needs.pre-flight.outputs.is_member }}
           DISABLE_GB200_TESTS: ${{ vars.DISABLE_GB200_TESTS }}
         run: |
-          # NOTE: `gh run view` must NOT be wrapped in `|| echo 0`. Doing so swallows
-          # any failure (e.g. "failed to determine base repo" when git context is
-          # missing) and silently sets FAILED_JOBS=0, turning the summary green even
-          # when earlier jobs failed. GH_REPO makes `gh` independent of the local git
-          # repository, and `set -e -o pipefail` makes any failure here abort the job.
-          FAILED_JOBS=$(gh run view $GITHUB_RUN_ID --json jobs --jq '[.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped")] | length')
-
-          UNEXPECTED_SKIPS=0
-          check_tier_skips() {
-            local tier="$1" expect="$2"
-            [ "$expect" != "true" ] && return
-            local n
-            n=$(gh run view $GITHUB_RUN_ID --json jobs \
-              | jq --arg p "${tier}_" '[.jobs[] | select(.name | startswith($p)) | select(.conclusion == "skipped")] | length')
-            if [ "${n:-0}" -gt 0 ]; then
-              echo "❌ Found $n unexpectedly skipped ${tier} job(s):"
-              gh run view $GITHUB_RUN_ID --json jobs \
-                | jq -r --arg p "${tier}_" '.jobs[] | select(.name | startswith($p)) | select(.conclusion == "skipped") | .name'
-              UNEXPECTED_SKIPS=$((UNEXPECTED_SKIPS + n))
-            fi
-          }
-
-          check_tier_skips "L0" "$EXPECT_L0"
-          check_tier_skips "L1" "$EXPECT_L1"
-          check_tier_skips "L2" "$EXPECT_L2"
-          if [[ "$IS_MEMBER" == "true" && "$DISABLE_GB200_TESTS" != "true" ]]; then
-            check_tier_skips "gb200_L0" "$EXPECT_L0"
-            check_tier_skips "gb200_L1" "$EXPECT_L1"
-            check_tier_skips "gb200_L2" "$EXPECT_L2"
-          fi
-
-          if [ "${FAILED_JOBS:-0}" -gt 0 ]; then
-            echo "❌ Found $FAILED_JOBS failed job(s):"
-            gh run view $GITHUB_RUN_ID --json jobs --jq '.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped") | .name'
-          fi
-
-          if [ "${FAILED_JOBS:-0}" -gt 0 ] || [ "${UNEXPECTED_SKIPS:-0}" -gt 0 ]; then
-            exit 1
-          fi
-
-          echo "✅ All previous jobs completed successfully"
-          exit 0
+          .github/scripts/check_workflow_result.sh
 
   Coverage_Fake:
     runs-on: ubuntu-latest
@@ -1294,6 +1260,7 @@ jobs:
         needs.configure.outputs.docs_only == 'true'
         || needs.pre-flight.outputs.is_deployment_workflow == 'true'
         || needs.configure.outputs.perf_scripts_only == 'true'
+        || (needs.configure.outputs.dependency_only == 'true' && needs.Nemo_CICD_Test.result == 'success')
       )
     steps:
       - name: Generate GitHub App token
@@ -1325,6 +1292,7 @@ jobs:
       && needs.configure.outputs.docs_only == 'false'
       && needs.pre-flight.outputs.is_deployment_workflow == 'false'
       && needs.configure.outputs.perf_scripts_only == 'false'
+      && needs.configure.outputs.dependency_only != 'true'
       && github.event.inputs.mcore_ref == ''
       && !cancelled()
     strategy:
@@ -1367,7 +1335,8 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           verbose: true
           flags: ${{ matrix.flag }}
-          base_sha: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.sha }}
+          override_pr: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').number }}
+          override_commit: ${{ needs.configure.outputs.pr_head_sha }}
 
       - name: Upload artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -1376,3 +1345,44 @@ jobs:
           path: |
             .coverage
           include-hidden-files: true
+
+  notify-nightly-failure:
+    name: Notify scheduled CI failure
+    runs-on: ubuntu-latest
+    environment: public
+    needs:
+      - ephemeral-runner-routing
+      - pre-flight
+      - configure
+      - lint-check
+      - cicd-wait-in-queue
+      - cicd-compute-build-matrix
+      - cicd-container-build
+      - cicd-import-check
+      - cicd-unit-tests-core
+      - cicd-unit-tests-diffusion
+      - generate-test-matrix
+      - cicd-functional-tests-l0
+      - cicd-functional-tests-l1
+      - cicd-functional-tests-l2
+      - cicd-functional-tests-flaky
+      - generate-gb200-test-matrix
+      - cicd-functional-tests-gb200-l0
+      - cicd-functional-tests-gb200-l1
+      - cicd-functional-tests-gb200-l2
+      - cicd-functional-tests-gb200-flaky
+      - Nemo_CICD_Test
+      - Coverage
+    permissions: {}
+    # Keep setup failures visible even when downstream jobs are skipped.
+    if: >-
+      ${{ always() && !cancelled() && failure() &&
+          github.repository == 'NVIDIA-NeMo/Megatron-Bridge' &&
+          github.event_name == 'schedule' &&
+          github.ref_name == github.event.repository.default_branch }}
+    steps:
+      - name: Notify CI alerts channel
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6
+        with:
+          needs-json: ${{ toJSON(needs) }}
+          webhook: ${{ secrets.SLACK_WEBHOOK }}

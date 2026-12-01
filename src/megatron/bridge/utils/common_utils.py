@@ -225,6 +225,8 @@ def extract_expert_number_from_param(param_name: str) -> int:
     patterns = (
         r"local_experts\.(\d+)",
         r"(?:weight|bias)(\d+)",
+        # Packed NVFP4 experts: weight_packed0, weight_block_scale0, weight_global_scale0.
+        r"weight_(?:packed|block_scale|global_scale)(\d+)",
         r"experts\.(\d+)",
     )
     for pattern in patterns:
@@ -342,7 +344,7 @@ def slice_batch_for_context_parallel(
                 "position_ids": position_ids,
                 "attention_mask": attention_mask,
             },
-            is_hybrid_cp=False,
+            dynamic_cp=False,
             cp_group=cp_group,
         )
 

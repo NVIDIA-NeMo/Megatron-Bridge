@@ -12,11 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import glob
+import json
+import logging
 import math
+import os
+import re
 from collections.abc import Callable, Mapping
 
 import torch
 import torch.nn.functional as F
+
+
+logger = logging.getLogger(__name__)
 
 
 FP8_BLOCK_SIZE = 128
@@ -117,6 +125,97 @@ def maybe_dequantize_fp8(
     if scale_inv is None:
         return weight.to(dtype)
     return weight.to(dtype) * scale_inv.to(dtype)
+
+
+def fp8_weight_block_size(hf_config: object) -> tuple[int, int] | None:
+    """Return the ``quantization_config.weight_block_size`` an HF config declares, if any."""
+    quantization_config = getattr(hf_config, "quantization_config", None)
+    if hasattr(quantization_config, "to_dict"):
+        quantization_config = quantization_config.to_dict()
+    if not isinstance(quantization_config, Mapping) or quantization_config.get("weight_block_size") is None:
+        return None
+    rows, cols = quantization_config["weight_block_size"]
+    return int(rows), int(cols)
+
+
+def dequantize_fp8_scale_inv(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    *,
+    block_size: tuple[int, int] | None = None,
+    name: str = "",
+) -> torch.Tensor:
+    """Dequantize FP8 codes with their ``*_scale_inv`` companion into float32.
+
+    Fine-grained FP8 checkpoints (``quant_method: "fp8"``, as in DeepSeek-V3 and Qwen3 FP8) store
+    one scale per ``block_size`` block of the last two weight dimensions, with partial blocks at
+    the edges (``ceil``-shaped grids), or a single scale for the whole tensor. The weight is
+    ``weight.float() * scale_inv`` broadcast over each block. Leading dimensions, such as stacked
+    experts, must match between the weight and its scale grid.
+
+    Args:
+        weight: FP8 tensor with at least two dimensions.
+        scale_inv: Scale grid, or a tensor holding one scale.
+        block_size: ``(rows, cols)`` of one block; defaults to ``FP8_BLOCK_SIZE`` squared.
+        name: Tensor name for error messages.
+
+    Raises:
+        ValueError: If the scale grid does not match the weight shape and block size.
+    """
+    if scale_inv.numel() == 1:
+        return weight.float() * scale_inv.float().reshape(())
+    label = name or "<unnamed>"
+    if weight.ndim < 2:
+        raise ValueError(
+            f"Cannot dequantize FP8 tensor {label} of shape {tuple(weight.shape)} with a scale_inv of shape "
+            f"{tuple(scale_inv.shape)}: block scales need at least two weight dimensions."
+        )
+    rows, cols = block_size or (FP8_BLOCK_SIZE, FP8_BLOCK_SIZE)
+    *leading, m, n = weight.shape
+    expected = (*leading, math.ceil(m / rows), math.ceil(n / cols))
+    if tuple(scale_inv.shape) != expected:
+        raise ValueError(
+            f"Cannot dequantize FP8 tensor {label} of shape {tuple(weight.shape)}: its scale_inv "
+            f"has shape {tuple(scale_inv.shape)}, but {rows}x{cols} blocks need {expected}."
+        )
+    # Scale one row of blocks at a time so the only full-size temporary is the float32 result.
+    out = weight.float()
+    row_scales = scale_inv.float().repeat_interleave(cols, dim=-1)[..., :n]
+    for i in range(expected[-2]):
+        out[..., i * rows : (i + 1) * rows, :] *= row_scales[..., i : i + 1, :]
+    return out
+
+
+def dequantize_fp8_scale_inv_weights(
+    hf_param: str | Mapping[str, str],
+    hf_weights: torch.Tensor | Mapping[str, torch.Tensor],
+    hf_state_dict: Mapping[str, torch.Tensor],
+    *,
+    block_size: tuple[int, int] | None = None,
+) -> torch.Tensor | Mapping[str, torch.Tensor]:
+    """Dequantize loaded FP8 tensors that have a ``<name>_scale_inv`` companion in the checkpoint.
+
+    ``hf_weights`` is what a bridge's ``maybe_modify_loaded_hf_weight`` returned for ``hf_param``.
+    Tensors that are not FP8 or have no companion are returned unchanged, and so is ``hf_weights``
+    when nothing needs dequantizing.
+    """
+
+    def dequantize(name: str, tensor: torch.Tensor) -> torch.Tensor:
+        scale_inv = hf_state_dict.get(f"{name}_scale_inv") if is_fp8_tensor(tensor) else None
+        if scale_inv is None:
+            return tensor
+        return dequantize_fp8_scale_inv(tensor, scale_inv, block_size=block_size, name=name)
+
+    if isinstance(hf_weights, torch.Tensor):
+        return dequantize(hf_param, hf_weights) if isinstance(hf_param, str) else hf_weights
+    if not isinstance(hf_param, Mapping) or not any(
+        isinstance(tensor, torch.Tensor) and is_fp8_tensor(tensor) for tensor in hf_weights.values()
+    ):
+        return hf_weights
+    return {
+        key: dequantize(hf_param[key], tensor) if key in hf_param and isinstance(tensor, torch.Tensor) else tensor
+        for key, tensor in hf_weights.items()
+    }
 
 
 def dequantize_fp8_e4m3fn_with_scale(
@@ -580,3 +679,340 @@ def quantize_to_int4(
     weight_scale = scale.to(scale_dtype)
 
     return weight_packed, weight_scale, weight_shape
+
+
+# ---------------------------------------------------------------------------
+# NVFP4 in the ModelOpt checkpoint layout (``hf_quant_config.json``: ``quant_algo: NVFP4``, ``group_size: 16``)
+#
+# Two fp4 e2m1 values per ``uint8`` byte (the even column in the low nibble, the following odd column in the high
+# nibble), one ``float8_e4m3fn`` scale per 16 contiguous columns (``weight_scale``) and one ``float32`` scale per
+# tensor (``weight_scale_2``): a value decodes as ``e2m1 * e4m3 * fp32``. In-model storage keeps the per-tensor
+# scale once per output row, so a fused gate/up projection carries the two tensor scales of its halves exactly.
+# ---------------------------------------------------------------------------
+
+# TODO(#7199): Reuse ModelOpt NVFP4QTensor codec and export-format utilities through the
+# optional ModelOpt dependency, keeping Bridge mappings here instead of duplicating format
+# logic. Account for ModelOpt scale layouts, including swizzled and per-expert scales.
+NVFP4_BLOCK_SIZE = 16
+# Smallest positive e4m3 value (a subnormal, 2^-9): the smallest block scale the format can store. Zero blocks get
+# this scale and all-zero codes, which decodes to exactly zero.
+NVFP4_E4M3_MIN_SUBNORMAL = 2.0**-9
+# Midpoints between consecutive positive e2m1 magnitudes (0, 0.5, 1, 1.5, 2, 3, 4, 6), used to round to nearest.
+_FP4_E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+# Elements per dequantization chunk: bounds the fp32 transients (index, values, scaled product) to about 1.5 GiB
+# regardless of the tensor size, so a large expert shard never materializes a full-size fp32 copy.
+NVFP4_DEQUANT_CHUNK_ELEMS = 2**27
+
+_FP4_BYTE_TABLES: dict[tuple[str, int | None], torch.Tensor] = {}
+
+
+def _fp4_byte_table(device: torch.device) -> torch.Tensor:
+    """Return the per-device ``[256, 2]`` bf16 table ``byte -> (value(low nibble), value(high nibble))``.
+
+    One gather over this table decodes both e2m1 values of a byte; the e2m1 grid is exact in bf16.
+    """
+    key = (device.type, device.index)
+    table = _FP4_BYTE_TABLES.get(key)
+    if table is None:
+        values = torch.tensor(_FP4_E2M1_TABLE_VALUES, dtype=torch.float32)
+        codes = torch.arange(256)
+        table = torch.stack([values[codes & 0x0F], values[(codes >> 4) & 0x0F]], dim=-1)
+        table = table.to(device=device, dtype=torch.bfloat16)
+        _FP4_BYTE_TABLES[key] = table
+    return table
+
+
+def _check_nvfp4_last_dim(k: int) -> None:
+    """Reject contraction dims that are not a whole number of 16-column blocks."""
+    if k % NVFP4_BLOCK_SIZE != 0:
+        raise ValueError(f"last dim {k} must be divisible by {NVFP4_BLOCK_SIZE} for NVFP4 block quantization")
+
+
+def dequantize_nvfp4(
+    packed: torch.Tensor,
+    block_scales: torch.Tensor,
+    global_scale: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Unpack NVFP4 codes and apply the per-16-column e4m3 block scale and the per-row scale.
+
+    Each value decodes as ``e2m1 * float(e4m3 block scale) * row scale`` with fp32 intermediates and a single final
+    rounding to ``dtype``; the work runs in row chunks of ``NVFP4_DEQUANT_CHUNK_ELEMS`` elements to bound the
+    transients.
+
+    Args:
+        packed: ``uint8`` (or ``int8``) tensor of shape ``[..., K // 2]`` holding two e2m1 values per byte (the even
+            column in the low nibble).
+        block_scales: ``float8_e4m3fn`` tensor of shape ``[..., K // 16]``.
+        global_scale: ``float32`` tensor of shape ``[...]`` (one value per row of ``packed``), broadcast over the
+            row's blocks.
+        dtype: Output dtype.
+        out: Optional preallocated output of shape ``[..., K]`` and dtype ``dtype`` (a view into a larger tensor is
+            fine); the decode then runs without allocating the result.
+
+    Returns:
+        Dequantized tensor of shape ``[..., K]`` in ``dtype`` (``out`` when given).
+    """
+    packed_u8 = packed.contiguous().view(torch.uint8)
+    lead_shape = tuple(packed_u8.shape[:-1])
+    k = packed_u8.shape[-1] * 2
+    _check_nvfp4_last_dim(k)
+    n_blocks = k // NVFP4_BLOCK_SIZE
+    if tuple(block_scales.shape) != (*lead_shape, n_blocks):
+        raise ValueError(f"scales shape {tuple(block_scales.shape)} does not match packed {tuple(packed_u8.shape)}")
+    if tuple(global_scale.shape) != lead_shape:
+        raise ValueError(f"global_scale shape {tuple(global_scale.shape)} must equal the row shape {lead_shape}")
+    if out is None:
+        out = torch.empty((*lead_shape, k), dtype=dtype, device=packed_u8.device)
+    elif tuple(out.shape) != (*lead_shape, k) or out.dtype != dtype:
+        raise ValueError(
+            f"out has shape {tuple(out.shape)} and dtype {out.dtype}; expected {(*lead_shape, k)} and {dtype}"
+        )
+    rows = packed_u8.reshape(-1, k // 2)
+    scale_rows = block_scales.reshape(-1, n_blocks)
+    global_rows = global_scale.reshape(-1)
+    out_rows = out.view(-1, k)
+    table = _fp4_byte_table(packed_u8.device)
+    step = max(1, NVFP4_DEQUANT_CHUNK_ELEMS // k)
+    for r0 in range(0, rows.shape[0], step):
+        chunk = rows[r0 : r0 + step]
+        # One gather yields both e2m1 values per byte, interleaved (low, high) so the column order is preserved.
+        pairs = torch.index_select(table, 0, chunk.reshape(-1).to(torch.int32))  # [n * K // 2, 2]
+        fp4_vals = pairs.view(chunk.shape[0], n_blocks, NVFP4_BLOCK_SIZE).to(torch.float32)  # exact: |v| <= 6
+        # Block scale times row scale, an fp32 intermediate (the e2m1 values are exact in fp32).
+        scale = scale_rows[r0 : r0 + step].to(torch.float32) * global_rows[r0 : r0 + step].unsqueeze(-1)
+        out_rows[r0 : r0 + step].copy_((fp4_vals * scale.unsqueeze(-1)).view(chunk.shape[0], k))
+    return out
+
+
+# TODO(#7199): Reuse ModelOpt quantization/calibration rather than treating this per-row
+# helper or quantize_nvfp4_modelopt as exact reproductions of a ModelOpt export.
+def quantize_nvfp4(
+    weight: torch.Tensor, *, global_scale: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize along the last dim to the packed NVFP4 layout that :func:`dequantize_nvfp4` reads.
+
+    Follows the ModelOpt convention ``global = amax / (6 * 448)``, ``block_scale = e4m3(amax(block) / 6 / global)``
+    and ``code = round_to_e2m1(w / (block_scale * global))``, with one global scale per row unless ``global_scale``
+    is given (see :func:`quantize_nvfp4_modelopt` for the per-tensor checkpoint convention). Checkpoints written by
+    ModelOpt calibrate their block scales differently, so re-quantizing a decoded tensor does not reproduce their
+    codes; this quantizer serves tests and bf16-to-packed conversion in the same layout.
+
+    Args:
+        weight: Floating-point tensor of shape ``[..., K]`` with ``K`` divisible by 16.
+        global_scale: Optional ``float32`` tensor broadcastable to ``weight.shape[:-1]`` with the row scales to use
+            instead of the per-row amax rule.
+
+    Returns:
+        Tuple of (``uint8`` packed codes ``[..., K // 2]``, ``float8_e4m3fn`` block scales ``[..., K // 16]``,
+        ``float32`` row scales ``[...]``).
+    """
+    k = weight.shape[-1]
+    _check_nvfp4_last_dim(k)
+    w = weight.to(torch.float32)
+    row_shape = tuple(w.shape[:-1])
+    blocks = w.reshape(*row_shape, k // NVFP4_BLOCK_SIZE, NVFP4_BLOCK_SIZE)
+    if global_scale is None:
+        row_amax = w.abs().amax(dim=-1)  # [...]
+        global_scale = torch.where(row_amax > 0, row_amax / (FP4_E2M1_MAX * FP8_E4M3_MAX), torch.ones_like(row_amax))
+    else:
+        global_scale = (
+            torch.as_tensor(global_scale, dtype=torch.float32, device=w.device).expand(row_shape).contiguous()
+        )
+    block_amax = blocks.abs().amax(dim=-1)  # [..., K // 16]
+    block_scale = block_amax / FP4_E2M1_MAX / global_scale.unsqueeze(-1)
+    block_scale = block_scale.clamp(min=NVFP4_E4M3_MIN_SUBNORMAL, max=FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    scale = block_scale.to(torch.float32) * global_scale.unsqueeze(-1)  # exact decode scale, [..., K // 16]
+    scaled = blocks / scale.unsqueeze(-1)  # nominally in [-6, 6]; block-scale rounding can push |x| slightly past 6
+    midpoints = torch.tensor(_FP4_E2M1_MIDPOINTS, dtype=torch.float32, device=w.device)
+    magnitude = torch.bucketize(scaled.abs().clamp(max=FP4_E2M1_MAX), midpoints).to(torch.uint8)
+    codes = torch.where(scaled < 0, magnitude | 8, magnitude).reshape(*row_shape, k)
+    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)  # low nibble = even column
+    return packed.contiguous(), block_scale.contiguous(), global_scale.contiguous()
+
+
+def quantize_nvfp4_modelopt(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize a 2-D ``[out, in]`` matrix with one tensor scale, as a ModelOpt NVFP4 checkpoint stores it.
+
+    Returns:
+        Tuple of (``weight``: ``uint8`` ``[out, in // 2]``, ``weight_scale``: ``float8_e4m3fn`` ``[out, in // 16]``,
+        ``weight_scale_2``: 0-dim ``float32``). :func:`dequantize_nvfp4` takes ``weight_scale_2`` expanded to one
+        value per row.
+    """
+    amax = weight.to(torch.float32).abs().amax()
+    tensor_scale = torch.where(amax > 0, amax / (FP4_E2M1_MAX * FP8_E4M3_MAX), torch.ones_like(amax))
+    packed, block_scale, _ = quantize_nvfp4(weight, global_scale=tensor_scale)
+    return packed, block_scale, tensor_scale.reshape(())
+
+
+_NVFP4_EXPERT_TENSOR = re.compile(
+    r"\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.(weight|weight_scale|weight_scale_2)$"
+)
+_NVFP4_EXPERT_TENSOR_DTYPES = {"weight": ("U8", "I8"), "weight_scale": ("F8_E4M3",), "weight_scale_2": ("F32",)}
+
+
+def is_nvfp4_expert_tensor_name(key: str, *, suffix: str | None = None) -> bool:
+    """Return whether ``key`` names a routed-expert ModelOpt tensor (``...experts.{E}.{proj}.{suffix}``).
+
+    Args:
+        key: HF tensor name.
+        suffix: Restrict the match to ``weight``, ``weight_scale`` or ``weight_scale_2``; any of them when ``None``.
+    """
+    match = _NVFP4_EXPERT_TENSOR.search(key)
+    return match is not None and (suffix is None or match.group(1) == suffix)
+
+
+def read_nvfp4_quant_config(checkpoint_dir: str) -> tuple[str | None, int | None]:
+    """Return ``(quant_algo, group_size)`` of a checkpoint directory, or ``(None, None)`` without metadata.
+
+    ModelOpt writes ``hf_quant_config.json`` (``quantization.quant_algo`` / ``group_size``); some exports mirror it
+    in ``config.json``'s ``quantization_config``. Bridge's HF config loader drops ``quantization_config`` before the
+    config is saved again, so the files are read directly.
+    """
+    hf_quant = os.path.join(checkpoint_dir, "hf_quant_config.json")
+    config_json = os.path.join(checkpoint_dir, "config.json")
+    if os.path.exists(hf_quant):
+        with open(hf_quant) as f:
+            q = json.load(f).get("quantization", {})
+        group_size = q.get("group_size")
+        return q.get("quant_algo"), (int(group_size) if group_size is not None else None)
+    if os.path.exists(config_json):
+        with open(config_json) as f:
+            q = json.load(f).get("quantization_config") or {}
+        groups = q.get("config_groups") or {}
+        sizes = {g.get("weights", {}).get("group_size") for g in groups.values() if isinstance(g, dict)}
+        # TODO(#7199): Handle mixed or missing config-group sizes explicitly rather than
+        # falling back to a top-level value that can hide unsupported group sizes.
+        group_size = sizes.pop() if len(sizes) == 1 else q.get("group_size")
+        return q.get("quant_algo"), (int(group_size) if group_size is not None else None)
+    return None, None
+
+
+def is_nvfp4_export(checkpoint_dir: str) -> bool:
+    """Return whether a checkpoint directory declares ModelOpt NVFP4 quantization (any group size)."""
+    quant_algo, _ = read_nvfp4_quant_config(checkpoint_dir)
+    return quant_algo is not None and str(quant_algo).upper() == "NVFP4"
+
+
+def validate_nvfp4_export(checkpoint_dir: str) -> None:
+    """Check a checkpoint's quantization metadata and routed-expert tensor layout before its packed experts load.
+
+    The packed expert storage implements NVFP4 with 16-column blocks and experts-only quantization (dense
+    projections, attention, router, norms and embeddings stay in floating point and load through the ordinary
+    mappings). The safetensors headers of a local checkpoint are checked against the per-expert layout the mappings
+    read: every routed-expert projection must carry ``weight`` (``U8`` or ``I8`` codes, ``[out, in / 2]``),
+    ``weight_scale`` (``F8_E4M3``, ``[out, in / 16]``) and a scalar ``F32`` ``weight_scale_2``. The weight import
+    enforces shapes only and copies with dtype conversion, so a wrongly typed export would otherwise load silently.
+
+    Args:
+        checkpoint_dir: Local HF checkpoint directory. A directory without safetensors files skips the header check.
+
+    Raises:
+        ValueError: If the metadata names another algorithm or block size, or an expert tensor has another dtype or
+            an inconsistent shape, or no routed-expert tensors are found.
+    """
+    quant_algo, group_size = read_nvfp4_quant_config(checkpoint_dir)
+    if quant_algo is None and group_size is None:
+        logger.warning(
+            "%s has no hf_quant_config.json / quantization_config: cannot verify it is an NVFP4 (group 16) export",
+            checkpoint_dir,
+        )
+    else:
+        if str(quant_algo).upper() != "NVFP4":
+            raise ValueError(
+                f"{checkpoint_dir}: expert_weight_format='nvfp4' needs a ModelOpt NVFP4 checkpoint, found "
+                f"quant_algo={quant_algo!r}"
+            )
+        if group_size is not None and group_size != NVFP4_BLOCK_SIZE:
+            raise ValueError(
+                f"{checkpoint_dir}: NVFP4 group_size={group_size} is not supported; the packed storage uses "
+                f"{NVFP4_BLOCK_SIZE}-column blocks"
+            )
+    _validate_nvfp4_expert_tensor_headers(checkpoint_dir)
+
+
+def _read_safetensors_header(file_name: str) -> dict:
+    """Parse the JSON header of one safetensors file without reading its tensors."""
+    with open(file_name, "rb") as stream:
+        header_size = int.from_bytes(stream.read(8), "little")
+        return json.loads(stream.read(header_size))
+
+
+def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str) -> None:
+    """Check the dtype and shape of every routed-expert tensor in the checkpoint's safetensors headers."""
+    # TODO(#7199): Reuse ModelOpt format metadata/reader where available and explicitly
+    # validate supported layouts. Cover fused gate_up names, alternate expert names, and
+    # per-channel/per-expert scales instead of assuming separate projections and scalar
+    # weight_scale_2 with fixed code/scale dtypes.
+    files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
+    if not files:
+        return
+    # "<...>.experts.{E}.{proj}" -> {suffix: shape}
+    projections: dict[str, dict[str, list[int]]] = {}
+    for file_name in files:
+        for key, entry in _read_safetensors_header(file_name).items():
+            match = _NVFP4_EXPERT_TENSOR.search(key)
+            if match is None:
+                continue
+            suffix = match.group(1)
+            dtype = entry.get("dtype")
+            if dtype not in _NVFP4_EXPERT_TENSOR_DTYPES[suffix]:
+                raise ValueError(
+                    f"{key}: expected dtype {' or '.join(_NVFP4_EXPERT_TENSOR_DTYPES[suffix])} for a ModelOpt NVFP4 "
+                    f"expert {suffix}, found {dtype!r}; expert_weight_format='nvfp4' needs an experts-only NVFP4 "
+                    "export"
+                )
+            projections.setdefault(key[: -len(suffix) - 1], {})[suffix] = list(entry.get("shape", []))
+    if not projections:
+        raise ValueError(
+            f"{checkpoint_dir}: no routed-expert weight / weight_scale / weight_scale_2 tensors found; "
+            "expert_weight_format='nvfp4' needs an experts-only ModelOpt NVFP4 export"
+        )
+    for name, shapes in projections.items():
+        missing = [suffix for suffix in _NVFP4_EXPERT_TENSOR_DTYPES if suffix not in shapes]
+        if missing:
+            raise ValueError(f"{name}: missing {missing} in the checkpoint (ModelOpt NVFP4 layout)")
+        weight, scales, tensor_scale = shapes["weight"], shapes["weight_scale"], shapes["weight_scale_2"]
+        if (
+            len(weight) != 2
+            or len(scales) != 2
+            or scales[0] != weight[0]
+            or scales[1] * NVFP4_BLOCK_SIZE != weight[1] * 2
+        ):
+            raise ValueError(
+                f"{name}: weight_scale shape {scales} does not match packed weight shape {weight} "
+                f"(one float8_e4m3fn scale per {NVFP4_BLOCK_SIZE} columns)"
+            )
+        if math.prod(tensor_scale) != 1:
+            raise ValueError(f"{name}: weight_scale_2 must be a scalar, found shape {tensor_scale}")
+    # One geometry for every routed expert: equal gate and up projections (they are fused row-wise), a down
+    # projection that inverts them, and the same shapes in every expert of every layer.
+    experts: dict[str, dict[str, list[int]]] = {}
+    for name, shapes in projections.items():
+        expert, _, projection = name.rpartition(".")
+        experts.setdefault(expert, {})[projection] = shapes["weight"]
+    geometry = None
+    for expert, weights in sorted(experts.items()):
+        missing = [projection for projection in ("gate_proj", "up_proj", "down_proj") if projection not in weights]
+        if missing:
+            raise ValueError(f"{expert}: missing projections {missing} in the checkpoint (ModelOpt NVFP4 layout)")
+        gate, up, down = weights["gate_proj"], weights["up_proj"], weights["down_proj"]
+        if gate != up:
+            raise ValueError(
+                f"{expert}: gate_proj.weight {gate} and up_proj.weight {up} differ; the fused linear_fc1 needs "
+                "equal gate and up projections"
+            )
+        if down != [gate[1] * 2, gate[0] // 2]:
+            raise ValueError(
+                f"{expert}: down_proj.weight {down} does not invert gate_proj.weight {gate} "
+                f"(expected {[gate[1] * 2, gate[0] // 2]}: [hidden, inter / 2] packed codes for [inter, hidden / 2])"
+            )
+        if geometry is None:
+            geometry = (gate, down)
+        elif (gate, down) != geometry:
+            raise ValueError(
+                f"{expert}: projection shapes {gate} / {down} differ from {geometry[0]} / {geometry[1]} of the first "
+                "expert; all routed experts share one geometry"
+            )

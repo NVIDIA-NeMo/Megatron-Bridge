@@ -15,7 +15,7 @@ from __future__ import annotations
 import copy
 import inspect
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -24,7 +24,7 @@ from megatron.core.models.mimo import MimoModel
 from megatron.core.models.mimo.config.base_configs import MimoModelConfig
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import get_model_config, set_default_log_ranks
 
@@ -37,7 +37,7 @@ from megatron.bridge.models.megatron_mimo.megatron_mimo_builder import (
 )
 from megatron.bridge.models.megatron_mimo.megatron_mimo_config import MegatronMIMOParallelismConfig
 from megatron.bridge.models.megatron_mimo.megatron_mimo_ddp import wrap_megatron_mimo_model_distributed
-from megatron.bridge.models.model_provider import ModelProviderMixin
+from megatron.bridge.models.model_provider import ModelProviderMixin, _apply_mixed_precision_wrapper
 
 
 if TYPE_CHECKING:
@@ -150,6 +150,17 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
     # Cached grids after build_model() - used by data loading
     _grids: Optional[Dict[str, "HyperCommGrid"]] = field(default=None, repr=False)
 
+    # (parallelism config, default process group, grids, pg_collections) from the last process group creation.
+    # build_infra() reuses the groups while both keys are the same objects.
+    _process_group_cache: Optional[
+        Tuple[
+            MegatronMIMOParallelismConfig,
+            Optional[dist.ProcessGroup],
+            Dict[str, "HyperCommGrid"],
+            Dict[str, Optional[ProcessGroupCollection]],
+        ]
+    ] = field(default=None, init=False, repr=False, compare=False)
+
     # Freezing options
     freeze_language_model: bool = False
     freeze_modality_encoders: Dict[str, bool] = field(default_factory=dict)
@@ -184,9 +195,14 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
 
         self._sync_standard_provider_language_parallelism()
 
-        # MIMO conversion does not import/export MTP routes yet.
-        # TODO: Remove this override once Megatron-LM's MegatronMIMO path supports MTP.
-        if hasattr(standard_provider, "mtp_num_layers"):
+        # MimoModel forwards MTP token metadata to the language model, but only
+        # providers whose ``build_language_model_spec`` actually wires the MTP
+        # block advertise ``mimo_supports_mtp``. Others keep MTP disabled so the
+        # constructed model and the HF export agree on the absence of MTP weights.
+        # A zero layer count also becomes None, so "no MTP" has a single spelling.
+        if hasattr(standard_provider, "mtp_num_layers") and (
+            not getattr(standard_provider, "mimo_supports_mtp", False) or not standard_provider.mtp_num_layers
+        ):
             setattr(standard_provider, "mtp_num_layers", None)
 
         if self.language_model_spec is None:
@@ -249,8 +265,12 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
         """Build MegatronMIMO parallelism infrastructure.
 
         This method builds HyperCommGrids, ProcessGroupCollections, and topology
-        for MegatronMIMO's heterogeneous parallelism. It is idempotent and does not
-        mutate provider state (results are not cached).
+        for MegatronMIMO's heterogeneous parallelism. The grids and their process
+        groups are created by the first call and reused while
+        ``megatron_mimo_parallelism_config`` and the default process group are the
+        same objects, so ``provide()``, ``provide_distributed_model()`` and the
+        training loop share one set of process groups instead of each creating its
+        own. Topology and output dimensionality are derived again on every call.
 
         Can be called before or after provide(). Call finalize() first to
         validate the parallelism configuration.
@@ -260,10 +280,9 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
             and the list of modules this rank participates in.
         """
         if self.megatron_mimo_parallelism_config is not None:
-            grids = build_hypercomm_grids(self.megatron_mimo_parallelism_config)
+            grids, pg_collections = self._get_or_create_process_groups(self.megatron_mimo_parallelism_config)
             language_grid = grids.get(MIMO_LANGUAGE_MODULE_KEY)
             set_default_log_ranks({0, language_grid.rank_offset} if language_grid is not None else {0})
-            pg_collections = self._get_pg_collections_from_grids(grids)
         else:
             grids = {}
             pg_collections = {}
@@ -295,6 +314,26 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
             participating_modules=participating_modules,
             module_output_ndim=output_ndim,
         )
+
+    def _get_or_create_process_groups(
+        self,
+        megatron_mimo_parallelism_config: MegatronMIMOParallelismConfig,
+    ) -> Tuple[Dict[str, "HyperCommGrid"], Dict[str, Optional[ProcessGroupCollection]]]:
+        """Return the HyperCommGrids and ProcessGroupCollections, creating their process groups once.
+
+        Creating the groups is collective over the default process group, and every created group can
+        hold its own NCCL communicator, so the groups are reused while the parallelism config and the
+        default process group are the same objects. Each call returns new dicts over the same grids
+        and collections.
+        """
+        default_group = dist.group.WORLD
+        cache = self._process_group_cache
+        if cache is None or cache[0] is not megatron_mimo_parallelism_config or cache[1] is not default_group:
+            grids = build_hypercomm_grids(megatron_mimo_parallelism_config)
+            pg_collections = self._get_pg_collections_from_grids(grids)
+            cache = (megatron_mimo_parallelism_config, default_group, grids, pg_collections)
+            object.__setattr__(self, "_process_group_cache", cache)
+        return dict(cache[2]), dict(cache[3])
 
     def _get_pg_collections_from_grids(
         self,
@@ -480,7 +519,9 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
         if llm_pg is not None:
             mimo_model_kwargs["cp_group"] = llm_pg.cp
             mimo_model_kwargs["tp_group"] = llm_pg.tp
-        megatron_mimo_model = MimoModel(mimo_model_config, **mimo_model_kwargs)
+        # A family may need to unpack auxiliary features from its modality payload.
+        model_class = getattr(self.standard_provider, "mimo_model_class", MimoModel)
+        megatron_mimo_model = model_class(mimo_model_config, **mimo_model_kwargs)
 
         # Apply freezing
         self._apply_freezing(megatron_mimo_model)
@@ -507,6 +548,9 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
             ]
         ] = None,
         post_wrap_hook: Optional[Callable[[List[MegatronModule]], List[MegatronModule]]] = None,
+        *,
+        use_layer_wise_distributed_optimizer: bool = False,
+        use_layer_wise_param_layout: bool = False,
     ) -> List[MegatronModule]:
         """Build MegatronMIMO model with heterogeneous parallelism and DDP wrapping.
 
@@ -540,6 +584,9 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
             init_model_with_meta_device: Initialize model on meta device.
             pre_wrap_hook: Callable(s) to modify model before wrapping.
             post_wrap_hook: Callable to modify model after wrapping.
+            use_layer_wise_distributed_optimizer: Build shard-aligned layouts for layer-wise optimizers.
+            use_layer_wise_param_layout: Use shard-aligned DDP buffers for LayerWise optimizers.
+                False retains compact DDP buffers and variable-size parameter synchronization.
 
         Returns:
             List containing the wrapped MimoModel.
@@ -601,9 +648,9 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
         use_fp16 = fp16 if fp16 is not None else self.fp16
         use_bf16 = bf16 if bf16 is not None else self.bf16
         if use_fp16:
-            model_list = [m.half() for m in model_list]
+            model_list = _cast_model_dtype_except_fp32_marked(model_list, torch.half)
         elif use_bf16:
-            model_list = [m.bfloat16() for m in model_list]
+            model_list = _cast_model_dtype_except_fp32_marked(model_list, torch.bfloat16)
 
         # Ensure frozen parameters are on GPU before DDP wrapping.
         # DDP only manages requires_grad=True params, so frozen ones must be
@@ -620,6 +667,8 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
                     megatron_mimo_parallelism_config=self.megatron_mimo_parallelism_config,
                     grids=infra.module_to_grid_map,
                     pg_collections=infra.pg_collections,
+                    use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
+                    use_layer_wise_param_layout=use_layer_wise_param_layout,
                 )
                 for m in model_list
             ]
@@ -733,6 +782,20 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
                     "Call torch.distributed.init_process_group() first."
                 )
             self.megatron_mimo_parallelism_config.finalize(dist.get_world_size())
+
+
+def _cast_model_dtype_except_fp32_marked(model_list: List[MegatronModule], dtype: torch.dtype) -> List[MegatronModule]:
+    """Cast floating-point parameters/buffers to ``dtype`` like ``Float16Module`` does.
+
+    A blanket ``module.bfloat16()`` would also truncate tensors that MCore keeps
+    in FP32 on purpose (``keep_in_fp32`` marks, MoE router ``expert_bias``),
+    which then round-trips lossily through checkpoint conversion.
+    """
+    return _apply_mixed_precision_wrapper(
+        model_list,
+        None,
+        lambda _config, module: convert_module_to_dtype_except_fp32_marked(module, dtype),
+    )
 
 
 def _build_default_mimo_modality_submodules_spec(standard_provider: object) -> Dict[str, ModuleSpec]:

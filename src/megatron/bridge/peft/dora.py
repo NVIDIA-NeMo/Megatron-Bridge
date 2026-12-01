@@ -21,7 +21,7 @@ from torch import nn
 from megatron.bridge.peft.base import PEFT
 from megatron.bridge.peft.dora_layers import DoRALinear, ParallelLinearDoRAAdapter
 from megatron.bridge.peft.module_matcher import ModuleMatcher
-from megatron.bridge.peft.utils import get_adapter_attributes_from_linear
+from megatron.bridge.peft.utils import get_adapter_attributes_from_linear, is_packed_expert_linear
 
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,12 @@ class DoRA(PEFT, ModuleMatcher):
 
         if (ans := self.match(m, name, prefix)) is not None:
             _, full_name = ans
+            if is_packed_expert_linear(m):
+                raise NotImplementedError(
+                    f"DoRA cannot wrap {full_name}: its magnitude is initialized from the base weight, and packed "
+                    "NVFP4 experts (expert_weight_format='nvfp4') hold codes and scales instead of a weight tensor. "
+                    "Use LoRA on packed experts."
+                )
             attrs = get_adapter_attributes_from_linear(m)
             logger.info(f"Adding DoRA to: {full_name}")
             adapter = ParallelLinearDoRAAdapter(

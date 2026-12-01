@@ -104,3 +104,13 @@ uv run python examples/training_features/long_context/dynamic_context_parallel.p
 The `qwen3_600m_sft_128k.sh` and `qwen3_600m_sft_yarn_128k.sh` scripts are
 separate long-context SFT launch examples. They are real training launch
 scripts, unlike the DCP packing demo above.
+
+## Qwen3.5-35B-A3B with Dynamic Context Parallel
+
+The full-model Qwen3.5-35B-A3B example with dynamic context parallelism lives in
+[`examples/agentic_sft`](../../agentic_sft/README.md). It trains the full 40-layer
+model with static or dynamic CP on one four-GPU GB200 node, on generated
+mixed-length data, and compares the two modes on identical inputs.
+
+For the reference recipe, the configuration rules, and measurements on real
+CoderForge data, see `docs/training/dynamic-context-parallel.md`.

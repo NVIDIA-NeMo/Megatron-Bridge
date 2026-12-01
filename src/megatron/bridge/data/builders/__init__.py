@@ -6,6 +6,11 @@ from megatron.bridge.data.builders.direct_hf_sft import (
     DirectHFSFTDatasetConfig,
     direct_hf_sft_train_valid_test_datasets_provider,
 )
+from megatron.bridge.data.builders.dpo import (
+    DPODatasetBuilder,
+    DPODatasetConfig,
+    dpo_train_valid_test_datasets_provider,
+)
 from megatron.bridge.data.builders.energon import (
     EnergonDatasetBuilder,
     EnergonDatasetConfig,
@@ -19,6 +24,11 @@ from megatron.bridge.data.builders.gpt_sft import (
     GPTSFTDatasetBuilder,
     GPTSFTDatasetConfig,
     gpt_sft_train_valid_test_datasets_provider,
+)
+from megatron.bridge.data.builders.mock_gpt_sft import (
+    MockGPTSFTDatasetBuilder,
+    MockGPTSFTDatasetConfig,
+    mock_gpt_sft_train_valid_test_datasets_provider,
 )
 from megatron.bridge.data.builders.mock_vlm_sft import (
     MockVLMSFTDatasetBuilder,
@@ -41,6 +51,8 @@ FinetuningDatasetConfig = _gpt_sft.FinetuningDatasetConfig
 
 
 __all__ = [
+    "DPODatasetBuilder",
+    "DPODatasetConfig",
     "GPTSFTDatasetBuilder",
     "GPTSFTDatasetConfig",
     "ChatSFTPreprocessingConfig",
@@ -53,13 +65,17 @@ __all__ = [
     "HFEnergonTaskEncoderConfig",
     "QwenVLEnergonTaskEncoderConfig",
     "NemotronOmniEnergonTaskEncoderConfig",
+    "MockGPTSFTDatasetBuilder",
+    "MockGPTSFTDatasetConfig",
     "MockVLMSFTDatasetBuilder",
     "MockVLMSFTDatasetConfig",
     "PromptCompletionSFTPreprocessingConfig",
     "SFTPreprocessingConfig",
+    "dpo_train_valid_test_datasets_provider",
     "gpt_sft_train_valid_test_datasets_provider",
     "direct_hf_sft_train_valid_test_datasets_provider",
     "energon_train_valid_test_datasets_provider",
+    "mock_gpt_sft_train_valid_test_datasets_provider",
     "mock_vlm_sft_train_valid_test_datasets_provider",
     # Deprecated compatibility exports.
     "FinetuningDatasetBuilder",

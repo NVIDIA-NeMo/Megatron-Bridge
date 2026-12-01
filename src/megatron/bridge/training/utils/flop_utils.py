@@ -13,9 +13,10 @@
 # limitations under the License.
 
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import torch
@@ -30,7 +31,12 @@ from megatron.core.utils import get_attr_wrapped_model
 
 from megatron.bridge.data.packing.algorithms import calculate_avg_seqlen
 from megatron.bridge.peft.lora import LoRA
-from megatron.bridge.training.config import ConfigContainer
+from megatron.bridge.training.config import (
+    ConfigContainer,
+    GPTDatasetConfig,
+    GPTFIMDatasetConfig,
+    MockGPTDatasetConfig,
+)
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
 
 
@@ -151,6 +157,26 @@ def _accumulator_to_int(value) -> int:
     return 0
 
 
+def requires_global_flops_reduce(dataset_config: object) -> bool:
+    """Return whether dataset batches require exact data-parallel FLOP sums.
+
+    Only the built-in fixed-length pretraining datasets guarantee identical
+    sequence statistics across DP ranks. SFT and custom loaders can vary both
+    sequence lengths and batch sizes, even when their config declares a maximum
+    length. Use the same configuration-based decision on every rank, never a
+    comparison between a local batch length and that maximum.
+
+    Args:
+        dataset_config: The training dataset configuration or custom provider.
+
+    Returns:
+        Whether to sum runtime statistics over the pure data-parallel group.
+    """
+    # Exact types avoid granting custom subclasses a fixed-shape guarantee.
+    fixed_pretraining = type(dataset_config) in (GPTDatasetConfig, GPTFIMDatasetConfig, MockGPTDatasetConfig)
+    return not fixed_pretraining or getattr(dataset_config, "dataloader_type", None) == "external"
+
+
 def resolve_global_flops_runtime_stats(
     state,
     *,
@@ -169,12 +195,12 @@ def resolve_global_flops_runtime_stats(
     products) and reduces them to global totals across the
     data-parallel group.
 
-    Under variable-length (THD packed) training the per-rank ``Σᵢ sᵢ²`` can
-    differ across DP ranks, so a single SUM all-reduce over ``dp_group`` is used
-    to get the exact global sum. Dense BSHD training never requests this reduce:
-    every DP rank contributes the same fixed sequence statistics, so
-    extrapolating ``local * data_parallel_size`` is exact and avoids an
-    unnecessary collective.
+    Variable-length dense and THD packed batches can differ across DP ranks,
+    so a single SUM all-reduce over ``dp_group`` gives the exact global sum.
+    The training loop initializes the reduction flag from the dataset contract;
+    packed, vision, and cross-attention collectors may additionally enable it.
+    Built-in fixed-length pretraining keeps the ``local * data_parallel_size``
+    fast path and avoids an unnecessary collective.
 
     Args:
         state: Object carrying the ``_flops_*`` accumulators (``GlobalState``).
@@ -392,7 +418,8 @@ def accumulate_flops_metadata(
       (dense / non-packed) or degenerate, the host-int BSHD fallback
       ``mbs * dense_seq_len²`` is accumulated instead (bit-exact with the
       pre-fix value). ``dense_seq_len`` is ``config_seq_len`` when provided,
-      otherwise ``tokens.shape[1]``.
+      otherwise ``tokens.shape[1]`` for unsharded inputs. Dense CP-sharded
+      inputs require an explicit positive ``config_seq_len``.
     - ``_flops_vision_patches``: legacy total patch-count approximation.
     - ``_flops_vision_patch_sum``, ``_flops_vision_patch_sq_sum``, and
       ``_flops_vision_merged_token_sum``: exact additive ViT statistics that
@@ -414,18 +441,19 @@ def accumulate_flops_metadata(
     attention FLOPS by a large factor: actual attention work is Σᵢ sᵢ²,
     not (Σᵢ sᵢ)². Using ``cu_seqlens`` here closes that gap.
 
-    Set ``context_parallel_size`` only when packed ``tokens`` have already been
+    Set ``context_parallel_size`` only when ``tokens`` have already been
     CP-sharded but ``cu_seqlens`` still describes the full sequences, as in
     ``gpt_step``. Callers accumulating before CP slicing, such as VLM steps,
-    must leave it at 1. Only the token-linear count is rescaled; attention
-    statistics are already global within CP and are reduced over pure DP later.
+    must leave it at 1. For packed inputs, only the token-linear count is
+    rescaled; attention statistics are already global within CP and are reduced
+    over pure DP later. For dense inputs, pass the full sequence length explicitly
+    rather than inferring model work from a CP-local tensor.
     """
     if vp_stage not in (None, 0) or tokens is None:
         return
 
     mbs = tokens.shape[0]
     tensor_seq_len = tokens.shape[1]
-    dense_seq_len = config_seq_len if isinstance(config_seq_len, int) and config_seq_len > 0 else tensor_seq_len
 
     # THD attention term Σᵢ sᵢ², computed inline from cu_seqlens. The squared
     # sub-sequence lengths stay on-device (``_scalar_sum_for_accumulator`` returns a
@@ -441,6 +469,12 @@ def accumulate_flops_metadata(
     else:
         # No cu_seqlens (dense / non-packed) or a degenerate pack with no real
         # sub-sequences → BSHD fallback (single pack-length sequence).
+        has_full_seq_len = (
+            isinstance(config_seq_len, int) and not isinstance(config_seq_len, bool) and config_seq_len > 0
+        )
+        if context_parallel_size > 1 and not has_full_seq_len:
+            raise ValueError("Dense CP-sharded FLOP metadata requires a positive full config_seq_len.")
+        dense_seq_len = config_seq_len if has_full_seq_len else tensor_seq_len
         _add_flops_accumulator(state, "_flops_seqlen_sum", mbs * dense_seq_len)
         _add_flops_accumulator(state, "_flops_seqlen_sq_sum", mbs * dense_seq_len**2)
 
@@ -490,10 +524,10 @@ def accumulate_flops_metadata(
 def _get_vision_config(cfg: ConfigContainer):
     """Return a direct or thinker-nested vision config when available."""
     vision_config = getattr(cfg.model, "vision_config", None)
-    if vision_config is not None:
-        return vision_config
-    thinker_config = getattr(cfg.model, "thinker_config", None)
-    return getattr(thinker_config, "vision_config", None)
+    if vision_config is None:
+        thinker_config = getattr(cfg.model, "thinker_config", None)
+        vision_config = getattr(thinker_config, "vision_config", None)
+    return SimpleNamespace(**vision_config) if isinstance(vision_config, Mapping) else vision_config
 
 
 def vit_flops_from_patch_stats(
@@ -504,6 +538,9 @@ def vit_flops_from_patch_stats(
     merged_token_sum: int | torch.Tensor,
 ) -> int | torch.Tensor:
     """Calculate ViT FLOPS from additive per-attention-sequence statistics."""
+    estimator = getattr(cfg.model, "estimate_vision_flops", None)
+    if estimator is not None:
+        return estimator(patch_sum=patch_sum, patch_squared_sum=patch_squared_sum, merged_token_sum=merged_token_sum)
     vision_config = _get_vision_config(cfg)
     if vision_config is None:
         return 0
@@ -684,6 +721,19 @@ def num_floating_point_operations(
     """
     peft = getattr(cfg, "peft", None)
     is_lora = isinstance(peft, LoRA)
+    estimator = getattr(cfg.model, "estimate_flops", None)
+    if estimator is not None and peft is None:
+        language_flops = estimator(
+            batch_size=batch_size,
+            seqlen_sum=seqlen_sum,
+            seqlen_squared_sum=seqlen_squared_sum,
+        )
+        # Legacy callers only know aggregate patches; retain their equal-image approximation.
+        vision_flops = 0
+        if num_vision_patches > 0:
+            patches_per_image = num_vision_patches / batch_size if batch_size > 0 else num_vision_patches
+            vision_flops = vit_flops(cfg, batch_size, patches_per_image)
+        return language_flops + vision_flops
     runtime_flops_estimator = getattr(cfg.model, "_get_num_floating_point_operations_with_runtime_stats", None)
     if runtime_flops_estimator is not None and not is_lora:
         return runtime_flops_estimator(
@@ -692,6 +742,24 @@ def num_floating_point_operations(
             seqlen_squared_sum=seqlen_squared_sum,
             cross_seqlen_sum=cross_seqlen_sum,
             cross_seqlen_product_sum=cross_seqlen_product_sum,
+        )
+
+    if (
+        not is_lora
+        and getattr(cfg.model, "experimental_attention_variant", None) == "kda"
+        and getattr(cfg.model, "hybrid_layer_pattern", None)
+        and hasattr(cfg.model, "transformer")
+    ):
+        # Core's native Hybrid counter includes KDA, MLA, AttnRes and MTP.
+        # The generic Bridge Hybrid counter below only counts the older symbols.
+        from megatron.training.training import num_floating_point_operations as native_hybrid_flops
+
+        return native_hybrid_flops(
+            cfg.model,
+            batch_size,
+            sequence_length=cfg.dataset.seq_length,
+            total_real_tokens_in_batch=seqlen_sum,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum,
         )
 
     # Compute effective sequence length from actual values or fall back to config.
@@ -1034,7 +1102,7 @@ def num_floating_point_operations(
     def dsv4_attention_terms(compress_ratios: list[int]) -> tuple[float, float]:
         """Return token-linear and sequence-quadratic DSv4 attention FLOPs."""
         # DeepSeek-V4 hybrid MLA uses sparse attention instead of the full
-        # core-attention terms used by DeepSeek-V2/V3 MLA. Projection costs
+        # core-attention terms used by DeepSeek-V3 MLA. Projection costs
         # are accounted here; sparse attention, compressor, and indexer
         # costs are added below.
         q_lora_rank = getattr(cfg.model, "q_lora_rank", None)
@@ -1554,9 +1622,9 @@ def num_floating_point_operations(
                 gdn_self_attn_per_layer * num_gdn_layers + standard_self_attn_per_layer * num_standard_attn_layers
             )
 
-        # Handle Kimi K3's KDA (Kimi Delta Attention) hybrid schedule. The K3 provider
-        # subclasses MLAModelProvider, so the branches above cost every layer as MLA --
-        # including the quadratic core-attention term. Layers listed in `kimi_kda_layers`
+        # Handle Kimi K3's KDA (Kimi Delta Attention) schedule. The MLA estimator
+        # above initially costs every logical block as full MLA attention.
+        # Layers listed in `kimi_kda_layers`
         # are linear-attention blocks instead, so replace their share of the MLA cost
         # with the KDA per-layer cost.
         kimi_kda_layers = getattr(cfg.model, "kimi_kda_layers", None)
@@ -1676,6 +1744,39 @@ def num_floating_point_operations(
     # layer plus GQA, output gates, sliding attention, logits, and vision work.
     if getattr(cfg.model, "hybrid_attention_layers_include_mlp", False):
         return transformer_flops()
+
+    # GLM's split Hybrid graph has the same arithmetic as its paired DSA/MoE
+    # blocks. Reuse the DSA estimator in logical coordinates (including top-k
+    # reuse and MTP) rather than counting D as ordinary multi-head attention.
+    pattern = getattr(cfg.model, "hybrid_layer_pattern", None)
+    if pattern and getattr(cfg.model, "experimental_attention_variant", None) == "dsa":
+        import copy
+
+        main = pattern.split("/")[0].replace("|", "")
+        if len(main) % 2 == 0 and all(main[i : i + 2] in ("D-", "DE") for i in range(0, len(main), 2)):
+            cfg = copy.copy(cfg)
+            cfg.model = copy.copy(cfg.model)
+            if hasattr(cfg.model, "transformer"):
+                cfg.model.transformer = copy.copy(cfg.model.transformer)
+            cfg.model.num_layers = len(main) // 2
+            cfg.model.moe_layer_freq = [int(main[i] == "E") for i in range(1, len(main), 2)]
+            return transformer_flops()
+
+    # Kimi splits each logical block into KDA/MLA attention and a dense/MoE
+    # layer. Reuse its paired-block estimator so K and + retain their costs.
+    if pattern and getattr(cfg.model, "kimi_linear_num_heads", None):
+        import copy
+
+        main = pattern.split("/")[0].replace("|", "")
+        if len(main) % 2 == 0 and all(main[i : i + 2] in ("K-", "KE", "+-", "+E") for i in range(0, len(main), 2)):
+            cfg = copy.copy(cfg)
+            cfg.model = copy.copy(cfg.model)
+            if hasattr(cfg.model, "transformer"):
+                cfg.model.transformer = copy.copy(cfg.model.transformer)
+            cfg.model.num_layers = len(main) // 2
+            cfg.model.moe_layer_freq = [int(layer == "E") for layer in main[1::2]]
+            cfg.model.kimi_kda_layers = tuple(i + 1 for i, layer in enumerate(main[::2]) if layer == "K")
+            return transformer_flops()
 
     # Main entrypoint for FLOPs calculation. Mirror MCore's hybrid detection:
     # a physical hybrid pattern is sufficient to select hybrid accounting.
