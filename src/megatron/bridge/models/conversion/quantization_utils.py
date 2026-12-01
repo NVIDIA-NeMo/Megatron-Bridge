@@ -690,6 +690,9 @@ def quantize_to_int4(
 # scale once per output row, so a fused gate/up projection carries the two tensor scales of its halves exactly.
 # ---------------------------------------------------------------------------
 
+# TODO(#7199): Reuse ModelOpt NVFP4QTensor codec and export-format utilities through the
+# optional ModelOpt dependency, keeping Bridge mappings here instead of duplicating format
+# logic. Account for ModelOpt scale layouts, including swizzled and per-expert scales.
 NVFP4_BLOCK_SIZE = 16
 # Smallest positive e4m3 value (a subnormal, 2^-9): the smallest block scale the format can store. Zero blocks get
 # this scale and all-zero codes, which decodes to exactly zero.
@@ -784,6 +787,8 @@ def dequantize_nvfp4(
     return out
 
 
+# TODO(#7199): Reuse ModelOpt quantization/calibration rather than treating this per-row
+# helper or quantize_nvfp4_modelopt as exact reproductions of a ModelOpt export.
 def quantize_nvfp4(
     weight: torch.Tensor, *, global_scale: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -878,6 +883,8 @@ def read_nvfp4_quant_config(checkpoint_dir: str) -> tuple[str | None, int | None
             q = json.load(f).get("quantization_config") or {}
         groups = q.get("config_groups") or {}
         sizes = {g.get("weights", {}).get("group_size") for g in groups.values() if isinstance(g, dict)}
+        # TODO(#7199): Handle mixed or missing config-group sizes explicitly rather than
+        # falling back to a top-level value that can hide unsupported group sizes.
         group_size = sizes.pop() if len(sizes) == 1 else q.get("group_size")
         return q.get("quant_algo"), (int(group_size) if group_size is not None else None)
     return None, None
@@ -935,6 +942,10 @@ def _read_safetensors_header(file_name: str) -> dict:
 
 def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str) -> None:
     """Check the dtype and shape of every routed-expert tensor in the checkpoint's safetensors headers."""
+    # TODO(#7199): Reuse ModelOpt format metadata/reader where available and explicitly
+    # validate supported layouts. Cover fused gate_up names, alternate expert names, and
+    # per-channel/per-expert scales instead of assuming separate projections and scalar
+    # weight_scale_2 with fixed code/scale dtypes.
     files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
     if not files:
         return

@@ -273,6 +273,8 @@ NVFP4_LORA_TULU3_TRAIN_SPLIT = "train[:100000]"
 NVFP4_LORA_TULU3_VALIDATION_SPLIT = "train[100000:102048]"
 # Rank 0 packs the 100k-sample Tulu 3 slice while every other rank waits at the dataset barrier, which on a cold
 # cache takes longer than the 10-minute default collective timeout (the Automodel recipe sets 120 minutes).
+# TODO(#7199): Move the cold-data-packing timeout workaround to data preparation or an
+# explicit launch override instead of baking a 120-minute collective timeout into recipes.
 NVFP4_LORA_DISTRIBUTED_TIMEOUT_MINUTES = 120
 
 
