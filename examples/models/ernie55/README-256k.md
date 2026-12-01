@@ -20,7 +20,7 @@ git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
 git -C Megatron-Bridge fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C Megatron-Bridge checkout --detach aeec72b844cbb8b951300b738cea6ab4fddb59c5
 git clone https://github.com/NVIDIA/Megatron-LM.git
-git -C Megatron-LM fetch origin refs/pull/9506/head
+git -C Megatron-LM fetch https://github.com/jingqiny-99/Megatron-LM.git 32efd940666ed3efd8fbbaeacc2a75d9d7caa3c9
 git -C Megatron-LM checkout --detach 32efd940666ed3efd8fbbaeacc2a75d9d7caa3c9
 export BRIDGE=$WORK/Megatron-Bridge MCORE=$WORK/Megatron-LM
 export EX=$BRIDGE/examples/models/ernie55
@@ -148,7 +148,7 @@ The `false` and `true` arms use identical MoK macrobatches (16,384), expert rout
 
 #### Variable packed lengths with a fixed MoK workspace
 
-For training with variable packed lengths, set `max_local_tokens` to the largest **physical token count per EP rank in one microbatch**. The following optional helper builds the pinned standalone MoK wheel with the workspace backport. Run it inside the training environment even if the base image has its own MoK wheel. A separate checkout gives access to the build helper while the historical training sources in step 1 stay pinned.
+For training with variable packed lengths, set `max_local_tokens` to the largest **physical token count per EP rank in one microbatch**. The following helper builds the standalone MoK revision that implements workspace reuse and the routed-weight descriptor API. Run it inside the training environment even if the base image has its own MoK wheel. A separate checkout gives access to the build helper while the historical training sources in step 1 stay pinned.
 
 ```bash
 export BRIDGE_MOK_TOOLS=$WORK/Megatron-Bridge-mok-tools
@@ -253,7 +253,7 @@ Complete steps 1–3 for the environment, converted checkpoint and `source-12.js
 ```bash
 git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" checkout --detach 8bb9cf400372b8eb38ba9b656a8e5215a6f8d492
-git -C "$MCORE" fetch origin refs/pull/9506/head
+git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git 8882c2a3ee0d76a2a67af23affba89e43c29abf6
 git -C "$MCORE" checkout --detach 8882c2a3ee0d76a2a67af23affba89e43c29abf6
 python - "$DATA/source-12.jsonl" "$DATA/single1m.jsonl" <<'PY'
 import hashlib
@@ -323,13 +323,29 @@ Reusing the original forward's selected IDs, valid counts and FP32 scores within
 
 This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP, CP64/EP64, TP1/PP1/DP1, MBS1, MTP and eager execution. Each optimizer step accumulates 16 single-document rows of 1,048,576 positions. Full uniform recomputation groups two symbols. Bridge retains the original D selection for replay, overlaps the latent KV gather and computes the chunked main and MTP losses.
 
-1. Use the training environment from step 1. Set `WORK`, `MCORE` and `BRIDGE` to the shared workspace and both clones. Select the following sources and build the CUDA head before preparing inputs.
+1. Set up the shared environment and checkpoint from steps 1–3. Use fresh checkouts or save any local changes before switching revisions. In this configuration the standalone MoK package assembles the routed-weight descriptors and MCore supplies the expert views and replica gradients. Build the wheel inside the same Linux SM103 environment used for training. [MoK package PR](https://github.com/QiZhangNV/mixture-of-kittens/pull/11) · [MCore integration PR](https://github.com/NVIDIA/Megatron-LM/pull/9506) · [Bridge PR](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
 
 ```bash
+export MOK="$WORK/MoK-1m"
+git clone https://github.com/QiZhangNV/mixture-of-kittens.git "$MOK"
+git -C "$MOK" fetch origin refs/pull/11/head
+git -C "$MOK" checkout --detach 242e9452c90b595750876282415b3b957381cc32
+bash "$MOK/scripts/prepare_thunderkittens.sh"
+mkdir -p "$WORK/mok-1m-wheels"
+MOK_ARCH=SM103 MOK_BUILD_STRICT_BF16=0 python -m pip wheel --no-build-isolation --no-deps --no-cache-dir \
+  "$MOK" --wheel-dir "$WORK/mok-1m-wheels"
+# Run this install in every worker image/environment, or once in a shared Python environment.
+python -m pip install --force-reinstall --no-deps "$WORK"/mok-1m-wheels/*.whl
 git -C "$MCORE" fetch origin refs/pull/9506/head
-git -C "$MCORE" checkout --detach f60f7f8c2a6c7041520c0922c2e411186e539cde
-git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
-git -C "$BRIDGE" checkout --detach 4888dd5df5019fcc63e562d68b8f0620d776ec57
+git -C "$MCORE" checkout --detach 5d3a4643f49aa7153cfb8248561354878fe9d732
+git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" checkout --detach 7e6fd9facd88ba8279fbe46df946005b23ad8a20
+python - <<'PYGPU'
+from mok import _C, functional
+assert callable(functional.split_grouped_routed_weight) and callable(functional.make_split_routed_weight)
+assert not _C.strict_bf16_reference_situ
+print(functional.__file__, _C.__file__)
+PYGPU
 export EX="$BRIDGE/examples/models/ernie55"
 export PYTHONPATH="$MCORE:$BRIDGE/src:${PYTHONPATH:-}"
 export ERNIE55_CUDA_HEAD_LIBRARY="$WORK/libernie55_multimax_sm103.so"
@@ -564,13 +580,13 @@ The accuracy run uses the original Base weights, real router choices, one MTP la
 ```bash
 git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" worktree add --detach "$WORK/Bridge-accuracy" b336a6e6b48e15b5669b070fea1f57082b71fd68
-git -C "$MCORE" fetch origin refs/pull/9506/head
+git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git 6ce5dfe9c8c9988972f4a5123e1e6a6c51231636
 git -C "$MCORE" worktree add --detach "$WORK/MCore-accuracy" 6ce5dfe9c8c9988972f4a5123e1e6a6c51231636
 export BRIDGE=$WORK/Bridge-accuracy MCORE=$WORK/MCore-accuracy
 export EX=$BRIDGE/examples/models/ernie55
 ```
 
-**2. Build the BF16 MoK variant on a GB300.** Use the SM103 development environment from step 1. All workers must be able to read the resulting checkout and extension. The build generates the SiTU lookup table from BF16 inputs and FP32 elementary functions on the GPU.
+**2. Build the historical BF16 MoK variant on a GB300.** This section reproduces its original measurements using the patch shipped in the archived Bridge checkout selected in step 1. For the current MoK package use the single-document 1M instructions above. Use the SM103 development environment from step 1. All workers must be able to read the resulting checkout and extension. The build generates the SiTU lookup table from BF16 inputs and FP32 elementary functions on the GPU.
 
 ```bash
 export MOK=$WORK/MoK-accuracy

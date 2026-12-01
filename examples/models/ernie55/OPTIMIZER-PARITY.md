@@ -226,7 +226,7 @@ This second Bridge run groups two recomputed symbols and enables the original co
 ```bash
 git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
 git -C "$BRIDGE" checkout --detach c5ac3c22b772db7c433fe42614d60295b0a811b8
-git -C "$MCORE" fetch origin refs/pull/9506/head
+git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git 3ba272c0e128d6e0b5147142363710fcbcaa2671
 git -C "$MCORE" checkout --detach 3ba272c0e128d6e0b5147142363710fcbcaa2671
 export NCCL_ALGO=Ring
 capture_optimizer_bridge "$OPT/bridge-all-strict-g2" 2 ernie55-uniform-all-strict-g2 \
@@ -357,7 +357,7 @@ The optional `--next-heads` flag records the two optimizer updates above, then c
    ```bash
    git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git refs/heads/codex/archive-bridge-pr7000-20261201
    git -C "$BRIDGE" checkout --detach 2d88bee4a96060994fb4aaaf0d43857d1de8635a
-   git -C "$MCORE" fetch origin refs/pull/9506/head
+   git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git 3ba272c0e128d6e0b5147142363710fcbcaa2671
    git -C "$MCORE" checkout --detach 3ba272c0e128d6e0b5147142363710fcbcaa2671
    ```
 

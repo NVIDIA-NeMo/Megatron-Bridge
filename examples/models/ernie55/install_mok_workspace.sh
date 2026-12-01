@@ -3,8 +3,8 @@
 
 set -euxo pipefail
 
-# The backport applies to this standalone MoK revision.
-MOK_REVISION=ee7bdaba515fd3d557105d71809ec74cd523d5a1
+# The package owns both the workspace policy and the routed-weight descriptor API.
+MOK_REVISION=${MOK_REVISION:-242e9452c90b595750876282415b3b957381cc32}
 WHEEL_DIR=$(realpath -m "${1:?Usage: install_mok_workspace.sh <wheel directory>}")
 PYTHON="${UV_PROJECT_ENVIRONMENT:?Set UV_PROJECT_ENVIRONMENT to the training environment}/bin/python"
 
@@ -25,12 +25,10 @@ WHEEL_STAGE=$(mktemp -d)
 trap 'rm -rf "${WORK_DIR}" "${WHEEL_STAGE}"' EXIT
 
 git init "${WORK_DIR}"
-git -C "${WORK_DIR}" remote add origin https://github.com/QiZhangNV/mixture-of-kittens.git
+git -C "${WORK_DIR}" remote add origin https://github.com/jingqiny-99/mixture-of-kittens.git
 git -C "${WORK_DIR}" fetch --depth 1 origin "${MOK_REVISION}"
 git -C "${WORK_DIR}" checkout --detach "${MOK_REVISION}"
-patch_file="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/mok-workspace-capacity.patch"
-git -C "${WORK_DIR}" apply --check "${patch_file}"
-git -C "${WORK_DIR}" apply "${patch_file}"
+test "$(git -C "${WORK_DIR}" rev-parse HEAD)" = "${MOK_REVISION}"
 bash "${WORK_DIR}/scripts/prepare_thunderkittens.sh"
 
 export NVCC="${CUDA_HOME:-/usr/local/cuda}/bin/nvcc"

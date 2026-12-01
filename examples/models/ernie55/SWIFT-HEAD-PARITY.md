@@ -120,7 +120,17 @@ git -C "$BRIDGE" worktree add --detach "$WORK/ernie-head-tools" FETCH_HEAD
 export EX="$WORK/ernie-head-tools/examples/models/ernie55"
 ```
 
-The capture below runs one full GA16 update and records the first microbatch before any optimizer update. For the native comparison, set `BRIDGE_PARITY_MODE=native` and use `PARITY_MODE=native` in the Swift launcher. For the strict comparison, set `BRIDGE_PARITY_MODE=strict` and `PARITY_MODE=deterministic`, and use the strict BF16 MoK build in step 6c of the benchmark README for the Bridge run. Give each Swift run its own fresh `WORK` or capture directory. The two trainers load the same weights. Strict Bridge preserves the selected score order and uses a deterministic physical-key rule for ties. The original Swift D selector calls `torch.topk` and leaves its tie order to the implementation.
+The capture below runs one full GA16 update and records the first microbatch before any optimizer update. For the native comparison, set `BRIDGE_PARITY_MODE=native` and use `PARITY_MODE=native` in the Swift launcher. For the strict comparison, set `BRIDGE_PARITY_MODE=strict` and `PARITY_MODE=deterministic`, and install the SM103 strict-capable wheel below in the Bridge environment on every node. The reference settings in the launch command select the pre-FC2 arithmetic at runtime. Give each Swift run its own fresh `WORK` or capture directory. The two trainers load the same weights. Strict Bridge preserves the selected score order and uses a deterministic physical-key rule for ties. The original Swift D selector calls `torch.topk` and leaves its tie order to the implementation.
+
+Build the optional wheel on a GB300 using the same pinned MoK source and prepared ThunderKittens checkout as the 1M training run. Use a fresh wheel directory and a separate Python environment for strict capture. [Source pins and build prerequisites](README-256k.md#single-document-1m-with-gbs16-and-ga16)
+
+```bash
+mkdir -p "$WORK/mok-strict-1m-wheels"
+MOK_ARCH=SM103 MOK_BUILD_STRICT_BF16=1 python -m pip wheel --no-build-isolation --no-deps --no-cache-dir \
+  "$MOK" --wheel-dir "$WORK/mok-strict-1m-wheels"
+python -m pip install --force-reinstall --no-deps "$WORK"/mok-strict-1m-wheels/*.whl
+python -c 'from mok import _C; assert _C.strict_bf16_reference_situ'
+```
 
 ```bash
 export INPUT="$DATA/single1m.jsonl" DOCS=1 LOGS="$WORK/ernie1m-native-heads"
