@@ -271,7 +271,7 @@ def test_main_wires_the_pod_checkout_into_the_workloadrun(monkeypatch: pytest.Mo
 
     assert any(pod_scripts in part for part in command)
     assert [c["name"] for c in spec["initContainers"]] == ["megatron-bridge-clone"]
-    assert f"git fetch -q --depth 1 origin {'a' * 40}" in spec["initContainers"][0]["args"][0]
+    assert f"git fetch -q --depth 1 https://github.com/o/r.git {'a' * 40}" in spec["initContainers"][0]["args"][0]
     assert spec["volumes"] == [user_volume, nvcre_bridge.WORKSPACE_VOLUME]
     assert spec["volumeMounts"] == [user_mount, nvcre_bridge.WORKSPACE_MOUNT]
     assert submitted["script"].env["PYTHONPATH"].startswith(f"{pod_scripts.rstrip('/')}:")

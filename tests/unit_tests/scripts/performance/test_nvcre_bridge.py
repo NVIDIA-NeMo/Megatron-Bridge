@@ -145,8 +145,8 @@ def test_bridge_init_container_fetches_the_exact_commit() -> None:
     assert container["image"] == "nvcr.io/nvidia/nemo:26.08.01"  # the training image, which has git
     assert container["volumeMounts"] == [nvcre_bridge.WORKSPACE_MOUNT]
     script = container["args"][0]
-    assert f"git fetch -q --depth 1 origin {'a' * 40}" in script
-    assert "git remote add origin https://github.com/o/r.git" in script
+    assert f"git fetch -q --depth 1 https://github.com/o/r.git {'a' * 40}" in script
+    assert "git remote add" not in script  # would fail when the init container is retried
     assert "submodule" not in script  # only the Megatron-Bridge commit is fetched
     assert nvcre_bridge.BRIDGE_POD_ROOT in script
 

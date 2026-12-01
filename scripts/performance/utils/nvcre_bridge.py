@@ -85,8 +85,7 @@ def bridge_init_container(source: LocalBridge, image: str) -> dict[str, Any]:
         "set -ex",
         f"git init -q {BRIDGE_POD_ROOT}",
         f"cd {BRIDGE_POD_ROOT}",
-        f"git remote add origin {shlex.quote(source.url)}",
-        f"git fetch -q --depth 1 origin {shlex.quote(source.commit)}",
+        f"git fetch -q --depth 1 {shlex.quote(source.url)} {shlex.quote(source.commit)}",
         "git checkout -q FETCH_HEAD",
     ]
     return {
