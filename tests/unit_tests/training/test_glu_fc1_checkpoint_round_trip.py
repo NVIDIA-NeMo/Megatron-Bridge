@@ -65,12 +65,13 @@ def test_native_templates_preserve_model_master_and_moment_layout(component, siz
             torch.testing.assert_close(loaded, model.weight + offset, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("format", ["fsdp_dtensor", "torch_dcp", "torch"])
+@pytest.mark.parametrize("format", ["torch_dcp", "torch"])
 def test_non_native_interleaved_checkpoint_backends_are_rejected(format):
     config = SimpleNamespace(gated_linear_unit=True, moe_mlp_glu_interleave_size=2)
-    with pytest.raises(NotImplementedError, match="Core factories"):
+    with pytest.raises(NotImplementedError, match="torch_dist factories or fsdp_dtensor conversion"):
         _validate_native_glu_backend(config, format)
     _validate_native_glu_backend(config, "torch_dist")
+    _validate_native_glu_backend(config, "fsdp_dtensor")
     _validate_native_glu_backend(SimpleNamespace(gated_linear_unit=False), format)
 
 

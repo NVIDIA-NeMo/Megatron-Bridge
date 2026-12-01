@@ -31,6 +31,10 @@ from megatron.bridge.data.builders.gpt_sft import (
     GPTSFTDatasetConfig,
     gpt_sft_train_valid_test_datasets_provider,
 )
+from megatron.bridge.data.builders.mock_gpt_sft import (
+    MockGPTSFTDatasetConfig,
+    mock_gpt_sft_train_valid_test_datasets_provider,
+)
 from megatron.bridge.data.builders.mock_vlm_sft import (
     MockVLMSFTDatasetConfig,
     mock_vlm_sft_train_valid_test_datasets_provider,
@@ -74,6 +78,14 @@ def pretrain_train_valid_test_datasets_provider(
     if dataset_config.mock:
         dataset_type = MockGPTDataset
     elif hasattr(dataset_config, "fim_data"):
+        if getattr(dataset_config, "inter_document_masking", False):
+            # GPTFIMDataset returns (tokens, document_ids), without the per-document lengths
+            # GPTDataset builds the document boundaries from.
+            raise ValueError(
+                "dataset.inter_document_masking=True is not supported with the FIM dataset: it does not return "
+                "the per-document lengths the document boundaries are built from. Set "
+                "dataset.inter_document_masking=False, or use GPTDatasetConfig without FIM."
+            )
         dataset_type = GPTFIMDataset
     else:
         dataset_type = GPTDataset
@@ -98,6 +110,7 @@ _REGISTRY: dict[type[Any], Callable[..., Any]] = {
     DirectHFSFTDatasetConfig: direct_hf_sft_train_valid_test_datasets_provider,
     EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
     MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
+    MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
     DPODatasetConfig: dpo_train_valid_test_datasets_provider,
 }
 
@@ -109,6 +122,7 @@ def get_dataset_provider(
         | DirectHFSFTDatasetConfig
         | EnergonDatasetConfig
         | MockVLMSFTDatasetConfig
+        | MockGPTSFTDatasetConfig
         | DPODatasetConfig
         | DatasetProvider
     ),
