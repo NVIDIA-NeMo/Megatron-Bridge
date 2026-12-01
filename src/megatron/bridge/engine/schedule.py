@@ -21,6 +21,7 @@ this call. The call uses the keyword contract shared by Megatron's GPT and hybri
 from __future__ import annotations
 
 import contextlib
+import inspect
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -204,8 +205,14 @@ def run_forward_backward(
     mtp_target_scope: str = "primary",
     output_head: str = "lm",
     router_replay: RouterReplayState | None = None,
+    first_call_of_update: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     """Forward/backward over the microbatches, accumulating raw FP32 gradient sums in the DDP buffers.
+
+    ``first_call_of_update`` is False when earlier calls already accumulated gradients for the same
+    optimizer step. Quantized layers (FP8, MXFP8, FP4) need to know: on the first microbatch since the
+    weights changed they refresh their weight caches and write the weight gradient over the buffer
+    instead of adding to it.
 
     Gradient finalization is suppressed for the call: ``finalize_model_grads_func``, ``grad_sync_func``
     and ``no_sync_func`` are nulled on the model config and the DDP wrappers run under ``no_sync()``,
@@ -226,6 +233,14 @@ def run_forward_backward(
     schedule = get_forward_backward_func(
         pp_size=pg_collection.pp.size(), vp_size=config.virtual_pipeline_model_parallel_size
     )
+    schedule_kwargs = {}
+    if not first_call_of_update:
+        # Without it, a quantized model's first microbatch overwrites the weight gradients of earlier calls.
+        assert "suppress_first_microbatch" in inspect.signature(schedule).parameters, (
+            "Accumulating gradients over several forward_backward calls needs a Megatron Core whose schedules "
+            "take suppress_first_microbatch."
+        )
+        schedule_kwargs["suppress_first_microbatch"] = True
     saved = (config.finalize_model_grads_func, config.grad_sync_func, config.no_sync_func)
     config.finalize_model_grads_func = None
     config.grad_sync_func = None
@@ -276,6 +291,7 @@ def run_forward_backward(
                 forward_only=False,
                 p2p_communicator=P2PCommunicator(pp_group=pg_collection.pp, config=config),
                 pg_collection=pg_collection,
+                **schedule_kwargs,
             )
     finally:
         if router_replay is not None:

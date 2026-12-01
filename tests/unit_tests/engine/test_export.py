@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from megatron.bridge.engine import TrainingEngine
+from megatron.bridge.engine.accumulation import AccumulationWindow
 from megatron.bridge.engine.engine import Topology
 from megatron.bridge.engine.export import ExportState, export_hf_weights, make_export_state
 
@@ -91,6 +92,7 @@ def test_engine_export_builds_state_once(monkeypatch):
     engine._recipe = SimpleNamespace(hf_path="x", ddp=SimpleNamespace(overlap_param_gather=False))
     engine._model = []
     engine._export_state = None
+    engine._window = AccumulationWindow()
     built = []
     monkeypatch.setattr(
         "megatron.bridge.engine.engine.make_export_state", lambda recipe: built.append(1) or ExportState(_Bridge())

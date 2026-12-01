@@ -101,9 +101,16 @@ def finalize_and_step(
 
 
 def zero_gradients(model: list[MegatronModule], optimizer: Any | None) -> None:
-    """Zero the DDP gradient buffers and the optimizer's gradient state (start of a new window)."""
+    """Zero the DDP gradient buffers and the optimizer's gradient state (start of a new window).
+
+    MXFP8 weights gathered during the forward pass (``reuse_grad_buf_for_mxfp8_param_ag`` with
+    ``overlap_param_gather``) use the gradient buffer for that gather, so the optimizer's weights are
+    copied into the emptied buffer here, as Megatron's training loop does after zeroing. The next
+    forward pass gathers them.
+    """
     for chunk in model:
         if hasattr(chunk, "zero_grad_buffer"):
             chunk.zero_grad_buffer()
     if optimizer is not None:
         optimizer.zero_grad()
+        optimizer.prepare_model_params_for_param_sync()

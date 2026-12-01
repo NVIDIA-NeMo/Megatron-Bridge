@@ -16,6 +16,7 @@ from megatron.bridge.engine.engine import (
     _release_ddp_autograd_refs,
     _SharedRuntime,
 )
+from megatron.bridge.engine.optim import zero_gradients
 from megatron.bridge.engine.recipes import check_supported, data_parallel_size
 from megatron.bridge.engine.router_replay import RouterReplayState
 
@@ -340,8 +341,8 @@ def test_forward_backward_runs_pipeline_and_opens_window(monkeypatch):
     )
     monkeypatch.setattr(
         "megatron.bridge.engine.engine.run_forward_backward",
-        lambda model, mbs, loss_method, pg_collection, mrope, mtp_target_scope, output_head, router_replay: (
-            calls.append(("run", mrope))
+        lambda model, mbs, loss_method, **kwargs: (
+            calls.append(("run", kwargs["mrope"]))
             or (
                 torch.tensor(6.0),
                 torch.tensor(3),
@@ -407,9 +408,7 @@ def test_unknown_sample_count_under_sample_mean_discards_the_window(monkeypatch)
     ran = []
     monkeypatch.setattr(
         "megatron.bridge.engine.engine.run_forward_backward",
-        lambda model, mbs, loss_method, pg_collection, mrope, mtp_target_scope, output_head, router_replay: (
-            ran.append(1) or (torch.tensor(6.0), torch.tensor(3), {})
-        ),
+        lambda model, mbs, loss_method, **kwargs: ran.append(1) or (torch.tensor(6.0), torch.tensor(3), {}),
     )
     engine.normalization = NormalizationPolicy.SAMPLE_MEAN
     with pytest.raises(ValueError, match="needs num_samples"):
@@ -598,8 +597,8 @@ def test_value_head_engine_defaults_to_value_loss_and_rejects_export(monkeypatch
     seen = []
     monkeypatch.setattr(
         "megatron.bridge.engine.engine.run_forward_backward",
-        lambda model, mbs, loss_method, pg_collection, mrope, mtp_target_scope, output_head, router_replay: (
-            seen.append((loss_method.__func__, output_head)) or (torch.tensor(1.0), torch.tensor(2), {})
+        lambda model, mbs, loss_method, **kwargs: (
+            seen.append((loss_method.__func__, kwargs["output_head"])) or (torch.tensor(1.0), torch.tensor(2), {})
         ),
     )
     engine.forward_backward(_datums())
@@ -702,6 +701,55 @@ def test_overlapped_param_gathers_finish_before_weights_are_read_or_moved(monkey
     engine.cpu()
     gather = ["prepare", ("gather", True)]
     assert events == gather + ["save"] + gather + ["load"] + gather + ["export"] + gather + ["cpu"]
+
+
+def test_forward_backward_tells_the_schedule_which_call_starts_an_update(monkeypatch):
+    engine = _unbuilt_engine()
+    engine._recipe = SimpleNamespace(
+        model=SimpleNamespace(mtp_num_layers=0),
+        ddp=SimpleNamespace(overlap_grad_reduce=False),
+        mtp_target_scope="primary",
+    )
+    engine._runtime.pg_collection = SimpleNamespace(dp_cp=None, dp=None)
+    engine._model = []
+    engine._window = AccumulationWindow()
+    engine.preprocess = lambda data, training: [_prepared(mapping=object())]
+    engine.check_microbatches = lambda microbatches: None
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: None)
+    first_calls = []
+    monkeypatch.setattr(
+        "megatron.bridge.engine.engine.run_forward_backward",
+        lambda model, mbs, loss_method, **kwargs: (
+            first_calls.append(kwargs["first_call_of_update"]) or (torch.tensor(6.0), torch.tensor(3), {})
+        ),
+    )
+    engine.forward_backward(_datums())
+    engine.forward_backward(_datums())
+    assert first_calls == [True, False]
+
+
+def test_zero_gradients_stages_the_weights_after_zeroing():
+    events = []
+    chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("zero buffer"))
+    optimizer = SimpleNamespace(
+        zero_grad=lambda: events.append("zero grad"),
+        prepare_model_params_for_param_sync=lambda: events.append("stage"),
+    )
+    zero_gradients([chunk], optimizer)
+    assert events == ["zero buffer", "zero grad", "stage"]
+
+
+def test_export_rejects_an_open_window_when_mxfp8_gathers_share_the_gradient_buffer():
+    engine = _unbuilt_engine()
+    engine._recipe = SimpleNamespace(
+        ddp=SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True)
+    )
+    engine._peft = None
+    engine._export_state = object()
+    engine._window = AccumulationWindow()
+    engine._window.add(num_loss_tokens=10, num_samples=1, loss_sum=1.0)
+    with pytest.raises(NotImplementedError, match="open accumulation window"):
+        engine.export(path="/a")
 
 
 def test_release_removes_forward_hooks_of_modules_no_longer_in_the_model():
