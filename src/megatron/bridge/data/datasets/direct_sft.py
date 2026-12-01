@@ -14,8 +14,9 @@
 
 """Runtime dataset for direct SFT examples."""
 
+import functools
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -44,6 +45,16 @@ def _collate_kwargs_for_impl(
     return supported_kwargs
 
 
+def _apply_collate(
+    collate_impl: Callable[..., dict[str, torch.Tensor]],
+    processor: Any,
+    collate_kwargs: dict[str, Any],
+    batch: list,
+) -> dict[str, torch.Tensor]:
+    """Collate ``batch`` with the dataset's bound implementation, processor and keyword arguments."""
+    return collate_impl(batch, processor, **collate_kwargs)
+
+
 class DirectSFTDataset(torch.utils.data.Dataset):
     """Repeating wrapper over normalized SFT examples.
 
@@ -58,7 +69,7 @@ class DirectSFTDataset(torch.utils.data.Dataset):
 
     def __init__(
         self,
-        base_examples: list[dict[str, Any]],
+        base_examples: Sequence[dict[str, Any]],
         target_length: int,
         processor: Any,
         collate_impl: Callable[..., dict[str, torch.Tensor]] | None = None,
@@ -69,7 +80,9 @@ class DirectSFTDataset(torch.utils.data.Dataset):
         defer_in_batch_packing_to_step: bool = False,
         in_batch_packing_pad_to_multiple_of: int = 1,
     ) -> None:
-        assert isinstance(base_examples, list) and len(base_examples) > 0, "base_examples must be a non-empty list"
+        assert isinstance(base_examples, Sequence) and len(base_examples) > 0, (
+            "base_examples must be a non-empty sequence"
+        )
         self._base_examples = base_examples
         self._length = int(max(0, target_length))
         self._processor = processor
@@ -98,10 +111,9 @@ class DirectSFTDataset(torch.utils.data.Dataset):
                 require_packing_support=bool(collate_kwargs["enable_in_batch_packing"]),
             )
 
-        def _bound_collate(batch: list) -> dict[str, torch.Tensor]:
-            return collate_impl(batch, self._processor, **collate_kwargs)
-
-        self.collate_fn = _bound_collate
+        # A module-level partial (not a closure) so the collate can be pickled into DataLoader workers
+        # started with the "spawn" or "forkserver" multiprocessing context.
+        self.collate_fn = functools.partial(_apply_collate, collate_impl, processor, collate_kwargs)
 
     def __len__(self) -> int:
         return self._length
