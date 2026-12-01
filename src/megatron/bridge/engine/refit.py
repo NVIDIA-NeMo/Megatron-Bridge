@@ -375,9 +375,7 @@ class _Channel:
         """Record one bucket's atoms as one group; the dicts hold this rank's buffers by HF name."""
         from nccl import m2n
 
-        # TODO(experiment): REFIT_M2N_NO_GROUP=1 issues every reshard on its own; remove after the M2N NVLink test.
-        group = contextlib.nullcontext() if os.environ.get("REFIT_M2N_NO_GROUP") == "1" else m2n.group()
-        with group:
+        with m2n.group():
             for entry, src, dst in self.buckets[bucket]:
                 descriptors = []
                 for side, buffers in ((src, sources), (dst, destinations)):

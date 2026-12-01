@@ -35,10 +35,14 @@ def _plan(layout: RolloutLayout) -> RefitPlan:
     reports = [[] for _ in range(4)]
     for rank in range(4):
         reports[rank].append(_report("mlp.gate_proj.weight", (8, 16), 0, 2, None, rank % 2, rank))
-        reports[rank].append(_report("experts.%d.down_proj.weight" % rank, (16, 4), 1, 1, rank, 0, rank))
+        reports[rank].append(_report(f"experts.{rank}.down_proj.weight", (16, 4), 1, 1, rank, 0, rank))
     collective = RefitEntry("embed.weight", (32, 16), BF16, ((0, 1, 2, 3),), None, None, None, reshard=False)
     entries = _assign_buckets(_reshard_entries(reports) + [collective], bucket_bytes=1 << 30)
     return RefitPlan(4, layout, num_experts=4, entries=entries)
+
+
+def _atoms(plan: RefitPlan, name: str) -> list:
+    return [atom for bucket in plan.atoms() for atom in bucket if atom.entry.name == name]
 
 
 def test_plan_merges_shards_into_replica_rows_and_targets_the_rollout_layout():
@@ -60,24 +64,19 @@ def test_plan_merges_shards_into_replica_rows_and_targets_the_rollout_layout():
     # Reshard and collective entries never share a bucket.
     assert [entry.bucket for entry in plan.entries] == [0, 0, 0, 0, 0, 1]
 
-    atoms = plan.atoms()
-    by_name = {}
-    for atom in atoms[0] + atoms[1]:
-        by_name.setdefault(atom.entry.name, []).append(atom)
     # Rollout ranks are 4..7: TP2 splits the dense weight along the trainer's TP dim over [4,5] and [6,7].
-    (dense_atom,) = by_name["mlp.gate_proj.weight"]
+    (dense_atom,) = _atoms(plan, "mlp.gate_proj.weight")
     assert dense_atom.dst == ((4, 5), (6, 7)) and dense_atom.dst_dim == 0
     # EP4 places expert e whole on rollout rank e.
-    assert [(a.dst, a.dst_dim) for a in by_name["experts.3.down_proj.weight"]] == [(((7,),), None)]
+    assert [(a.dst, a.dst_dim) for a in _atoms(plan, "experts.3.down_proj.weight")] == [(((7,),), None)]
     # Collective tensors go whole to every rollout rank.
-    (embed_atom,) = by_name["embed.weight"]
+    (embed_atom,) = _atoms(plan, "embed.weight")
     assert embed_atom.dst == ((4, 5, 6, 7),) and embed_atom.dst_dim is None
 
 
 def test_replicated_expert_targets_rotate_over_source_replicas():
     # Rollout EP2 over 4 ranks: expert 3 lives on rollout ranks 1 and 3, one atom per contiguous block.
     plan = _plan(RolloutLayout(world_size=4, expert_parallel_size=2))
-    atoms = [atom for bucket in plan.atoms() for atom in bucket if atom.entry.name == "experts.3.down_proj.weight"]
-    assert [atom.dst for atom in atoms] == [((5,),), ((7,),)]
-    dense = [atom for bucket in plan.atoms() for atom in bucket if atom.entry.name == "mlp.gate_proj.weight"]
-    assert [atom.src for atom in dense] == [((0, 1),)] and dense[0].dst == ((4, 5, 6, 7),)
+    assert [atom.dst for atom in _atoms(plan, "experts.3.down_proj.weight")] == [((5,),), ((7,),)]
+    (dense,) = _atoms(plan, "mlp.gate_proj.weight")
+    assert dense.src == ((0, 1),) and dense.dst == ((4, 5, 6, 7),)

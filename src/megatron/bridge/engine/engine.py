@@ -233,6 +233,9 @@ class TrainingEngine:
     """
 
     normalization: NormalizationPolicy = NormalizationPolicy.TOKEN_MEAN
+    # Unset until connect_rollout(); every weight update waits on _pending_refit.
+    _refit_sender: RefitSender | None = None
+    _pending_refit: RefitHandle | None = None
 
     def __init__(
         self,
@@ -411,8 +414,6 @@ class TrainingEngine:
         self._step = 0
         self._window = AccumulationWindow()
         self._pending_save: CheckpointHandle | None = None
-        self._refit_sender: RefitSender | None = None
-        self._pending_refit: RefitHandle | None = None
         self._export_state: ExportState | None = None
         self._warned_unscaled_aux = False
         self._host_state = HostState()
