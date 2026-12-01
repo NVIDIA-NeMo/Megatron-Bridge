@@ -339,7 +339,7 @@ python -m pip install --force-reinstall --no-deps "$WORK"/mok-1m-wheels/*.whl
 git -C "$MCORE" fetch origin refs/pull/9506/head
 git -C "$MCORE" checkout --detach 5d3a4643f49aa7153cfb8248561354878fe9d732
 git -C "$BRIDGE" fetch origin refs/pull/7000/head
-git -C "$BRIDGE" checkout --detach 70d8af40a5ee7fa559ce19baeddba2f68de918fb
+git -C "$BRIDGE" checkout --detach ae349ffd6b27a5d796c16e53ce11bb2641a508a1
 python - <<'PYGPU'
 from mok import _C, functional
 assert callable(functional.split_grouped_routed_weight) and callable(functional.make_split_routed_weight)
@@ -395,6 +395,9 @@ Each full training run uses the same checkpoint and single-document fixture. Eac
 | --- | ---: | ---: | ---: | ---: |
 | [MCore with the original integration](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/ib5cax8n) | 98.803 | 2,653.19 | 372.97 | 239.561 / 242.014 |
 | [Earlier packaged revision, native run at `2caac64e37`](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/sfgdwmxo) | 98.497 | 2,661.45 | 374.10 | 239.561 / 242.014 |
+| [Current MoK PR, `d5a117ca15`](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/jjq6ptq6) | 97.818 | 2,679.92 | 376.70 | 239.561 / 242.014 |
+
+The current run paired MCore `5d3a4643f4` and Bridge `ae349ffd6b` with the source-verified native MoK wheel. Every rank used the public descriptor helpers, and all six optimizer updates completed. The measured change in throughput from the preceding packaged revision was +0.69%. Peak allocated / reserved was 239.561 / 242.014 GiB. Both counters match the preceding run to the byte.
 
 Earlier first-microbatch head comparisons used the archived MoK revision `2caac64e37`. Against previous native Bridge, its sampled main/MTP logits differed by 2.228% / 3.164% relative L2. The archived report also records a separate diagnostic build. [Archived numerical results](https://github.com/jingqiny-99/Megatron-Bridge/blob/4dd9615f2098647b261be3a28eb25f4df5006b57/examples/models/ernie55/README-256k.md#three-repository-1m-reproduction) · [Archived MoK source](https://github.com/jingqiny-99/mixture-of-kittens/tree/codex/archive-mok-pr11-strict-20261201)
 
