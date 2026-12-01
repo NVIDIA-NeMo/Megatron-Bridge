@@ -19,6 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer import MegatronModule
 
 from megatron.bridge.engine.datum import AdamParams
@@ -113,4 +114,10 @@ def zero_gradients(model: list[MegatronModule], optimizer: Any | None) -> None:
             chunk.zero_grad_buffer()
     if optimizer is not None:
         optimizer.zero_grad()
-        optimizer.prepare_model_params_for_param_sync()
+        for child in getattr(optimizer, "chained_optimizers", [optimizer]):
+            if (
+                isinstance(child, DistributedOptimizer)
+                and child.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+                and child.ddp_config.overlap_param_gather
+            ):
+                child._copy_main_params_to_param_buffer()
