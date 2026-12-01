@@ -89,6 +89,21 @@ class TestUvRetry(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(result.stdout.count("504 Gateway Timeout"), 3)
 
+    def test_non_zip_download_recovers_or_preserves_failure(self) -> None:
+        message = (
+            "Failed to download `flashinfer-jit-cache==0.7.6+cu130`\n"
+            "Failed to extract archive:\n"
+            "flashinfer_jit_cache-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl\n"
+            "Encountered an unexpected header (actual: 0x783f3c0a, expected:\n"
+            "0x4034b50)."
+        )
+        for failures, exit_code, attempts in [(1, 0, 2), (10, 7, 3)]:
+            with self.subTest(failures=failures):
+                result, calls = self.run_wrapper(message, failures)
+                self.assertEqual(result.returncode, exit_code)
+                self.assertEqual(len(calls), attempts)
+                self.assertIn(message, result.stdout)
+
     def test_last_attempt_can_succeed(self) -> None:
         message = "Failed to download example\nHTTP status server error (503 Service Unavailable)"
         result, calls = self.run_wrapper(message, 2)
@@ -101,6 +116,9 @@ class TestUvRetry(unittest.TestCase):
             "The lockfile needs to be updated, but --locked was provided",
             "Failed to build example\ncompiler exited with status 1",
             "Failed to download example\nHash mismatch",
+            "Failed to download example\nFailed to extract archive: invalid wheel metadata",
+            "Failed to build example\nFailed to extract archive\n"
+            "Encountered an unexpected header (actual: 0x783f3c0a, expected: 0x4034b50)",
             "Failed to download example\nHTTP status client error (404 Not Found)",
             "HTTP status server error (504 Gateway Timeout)",
         ]:
