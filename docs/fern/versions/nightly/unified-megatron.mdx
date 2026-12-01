@@ -102,7 +102,7 @@ PR Tracker: [https://github.com/NVIDIA/Megatron-LM/issues/9363](https://github.c
 * **Submit new work to Megatron-LM.** The `megatron/bridge/models` infrastructure has migrated, and model and checkpoint-conversion PRs can be submitted there now. See merged [PR #9608](https://github.com/NVIDIA/Megatron-LM/pull/9608), which added Llama, GPT-OSS, and DeepSeek-V3 conversion.
 * **Check your model's status before porting code.** Review [Megatron-LM's Bridge examples and supported models](https://github.com/NVIDIA/Megatron-LM/blob/main/examples/bridge/README.md) and open PRs to avoid duplicating work. Not every model family has migrated yet.
 * **Use a clean environment.** Follow Megatron-LM's Bridge setup instructions; do not install standalone `megatron-bridge` alongside it, because both provide `megatron.bridge`.
-* **Bring tests with the change.** Follow the destination repository's contribution guide. For conversion changes, check import/export and compare model outputs with the source implementation; include the results in your PR.
+* **Keep tests focused and meaningful.** Test the intended end-state behavior, not temporary migration steps or implementation details. Reuse existing coverage and avoid redundant tests. For conversion changes, focus on checkpoint correctness and model outputs.
 * **Move existing feature PRs.** Adapt the change to Megatron-LM's current code, link both PRs, and carry over unresolved review feedback. Post migration questions in [#6888](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888).
 
 #### megatron.bridge.training
