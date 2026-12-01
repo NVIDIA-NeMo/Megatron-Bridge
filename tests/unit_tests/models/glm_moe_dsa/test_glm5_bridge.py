@@ -659,6 +659,55 @@ def test_model_config_follows_hf_mlp_layer_types() -> None:
     assert model_config.moe_layer_freq == [0, 0, 0, 1, 0, 0, 0, 1]
 
 
+def test_model_config_slices_hf_mlp_layer_types_longer_than_num_hidden_layers() -> None:
+    """``AutoConfig.from_pretrained(repo, num_hidden_layers=4)`` keeps the full-depth list; transformers reads its head."""
+    hf_config = _glm5_hf_config(num_hidden_layers=4, mlp_layer_types=["dense"] + ["sparse"] * 5)
+
+    model_config = GLM5Bridge().hf_config_to_model_config(hf_config)
+
+    assert model_config.hybrid_layer_pattern == "D-DEDEDE"
+
+
+def test_model_config_derives_dsa_schedule_from_indexer_types() -> None:
+    """The scalars are absent from GLM-5.1-style references, so a re-import must read ``indexer_types``."""
+    types = [
+        "shared" if is_dsa_skip_topk_layer(layer_number, 3, 4) else "full" for layer_number in range(1, 9)
+    ]
+    hf_config = _glm5_hf_config(
+        num_hidden_layers=8, index_topk_freq=1, index_skip_topk_offset=0, indexer_types=types
+    )
+
+    model_config = GLM5Bridge().hf_config_to_model_config(hf_config)
+
+    assert [
+        "shared"
+        if is_dsa_skip_topk_layer(
+            layer_number, model_config.dsa_indexer_skip_topk_offset, model_config.dsa_indexer_topk_freq
+        )
+        else "full"
+        for layer_number in range(1, 9)
+    ] == types
+
+
+def test_model_config_keeps_dsa_scalars_that_match_indexer_types() -> None:
+    types = [
+        "shared" if is_dsa_skip_topk_layer(layer_number, 3, 4) else "full" for layer_number in range(1, 9)
+    ]
+    hf_config = _glm5_hf_config(num_hidden_layers=8, indexer_types=types)
+
+    model_config = GLM5Bridge().hf_config_to_model_config(hf_config)
+
+    assert (model_config.dsa_indexer_topk_freq, model_config.dsa_indexer_skip_topk_offset) == (4, 3)
+
+
+def test_model_config_rejects_indexer_types_that_are_not_a_periodic_schedule() -> None:
+    hf_config = _glm5_hf_config(
+        num_hidden_layers=4, indexer_types=["full", "shared", "full", "full"], index_topk_freq=1, index_skip_topk_offset=0
+    )
+    with pytest.raises(ValueError, match="not a periodic top-k schedule"):
+        GLM5Bridge().hf_config_to_model_config(hf_config)
+
+
 @pytest.mark.parametrize(
     ("mlp_layer_types", "message"),
     [
@@ -721,6 +770,34 @@ def test_megatron_config_export_of_the_glm52_eight_layer_proxy_loads() -> None:
     assert exported.mlp_layer_types == ["dense"] * 3 + ["sparse"] * 5
     assert exported.indexer_types == reference.indexer_types[:8]
     assert exported.layer_types == ["indexed_attention"] * 8
+
+
+def test_glm52_eight_layer_proxy_exported_against_glm51_reimports_with_its_schedule() -> None:
+    """The scalars are dropped against a GLM-5.1 reference, so the schedule has to survive in ``indexer_types``."""
+    from megatron.bridge.models.glm_moe_dsa.glm5_provider import glm_hybrid_pattern, split_glm_pattern
+
+    reference = _glm5_hf_config(**_GLM51_OVERRIDES)
+    model_config = GLM5Bridge().hf_config_to_model_config(_glm5_hf_config())
+    model_config.hybrid_layer_pattern = split_glm_pattern(
+        glm_hybrid_pattern(num_layers=8, first_k_dense_replace=3), [6, 2]
+    )
+    from megatron.bridge.models.conversion.utils import conform_config_to_reference
+
+    exported = GlmMoeDsaConfig(
+        **conform_config_to_reference(GLM5Bridge.megatron_to_hf_config(model_config), reference.to_dict())
+    )
+
+    round_trip = GLM5Bridge().hf_config_to_model_config(exported)
+
+    assert [
+        "shared"
+        if is_dsa_skip_topk_layer(
+            layer_number, round_trip.dsa_indexer_skip_topk_offset, round_trip.dsa_indexer_topk_freq
+        )
+        else "full"
+        for layer_number in range(1, 9)
+    ] == list(exported.indexer_types)
+    assert [i for i, t in enumerate(exported.indexer_types) if t == "full"] == [0, 1, 2, 6]
 
 
 @pytest.mark.parametrize("overrides", [{}, _GLM51_OVERRIDES], ids=["glm-5.2", "glm-5.1"])
