@@ -323,13 +323,13 @@ Reusing the original forward's selected IDs, valid counts and FP32 scores within
 
 This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP, CP64/EP64, TP1/PP1/DP1, MBS1, MTP and eager execution. Each optimizer step accumulates 16 single-document rows of 1,048,576 positions. Full uniform recomputation groups two symbols. Bridge retains the original D selection for replay, overlaps the latent KV gather and computes the chunked main and MTP losses.
 
-1. Set up the shared environment and checkpoint from steps 1–3. Use fresh checkouts or save any local changes before switching revisions. In this configuration the standalone MoK package assembles the routed-weight descriptors and MCore supplies the expert views and replica gradients. Build the wheel inside the same Linux SM103 environment used for training. [MoK package PR](https://github.com/QiZhangNV/mixture-of-kittens/pull/11) · [MCore integration PR](https://github.com/NVIDIA/Megatron-LM/pull/9506) · [Bridge PR](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
+1. Use the Linux SM103 training environment and the shared `WORK`, `MCORE`, and `BRIDGE` checkouts described in step 1. For this recipe, use the wheel and CUDA head builds below in place of the 256K builds. The MoK revision includes Qi’s routed-only SiTU branch (`7c12704d`) plus the package changes. MoK assembles routed-weight descriptors, MCore supplies expert views and reduces replica gradients, and Bridge configures the ERNIE layers and losses. [MoK package PR](https://github.com/QiZhangNV/mixture-of-kittens/pull/11) · [MCore integration PR](https://github.com/NVIDIA/Megatron-LM/pull/9506) · [Bridge PR](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
 
 ```bash
 export MOK="$WORK/MoK-1m"
 git clone https://github.com/QiZhangNV/mixture-of-kittens.git "$MOK"
 git -C "$MOK" fetch origin refs/pull/11/head
-git -C "$MOK" checkout --detach 242e9452c90b595750876282415b3b957381cc32
+git -C "$MOK" checkout --detach 2caac64e3721bdac5e8d5748c3dc9cb5872a8ede
 bash "$MOK/scripts/prepare_thunderkittens.sh"
 mkdir -p "$WORK/mok-1m-wheels"
 MOK_ARCH=SM103 MOK_BUILD_STRICT_BF16=0 python -m pip wheel --no-build-isolation --no-deps --no-cache-dir \
@@ -339,7 +339,7 @@ python -m pip install --force-reinstall --no-deps "$WORK"/mok-1m-wheels/*.whl
 git -C "$MCORE" fetch origin refs/pull/9506/head
 git -C "$MCORE" checkout --detach 5d3a4643f49aa7153cfb8248561354878fe9d732
 git -C "$BRIDGE" fetch origin refs/pull/7000/head
-git -C "$BRIDGE" checkout --detach 7e6fd9facd88ba8279fbe46df946005b23ad8a20
+git -C "$BRIDGE" checkout --detach 70d8af40a5ee7fa559ce19baeddba2f68de918fb
 python - <<'PYGPU'
 from mok import _C, functional
 assert callable(functional.split_grouped_routed_weight) and callable(functional.make_split_routed_weight)
@@ -386,6 +386,19 @@ python "$EX/benchmark_256k.py" summarize --first-step 4 --last-step 6 \
   --tokens-per-update 16777216 "$LOGS"/gbs16-node*.log
 ```
 
+#### Three-repository 1M reproduction
+
+The measured sources were MoK `2caac64e37`, Megatron-Core `5d3a4643f4` and Bridge `70d8af40a5`. The native and strict SM103 wheels were built separately. Before loading the model, each rank verified the installed MoK Python files and compiled extension against the wheel used for that run.
+
+**Strict BF16 head comparison.** At the first microbatch, both the main and MTP heads passed the existing numerical thresholds against the previous strict Bridge and deterministic Swift. The runs used the same pretrained weights, single document and GA16 loss scaling. Each head contributed 1,048,568 valid token losses. On every rank, the MoonEP planner and each of the two MoK descriptor APIs ran 86 times. [Strict run](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/sbzj1nt4) · [Reproduce the head comparison](SWIFT-HEAD-PARITY.md#single-document-1m-input-preparation)
+
+| Reference | Valid-token CE relative L2, main / MTP | Sampled raw logits, both heads | Sampled head-input gradients, both heads |
+| --- | ---: | --- | --- |
+| Previous strict Bridge | 0 / 0 | Bitwise equal | Bitwise equal |
+| Deterministic Swift | 6.56e−8 / 1.38e−7 | Bitwise equal | Bitwise equal |
+
+The capture covered 167,075 main and 166,912 MTP logit elements, and 4,198,400 main and 4,194,304 MTP gradient elements. It ended after the first backward pass, before an optimizer update.
+
 #### Before and after moving the head and checkpoint cache into Bridge
 
 All three runs loaded the same pretrained checkpoint and single-document fixture. The first two ran consecutively on the same 64 GPUs. The final PR pair ran on another NVL72 rack. Each ran six updates with W&B enabled and profiling disabled. The table uses total elapsed time across updates 4–6 and the largest PyTorch allocation and reservation observed across those updates and all ranks. The report command above also includes warmup in its allocator watermarks.
@@ -402,7 +415,7 @@ The original Swift reference completed six GA16 updates on 64 GB300s. Its all-ra
 
 A separate optimized run added experimental D, H and mHC kernels to these PRs. It measured 2,731.89 tokens/s/GPU and 185.952 GiB allocated at GBS16. An earlier GBS8 ablation found that tiled D-indexer prefix scoring alone reduced the peak from 239.56 to 185.95 GiB. Directly writing BF16 for the mHC pre-norm consumer changed the peak from 239.56 to 239.44 GiB with the original D kernel. The public recipe above uses the public D selector and the fused FP32 mHC aggregate. [Optimized 1M](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/29iqsnjz) · [D indexer ablation](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/ncq0var1) · [mHC ablation](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/mowabfdo)
 
-The measured post-move run used MCore `27ed6f19c6`. The three-commit MCore revision in the launch instructions has the identical `megatron/` source tree; the history rewrite also moved one test function within its file. All three six-update jobs completed without skipped updates. Across the six independently updated steps, the largest absolute differences in logged main and MTP losses were 0.002601 and 0.002650. On step 6 the preclip gradient norm was 231.771 before and 299.891 after the move. These runs establish throughput and allocator behavior.
+The measured post-move run used MCore `27ed6f19c6`. The three-commit revision used for the final row, MCore `f60f7f8c2a` with Bridge `4888dd5df5`, has the same `megatron/` source tree. That history rewrite also moved one test function within its file. All three six-update jobs completed without skipped updates. Across the six independently updated steps, the largest absolute differences in logged main and MTP losses were 0.002601 and 0.002650. On step 6 the preclip gradient norm was 231.771 before and 299.891 after the move. These runs establish throughput and allocator behavior.
 
 The control used MCore `6952172135d6` and Bridge `d45d00f0a960` with the same four Bridge compatibility fixes as the post-move run. To reconstruct it, cherry-pick `6641460d9`, `d0147e0e5`, `c76d6c053` and `4d5d1de0b` in that order. The original MCore snapshots for the comparison are available with `git -C "$MCORE" fetch https://github.com/jingqiny-99/Megatron-LM.git refs/heads/codex/archive-pr9506-trained-27ed6f19`. Both runs used the compact distributed Muon layout and the public PR kernels.
 

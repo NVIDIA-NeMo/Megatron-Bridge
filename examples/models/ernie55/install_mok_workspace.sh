@@ -4,7 +4,7 @@
 set -euxo pipefail
 
 # The package owns both the workspace policy and the routed-weight descriptor API.
-MOK_REVISION=${MOK_REVISION:-242e9452c90b595750876282415b3b957381cc32}
+MOK_REVISION=${MOK_REVISION:-2caac64e3721bdac5e8d5748c3dc9cb5872a8ede}
 WHEEL_DIR=$(realpath -m "${1:?Usage: install_mok_workspace.sh <wheel directory>}")
 PYTHON="${UV_PROJECT_ENVIRONMENT:?Set UV_PROJECT_ENVIRONMENT to the training environment}/bin/python"
 
