@@ -28,6 +28,7 @@ at the end.
 from __future__ import annotations
 
 import torch
+from megatron.core.tensor_parallel import scatter_to_sequence_parallel_region
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 
 from megatron.bridge.engine.datum import PreparedMicrobatch
@@ -36,10 +37,11 @@ from megatron.bridge.engine.datum import PreparedMicrobatch
 class RouterReplayState:
     """The ``RouterReplay`` instances one engine built, and the per-call arming of them."""
 
-    def __init__(self, owned: list[RouterReplay], *, sequence_parallel: bool = False) -> None:
+    def __init__(self, owned: list[RouterReplay], *, tp_group: torch.distributed.ProcessGroup | None = None) -> None:
         self.owned = list(owned)
         self.routers = [router for router in owned if not router.is_mtp_layer]
-        self.sequence_parallel = sequence_parallel
+        # The tensor-parallel group when the model runs with sequence parallelism, else None.
+        self.tp_group = tp_group
         # With pipeline parallelism this rank owns only its stage's routers; see span_pipeline_stages.
         self.model_layer_indices: list[int] | None = None
         # With virtual pipeline stages this rank runs several model chunks in turn; see split_by_chunk.
@@ -76,9 +78,9 @@ class RouterReplayState:
         return len(RouterReplay.global_router_replay_instances)
 
     @classmethod
-    def claim(cls, mark: int, *, sequence_parallel: bool = False) -> RouterReplayState:
+    def claim(cls, mark: int, *, tp_group: torch.distributed.ProcessGroup | None = None) -> RouterReplayState:
         """Own every instance registered since ``mark`` (the model built in between)."""
-        return cls(RouterReplay.global_router_replay_instances[mark:], sequence_parallel=sequence_parallel)
+        return cls(RouterReplay.global_router_replay_instances[mark:], tp_group=tp_group)
 
     @property
     def num_layers(self) -> int:
@@ -110,12 +112,12 @@ class RouterReplayState:
             raise ValueError("routed_experts is set but this engine has no replayable routers.")
         if routed.shape[-2] != self.num_layers:
             raise ValueError(f"routed_experts has {routed.shape[-2]} layers, the model has {self.num_layers}.")
-        if self.sequence_parallel:
-            # TODO(replay-sp): with sequence parallelism each TP rank's router sees its 1/tp slice of the
-            # tokens; slice the routing the same way before setting the targets.
-            raise NotImplementedError("router replay with sequence parallelism (TP > 1) is not implemented yet.")
         # The router flattens [s, b] sequence-major; batch 1 for the packed layout.
         ids = routed.transpose(0, 1).reshape(-1, *routed.shape[2:])
+        if self.tp_group is not None:
+            # With sequence parallelism each TP rank's router sees its 1/tp slice of the tokens; the model
+            # slices the padding mask the same way.
+            ids = scatter_to_sequence_parallel_region(ids, group=self.tp_group)
         topk = ids.shape[-1]
         # Packing uses -1 for padding positions, which have no recorded expert choices.
         # MCore replays choices via scores.gather(), so replace these sentinels with valid

@@ -139,10 +139,18 @@ def test_arm_forward_rejects_mismatched_layers_and_missing_routers():
         _build(3).arm_forward(_microbatch(torch.zeros(1, 4, 2, 3, dtype=torch.int64)), None)
     with pytest.raises(ValueError, match="no replayable routers"):
         RouterReplayState([]).arm_forward(_microbatch(torch.zeros(1, 4, 2, 3, dtype=torch.int64)), None)
-    state = _build(3)
-    state.sequence_parallel = True
-    with pytest.raises(NotImplementedError, match="sequence parallelism"):
-        state.arm_forward(_microbatch(torch.zeros(1, 4, 3, 3, dtype=torch.int64)), None)
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_arm_forward_gives_each_tp_rank_its_slice_with_sequence_parallelism(monkeypatch, tp_rank):
+    # Megatron's scatter ignores the group it is given while torch.distributed is not initialized.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    state = _build(2)
+    state.tp_group = SimpleNamespace(size=lambda: 2, rank=lambda: tp_rank)
+    routed = torch.arange(4 * 2 * 3, dtype=torch.int64).view(1, 4, 2, 3)  # [B=1, S=4, L=2, K=3]
+    state.arm_forward(_microbatch(routed), None)
+    for layer, router in enumerate(state.routers):
+        assert torch.equal(router.target_topk_idx, routed[0, 2 * tp_rank : 2 * tp_rank + 2, layer])
 
 
 def test_arm_forward_orders_bshd_tokens_sequence_major():
