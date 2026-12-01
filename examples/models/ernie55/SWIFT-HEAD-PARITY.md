@@ -15,7 +15,7 @@ done
 
 ## Single-document 1M input preparation
 
-Start from the single-document GBS16 section of the benchmark README. Select the CP64-capable tools from this PR in `EX` before preparing the input, as shown under [Compare captures](#compare-captures). Use the same `single1m.jsonl` for both trainers. Its SHA-256 is `ada96a152ce369d3896729a8d4b21662fd6e2a3ce39e77758b455f87db2afe02`. The following settings select one dense replica, CP64, GBS16 and 16 gradient accumulation microbatches. The 96 identical packed rows cover six complete updates when the cached dataset is used for training.
+Start from the single-document GBS16 section of the benchmark README. Set `EX=$BRIDGE/examples/models/ernie55` using the Bridge checkout from that recipe on both sides. Use the same `single1m.jsonl` for both trainers. Its SHA-256 is `ada96a152ce369d3896729a8d4b21662fd6e2a3ce39e77758b455f87db2afe02`. The following settings select one dense replica, CP64, GBS16 and 16 gradient accumulation microbatches. The 96 identical packed rows cover six complete updates when the cached dataset is used for training.
 
 ```bash
 export PARITY_LENGTH=1048576 PARITY_CP=64 PARITY_GBS=16
@@ -112,54 +112,42 @@ for layout in single uniform skew; do
 done
 ```
 
-For the 1M Bridge capture, use the `run_arm` function and training environment from the linked GBS16 recipe. The timing instructions pin an earlier revision of these example scripts. Prepare the updated capture tools once on the shared filesystem and point `EX` to them in both the Swift and Bridge environments. Keep the training checkouts on the source pins from the benchmark README.
+For the 1M Bridge capture, use the native BF16 MoK wheel, training checkouts and `run_arm` function from the GBS16 recipe. Set `PARITY_MODE=native` on the Swift side. The Bridge run completes one GA16 update and records the first microbatch before the optimizer changes the weights. Run the capture on each node in the allocation, then run the comparator once after all 64 ranks finish. [Single-document GBS16 training recipe](README-256k.md#single-document-1m-with-gbs16-and-ga16)
 
 ```bash
-git -C "$BRIDGE" fetch origin refs/pull/7000/head
-git -C "$BRIDGE" worktree add --detach "$WORK/ernie-head-tools" FETCH_HEAD
-export EX="$WORK/ernie-head-tools/examples/models/ernie55"
-```
-
-The capture below runs one full GA16 update and records the first microbatch before any optimizer update. For the native comparison, set `BRIDGE_PARITY_MODE=native` and use `PARITY_MODE=native` in the Swift launcher. For the strict comparison, set `BRIDGE_PARITY_MODE=strict` and `PARITY_MODE=deterministic`, and install the SM103 strict-capable wheel below in the Bridge environment on every node. The reference settings in the launch command select the pre-FC2 arithmetic at runtime. Give each Swift run its own fresh `WORK` or capture directory. The two trainers load the same weights. Strict Bridge preserves the selected score order and uses a deterministic physical-key rule for ties. The original Swift D selector calls `torch.topk` and leaves its tie order to the implementation.
-
-Build the optional wheel on a GB300 using the same pinned MoK source and prepared ThunderKittens checkout as the 1M training run. Use a fresh wheel directory and a separate Python environment for strict capture. [Source pins and build prerequisites](README-256k.md#single-document-1m-with-gbs16-and-ga16)
-
-```bash
-mkdir -p "$WORK/mok-strict-1m-wheels"
-MOK_ARCH=SM103 MOK_BUILD_STRICT_BF16=1 python -m pip wheel --no-build-isolation --no-deps --no-cache-dir \
-  "$MOK" --wheel-dir "$WORK/mok-strict-1m-wheels"
-python -m pip install --force-reinstall --no-deps "$WORK"/mok-strict-1m-wheels/*.whl
-python -c 'from mok import _C; assert _C.strict_bf16_reference_situ'
-```
-
-```bash
+export EX="$BRIDGE/examples/models/ernie55"
 export INPUT="$DATA/single1m.jsonl" DOCS=1 LOGS="$WORK/ernie1m-native-heads"
 mkdir -p "$LOGS"
-mode=${BRIDGE_PARITY_MODE:-native}
-export ERNIE55_COMPARE_HEADS="$LOGS/$mode"
+export ERNIE55_COMPARE_HEADS="$LOGS/native"
 export MCORE_DSA_STABLE_INDEXER_TOPK=0 MCORE_DSV4_GROUP_PROJ_BMM=1
 unset MCORE_DSA_PRESERVE_SELECTED_SLOT_ORDER
-precision_flags=()
-case "$mode" in
-  native) ;;
-  strict)
-    export MCORE_DSA_STABLE_INDEXER_TOPK=1 MCORE_DSA_PRESERVE_SELECTED_SLOT_ORDER=1
-    precision_flags=(model.ernie_reference_rmsnorm=true model.ernie_fused_mhc=false
-      model.ernie_vha_batched_mix=false model.ernie_dsa_preserve_cp_key_slots=true
-      '+model.moe_megakernel_backend_config.reference_pre_fc2_gate=true'
-      model.ernie_dsa_contiguous_backward=true model.ernie_head_reference_wgrad=true
-      model.ernie_mtp_strict_head_backward=true model.ernie_main_strict_head_backward=true
-      model.moe_router_bias_bf16_counts=true model.ernie_router_bias_contiguous_cp_counts=true) ;;
-  *) echo "Set BRIDGE_PARITY_MODE to native or strict." >&2; exit 2 ;;
-esac
-run_arm "head-capture-$mode" true rng.seed=42 train.train_iters=1 "${precision_flags[@]}" \
+run_arm head-capture-native true rng.seed=42 train.train_iters=1 \
   model.seq_length=1048576 dataset.seq_length=1048576 model.context_parallel_size=64 \
   dataset.pad_to_multiple_of=128 train.global_batch_size=16 model.recompute_num_layers=2 \
   model.cp_partition_mode=zigzag model.dsv4_cp_zigzag=true optimizer.layer_wise_param_layout=compact \
   model.ernie_reuse_checkpoint_topk=true model.ernie_overlap_latent_kv_gather=true
 unset ERNIE55_COMPARE_HEADS
-python "$EX/head_parity_256k.py" "$WORK/swift-heads/single1m" "$LOGS/$mode" \
+```
+
+```bash
+python "$EX/head_parity_256k.py" "$WORK/swift-heads/single1m" "$LOGS/native" \
   --cp-size 64 --sequence-length 1048576 --check
 ```
 
-`--check` enforces relative mean CE ≤ 0.001%, relative L2 ≤ 0.5% and max error divided by reference peak ≤ 1% for each head. It compares CE at every valid target and samples raw vocabulary logits and gradients entering the head. Parameter gradients and optimizer updates require separate observations. [Single-document GBS16 training recipe](README-256k.md#single-document-1m-with-gbs16-and-ga16)
+`--check` compares CE at every valid target and samples raw vocabulary logits and gradients entering each head. It returns a nonzero exit status if the relative mean CE exceeds 0.001%, relative L2 exceeds 0.5%, or maximum absolute error divided by the reference peak exceeds 1%. Use the separate optimizer comparison to measure parameter gradients and updates. [Measured 1M results](README-256k.md#numerical-comparisons-at-1m) · [Two-update optimizer comparison](OPTIMIZER-PARITY.md#single-document-1m-on-64-gb300-gpus)
+
+### Archived 1M strict comparison
+
+The earlier comparison paired deterministic Swift with a diagnostic MoK build that used reference BF16 expert arithmetic. To reproduce it, start in a separate training environment and use the instructions frozen at Bridge `4dd9615f`. For the MoK clone and fetch in those instructions, use the following archive in a fresh directory. Continue with the archived ThunderKittens preparation and strict wheel build. Use the capture tools at the frozen Bridge revision when the archived guide asks for a tools worktree. [Archived Bridge head comparison](https://github.com/jingqiny-99/Megatron-Bridge/blob/4dd9615f2098647b261be3a28eb25f4df5006b57/examples/models/ernie55/SWIFT-HEAD-PARITY.md#compare-captures) · [Archived MoK source](https://github.com/jingqiny-99/mixture-of-kittens/tree/2caac64e3721bdac5e8d5748c3dc9cb5872a8ede)
+
+```bash
+export MOK="$WORK/MoK-1m-archived-strict"
+git clone --branch codex/archive-mok-pr11-strict-20261201 --single-branch \
+  https://github.com/jingqiny-99/mixture-of-kittens.git "$MOK"
+git -C "$MOK" checkout --detach 2caac64e3721bdac5e8d5748c3dc9cb5872a8ede
+git -C "$BRIDGE" fetch https://github.com/jingqiny-99/Megatron-Bridge.git \
+  4dd9615f2098647b261be3a28eb25f4df5006b57
+git -C "$BRIDGE" worktree add --detach "$WORK/ernie-head-tools-archived-strict" \
+  4dd9615f2098647b261be3a28eb25f4df5006b57
+export EX="$WORK/ernie-head-tools-archived-strict/examples/models/ernie55"
+```
