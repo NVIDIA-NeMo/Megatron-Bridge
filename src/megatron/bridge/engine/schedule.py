@@ -235,12 +235,14 @@ def run_forward_backward(
     )
     schedule_kwargs = {}
     if not first_call_of_update:
-        # Without it, a quantized model's first microbatch overwrites the weight gradients of earlier calls.
-        assert "is_first_fwd_bwd_per_step" in inspect.signature(schedule).parameters, (
-            "Accumulating gradients over several forward_backward calls needs a Megatron Core whose schedules "
-            "take is_first_fwd_bwd_per_step."
-        )
-        schedule_kwargs["is_first_fwd_bwd_per_step"] = False
+        if "is_first_fwd_bwd_per_step" in inspect.signature(schedule).parameters:
+            schedule_kwargs["is_first_fwd_bwd_per_step"] = False
+        else:
+            # With fusion, a quantized model's first microbatch overwrites the weight gradients of earlier calls.
+            assert not config.gradient_accumulation_fusion, (
+                "Accumulating gradients over several forward_backward calls with gradient_accumulation_fusion "
+                "needs a Megatron Core whose schedules take is_first_fwd_bwd_per_step."
+            )
     saved = (config.finalize_model_grads_func, config.grad_sync_func, config.no_sync_func)
     config.finalize_model_grads_func = None
     config.grad_sync_func = None
