@@ -417,6 +417,18 @@ In step 3, change the arm name, the MoonEP argument and the backend overrides as
 
 For the standalone control, the explicit workspace capacity equals the actual 16,384 local positions on every rank. In the pinned MCore revision, either this setting or MoonEP selects standalone MoK. A bare `mok` setting can resolve to cuTeMoK when the package is available. The cuTeMoK arm uses its public `cutemok_forward` and `cutemok_backward` calls.
 
+The three runs used the same 64 GB300s in one NVLink domain. Each completed six optimizer updates. The table uses updates 4–6. The throughput denominator includes all physical input positions. The PyTorch columns give the largest allocator peaks across ranks. The device column gives the largest NVML reading sampled at three-second intervals across those same GPUs and updates.
+
+| Backend | MoonEP | Mean step (s) | Physical tokens/s/GPU | Trainer TFLOP/s/GPU | PyTorch allocated / reserved (GiB) | Sampled device peak (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [Standalone MoK](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/keh9k9zh) | Off | 114.691 | 2,285.65 | 321.27 | 239.560 / 242.617 | 249.971 |
+| [cuTeMoK](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/qdkew6r9) | Off | 102.711 | 2,552.25 | 358.77 | 239.564 / 242.012 | 249.365 |
+| [Standalone MoK](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/icrvzslx) | On | 95.211 | 2,753.30 | 387.03 | 239.561 / 242.012 | 249.934 |
+
+With MoonEP off, cuTeMoK increased end-to-end throughput by **11.66%** and reduced the mean step by 11.980 s. In the same rack the standalone MoonEP run processed 7.88% more tokens/s/GPU than cuTeMoK with MoonEP off. Each configuration ran once. The pinned MCore adapter supports MoonEP on standalone MoK. All 64 ranks logged 1,376 calls to the selected forward API and 688 to its backward API per update.
+
+A separate single-layer test compared the two backends on fixed BF16 inputs, routes, weights and upstream gradients (EP4, 512 tokens/rank, K=10, SiTU scales 4 and 25). All forward outputs matched elementwise. Relative L2 differences were 0.485% for input gradients, 0.285% for routing-weight gradients, 0.369% for FC1 weight gradients and 0.288% for FC2 weight gradients. Each backend reproduced its own outputs and gradients on restart of the operator with the same inputs. The standalone wheel for this single-layer test was the earlier revision `d5a117ca15`.
+
 #### Three-repository 1M reproduction
 
 The following measurements used native BF16 routed SiTU. These runs predate the move of MoK #11 to its integration branch. The archived `d5a117ca15` revision and the new `b436379403` revision carry the same two patches for per-expert descriptors and fixed-capacity workspace.
