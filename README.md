@@ -6,7 +6,9 @@
 > This repository will become a public archive on **December 21, 2026**.
 >
 > Read the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html)
-> and post questions in [#6888](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888).
+> and post questions in [#6888](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) before the archive,
+> or open an issue in [Megatron-LM](https://github.com/NVIDIA/Megatron-LM/issues). After the archive,
+> use Megatron-LM issues for all questions and bug reports, including standalone Bridge workloads.
 > Thank you for your support and contributions. We look forward to continuing together in Megatron-LM!
 
 <div align="center">
