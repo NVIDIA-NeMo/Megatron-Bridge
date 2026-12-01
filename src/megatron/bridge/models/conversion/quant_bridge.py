@@ -20,7 +20,11 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, List, Mappi
 import torch
 from megatron.core.fp8_utils import get_grouped_quantized_members, is_grouped_mxfp8tensor, is_mxfp8tensor  # noqa: F401
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.utils import unwrap_model
+from megatron.core.utils import get_pg_size, unwrap_model
+from torch.distributed._tensor import DTensor
+
+from megatron.bridge.models.conversion.glu import get_glu_interleave_size
+from megatron.bridge.models.conversion.gtp import _gather_gtp_weight, _is_gtp_param
 
 
 if TYPE_CHECKING:
@@ -30,6 +34,61 @@ if TYPE_CHECKING:
 
 MegatronModel = TypeVar("MegatronModel", bound=MegatronModule)
 HFPreTrained = TypeVar("HFPreTrained")
+
+
+def _validate_interleaved_glu_quantized_export(
+    tasks: Iterable["WeightConversionTask"],
+    model_config: object,
+    quantization_checker: Callable[[str], bool],
+) -> None:
+    """Validate mapping and storage support for interleaved quantized export.
+
+    The regular export path materializes a full tensor from Megatron FSDP
+    before invoking a mapping. The quantized stream does not, so applying a
+    GLU row permutation here cannot assume the full TP-local layout is available.
+    """
+    from megatron.bridge.models.conversion.param_mapping import FusedGatedExpertMapping, GatedMLPMapping
+
+    interleaved_tasks = [
+        task for task in tasks if get_glu_interleave_size(model_config, task.global_param_name) is not None
+    ]
+    if not interleaved_tasks:
+        return
+
+    unsupported_mapping = next(
+        (
+            task
+            for task in interleaved_tasks
+            if quantization_checker(task.global_param_name)
+            and not (
+                isinstance(task.mapping, GatedMLPMapping)
+                or (
+                    isinstance(task.mapping, FusedGatedExpertMapping)
+                    and task.mapping.permute_dims is None
+                    and not task.mapping.transpose_on_export
+                )
+            )
+        ),
+        None,
+    )
+    if unsupported_mapping is not None:
+        raise NotImplementedError(
+            f"{unsupported_mapping.global_param_name}: quantized HF export of interleaved GLU storage "
+            f"is not implemented by {type(unsupported_mapping.mapping).__name__}; "
+            "use logical unquantized export"
+        )
+
+    local_unsupported = any(isinstance(task.param_weight, DTensor) for task in interleaved_tasks)
+    pp_group = interleaved_tasks[0].mapping.pp_group
+    if pp_group is not None and (pp_size := get_pg_size(pp_group)) > 1:
+        unsupported_by_rank = [False] * pp_size
+        torch.distributed.all_gather_object(unsupported_by_rank, local_unsupported, group=pp_group)
+        local_unsupported = any(unsupported_by_rank)
+    if local_unsupported:
+        raise NotImplementedError(
+            "Quantized HF export of interleaved GLU parameters does not support Megatron FSDP; "
+            "export logical weights first and quantize the resulting HF tensors"
+        )
 
 
 @dataclass(frozen=True)
@@ -68,6 +127,11 @@ def _validate_native_mxfp8_storage(
     global_param_name: str,
 ) -> tuple[_NativeMXFP8StorageSpec, torch.Tensor, torch.Tensor]:
     """Validate native MXFP8 backing metadata without projecting its payload."""
+    if _is_gtp_param(param):
+        raise ValueError(
+            f"{global_param_name}: local native MXFP8 export cannot represent GTP sharding; "
+            "use gathered dequantized export or gathered quantized export instead"
+        )
     get_metadata = getattr(param, "get_metadata", None)
     if not callable(get_metadata):
         raise ValueError(f"{global_param_name}: native MXFP8 storage is missing metadata")
@@ -347,10 +411,11 @@ class MegatronQuantizationBridge:
 
         mapping_registry = self.mapping_registry()
         mapping_registry.set_process_groups_from_pg_collection(_get_pg_collection_from_model(megatron_model))
-        model_config = unwrap_model(megatron_model)[0].config
+        unwrapped_model = unwrap_model(megatron_model)[0]
+        model_config = unwrapped_model.config
         pp_rank = _get_pp_rank(megatron_model)
         global_names = self._megatron_global_param_names_all_pp_ranks(megatron_model)
-        if self._share_embeddings_and_output_weights(model_config):
+        if self._share_embeddings_and_output_weights(unwrapped_model):
             global_names = [name for name in global_names if "output_layer" not in name]
 
         num_experts = int(getattr(model_config, "num_moe_experts", 0) or 0)
@@ -545,6 +610,8 @@ class MegatronQuantizationBridge:
         if _uses_dtensor_or_fsdp(task.param_weight, task.megatron_module):
             raise ValueError(f"{task.global_param_name}: native MXFP8 export does not support DTensor/FSDP parameters")
         if is_grouped_mxfp8tensor(task.param_weight):
+            if _is_gtp_param(task.param_weight):
+                raise ValueError(f"{task.global_param_name}: local native MXFP8 export cannot represent GTP sharding")
             if self._is_mtp_param(task.global_param_name):
                 raise ValueError(f"{task.global_param_name}: native MXFP8 export does not support co-trained MTP")
             if not _supports_native_grouped_mxfp8(task.mapping):
@@ -716,7 +783,13 @@ class MegatronQuantizationBridge:
         megatron_to_hf_tasks = conversion_tasks
         unwrapped_model = unwrap_model(megatron_model)[0]
         model_config = unwrapped_model.config
-        embeddings_are_tied = self._share_embeddings_and_output_weights(model_config)
+        embeddings_are_tied = self._share_embeddings_and_output_weights(unwrapped_model)
+
+        _validate_interleaved_glu_quantized_export(
+            megatron_to_hf_tasks,
+            model_config,
+            quantization_checker,
+        )
 
         hf_state_dict: Mapping[str, torch.Tensor] = hf_pretrained.state if hasattr(hf_pretrained, "state") else {}
         grouped_buffers: dict[str, dict[int, torch.Tensor]] = {}
@@ -725,7 +798,11 @@ class MegatronQuantizationBridge:
             megatron_to_hf_tasks, "Converting to HuggingFace (Quantized)", show_progress
         ):
             converted_weights_dict = task.mapping.megatron_to_hf_quant(
-                task.param_weight, task.megatron_module, quantization_checker, quant_fn, quant_block_size
+                _gather_gtp_weight(task.param_weight),
+                task.megatron_module,
+                quantization_checker,
+                quant_fn,
+                quant_block_size,
             )
             if getattr(task.mapping, "is_grouped_export", False):
                 converted_weights_dict = self._accumulate_grouped_export(

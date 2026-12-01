@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import gc
 import inspect
 import os
@@ -53,10 +54,23 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import RerunDataIterator, get_rerun_state_machine
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.cuda_graphs import (
+    CudaGraphManager,
     TECudaGraphHelper,
     VisionTECudaGraphHelper,
-    get_vision_cuda_graph_seq_length,
 )
+from megatron.core.transformer.cuda_graphs import (
+    delete_cuda_graphs as delete_local_cuda_graphs,
+)
+
+
+try:
+    from megatron.core.transformer.cuda_graphs import get_vision_te_cuda_graph_seq_length
+except ImportError:
+    # MCore dev also supports non-TE vision graphs and renamed this helper.
+    from megatron.core.transformer.cuda_graphs import (
+        get_vision_cuda_graph_seq_length as get_vision_te_cuda_graph_seq_length,
+    )
+
 from megatron.core.utils import (
     check_param_hashes_across_dp_replicas,
     get_attr_wrapped_model,
@@ -76,7 +90,11 @@ from megatron.bridge.training.checkpointing import (
 )
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.training.eval import evaluate_and_print_results
-from megatron.bridge.training.forward_step_func_types import ForwardStepCallable
+from megatron.bridge.training.forward_step_func_types import ForwardStepCallable, ReadsBatchOnSkip
+from megatron.bridge.training.global_batch_packing import (
+    global_batch_packing_enabled,
+    wrap_data_iterator_for_global_batch_packing,
+)
 from megatron.bridge.training.gtp import get_data_distribution_group
 from megatron.bridge.training.initialize import destroy_global_state
 from megatron.bridge.training.nvrx_straggler import (
@@ -97,7 +115,9 @@ from megatron.bridge.training.tensor_inspect import (
 from megatron.bridge.training.utils import flop_utils
 from megatron.bridge.training.utils.log_utils import append_to_progress_log, barrier_and_log
 from megatron.bridge.training.utils.mlflow_utils import end_active_mlflow_run
+from megatron.bridge.training.utils.optimizer_utils import uses_distributed_optimizer
 from megatron.bridge.training.utils.train_utils import (
+    accumulate_zero_token_step,
     calc_params_l2_norm,
     logical_and_across_model_parallel_group,
     prepare_forward_step_func,
@@ -169,6 +189,9 @@ def train(
     timers = global_state.timers
     straggler_timer = global_state.straggler_timer
     energy_monitor = global_state.energy_monitor
+    # This decision must be identical across DP ranks, including when one local
+    # dense SFT batch reaches the configured maximum and another is shorter.
+    flops_require_global_reduce = flop_utils.requires_global_flops_reduce(config.dataset)
 
     # Prepare forward_step_func (check signature and inject state if needed).
     # This is done once to prevent creating new partial objects every iteration.
@@ -181,6 +204,9 @@ def train(
     # For functors (classes with __call__ defined):
     # - For functors: partial(functor_instance, state) still allows functor's internal state to work
     # - inspect.signature() properly inspects the __call__ method of functors
+    #
+    # Resolve the step's skip policy first: the partial built for state injection does not carry it.
+    reads_batch_on_skip = _resolve_reads_batch_on_skip(forward_step_func)
     wrapped_forward_step_func = prepare_forward_step_func(forward_step_func, global_state)
 
     # Turn on training mode which enables dropout.
@@ -258,7 +284,7 @@ def train(
     # Megatron FSDP and FSDP2 does not have this hook
     should_toggle_forward_pre_hook = should_disable_forward_pre_hook(
         config.ddp.use_megatron_fsdp,
-        config.optimizer.use_distributed_optimizer,
+        uses_distributed_optimizer(config.optimizer),
         config.ddp.overlap_param_gather,
     )
     # Also, check weight hash across DP replicas to be very pedantic.
@@ -293,7 +319,7 @@ def train(
             if unwrapped is not None and hasattr(unwrapped, "vision_model") and unwrapped.vision_model is not None:
                 vision_model_config = unwrapped.vision_model.config
                 if vision_model_config.cuda_graph_impl == "transformer_engine":
-                    vision_seq_length = get_vision_cuda_graph_seq_length(vision_model_config)
+                    vision_seq_length = get_vision_te_cuda_graph_seq_length(vision_model_config)
                     _vision_cg_kwargs: dict[str, Any] = dict(
                         model=model,
                         vision_config=vision_model_config,
@@ -431,7 +457,9 @@ def train(
         update_num_microbatches(global_state.train_state.consumed_train_samples, consistency_check=True, verbose=True)
 
         # Completely skip iteration if needed.
-        if _should_skip_and_handle_iteration(global_state, train_data_iterator, pg_collection):
+        if _should_skip_and_handle_iteration(
+            global_state, train_data_iterator, pg_collection, reads_batch_on_skip=reads_batch_on_skip
+        ):
             if global_state.train_state.step == start_iteration + 1:
                 start_iteration = global_state.train_state.step
             nvtx_range_pop(suffix=f"training_step_{nvtx_step}")
@@ -490,7 +518,8 @@ def train(
         global_state._flops_vision_merged_token_sum = 0
         global_state._flops_cross_seqlen_sum = 0
         global_state._flops_cross_seqlen_product_sum = 0
-        global_state._flops_requires_global_reduce = False
+        global_state._flops_requires_global_reduce = flops_require_global_reduce
+        global_state.global_batch_packing_num_microbatches = None
 
         (
             loss_dict,
@@ -611,10 +640,9 @@ def train(
         global_state.train_state.skipped_train_samples += num_skipped_samples_in_batch
 
         # Resolve this step's data-parallel-global FLOPS sequence stats and fold the
-        # step's FLOPS into the running total. Dense BSHD batches extrapolate exact
-        # fixed-length stats from the local DP rank; THD batches request one exact SUM
-        # all-reduce over the pure DP group because packed sub-sequence lengths can
-        # differ by rank.
+        # step's FLOPS into the running total. Only known fixed-length pretraining
+        # extrapolates local stats; SFT/custom batches and packed metadata request
+        # one exact SUM over pure DP because lengths can differ by rank.
         flops_stats = flop_utils.resolve_global_flops_runtime_stats(
             global_state,
             data_parallel_size=dp_size,
@@ -654,7 +682,7 @@ def train(
             params_norm = None
 
             if config.logger.log_params_norm:
-                params_norm = calc_params_l2_norm(model, model_config, use_megatron_fsdp=config.dist.use_megatron_fsdp)
+                params_norm = calc_params_l2_norm(model, model_config, use_megatron_fsdp=config.ddp.use_megatron_fsdp)
 
             learning_rate = None
             decoupled_learning_rate = None
@@ -802,7 +830,7 @@ def train(
                 callback_manager=callback_manager,
             )
 
-    _delete_cuda_graphs(cuda_graph_helper)
+    _delete_cuda_graphs(cuda_graph_helper, model, optimizer)
 
     # Flush TensorBoard, WandB writers and one-logger.
     writer = global_state.tensorboard_logger
@@ -897,7 +925,13 @@ def train_step(
     optim_config = cfg.optimizer
 
     rerun_state_machine = get_rerun_state_machine()
-    while rerun_state_machine.should_run_forward_backward(data_iterator):
+    packing_enabled = global_batch_packing_enabled(model_config)
+    # The packed iterator is None on TP ranks > 0 by contract, so track the wrap with a flag.
+    has_wrapped_data_iterator = False
+    packed_data_iterator = None
+    packed_num_microbatches = None
+    rerun_data_iterator = data_iterator
+    while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
@@ -912,7 +946,31 @@ def train_step(
         seq_length = getattr(model_config, "seq_length", cfg.model.seq_length)  # Default for pretraining
         forward_backward_data_iterator = data_iterator  # Default for pretraining
 
-        if cfg.dataset.dataloader_type == "batch":
+        if packing_enabled:
+            # Megatron-Core packs this step's samples into THD microbatches. Wrap once per
+            # step, after the rerun state machine has observed the raw iterator, and replay
+            # the packed iterator on reruns.
+            if not has_wrapped_data_iterator:
+                (
+                    packed_data_iterator,
+                    packed_num_microbatches,
+                    seqlen_sum_this_global_batch,
+                    seqlen_squared_sum_this_global_batch,
+                ) = wrap_data_iterator_for_global_batch_packing(
+                    data_iterator, model_config, get_num_microbatches(), pg_collection
+                )
+                has_wrapped_data_iterator = True
+                rerun_data_iterator = packed_data_iterator
+                global_state.global_batch_packing_num_microbatches = packed_num_microbatches
+                # The scheduler already knows the data-parallel-global token statistics for this
+                # step. Feed them through the per-step FLOPs accumulators: DP rank 0 contributes the
+                # totals, the others zero, and the usual SUM all-reduce over the DP group recovers them.
+                is_dp_rank_zero = pg_collection.dp.rank() == 0
+                global_state._flops_seqlen_sum = int(seqlen_sum_this_global_batch) if is_dp_rank_zero else 0
+                global_state._flops_seqlen_sq_sum = int(seqlen_squared_sum_this_global_batch) if is_dp_rank_zero else 0
+                global_state._flops_requires_global_reduce = True
+            forward_backward_data_iterator = packed_data_iterator
+        elif cfg.dataset.dataloader_type == "batch":
             # Finetuning path to support variable-length sequences
             from megatron.bridge.data.batch_utils import prepare_finetuning_batch
 
@@ -926,8 +984,9 @@ def train_step(
         # Forward-backward pass.
         # Convert to list of iterators for virtual pipeline parallelism
         # With virtual PP, each model chunk needs independent access to the same microbatch.
-        if len(model) > 1:
+        if len(model) > 1 and not packing_enabled:
             # As MLM, expects a list of iterators for virtual pipeline parallelism. One iterator per model chunk.
+            # (The packing scheduler already returns one iterator per virtual stage.)
             forward_backward_data_iterator = make_data_iterator_list(
                 model=model,
                 data_iterator=forward_backward_data_iterator,
@@ -949,7 +1008,7 @@ def train_step(
             forward_step_func=forward_step_func,
             data_iterator=forward_backward_data_iterator,
             model=model,
-            num_microbatches=get_num_microbatches(),
+            num_microbatches=packed_num_microbatches if packing_enabled else get_num_microbatches(),
             seq_length=seq_length,
             micro_batch_size=train_config.micro_batch_size,
             decoder_seq_length=seq_length,
@@ -1015,6 +1074,10 @@ def train_step(
         # Average loss across microbatches.
         loss_reduced = {}
 
+        # Tracks whether any key saw an empty global token count this step. Kept on
+        # device so the hot path stays free of a host sync; read at log_interval.
+        zero_token_step = None
+
         for key in losses_reduced[0].keys():
             val = [x[key].view(-1) for x in losses_reduced]
             if val[0].numel() == 2:
@@ -1023,6 +1086,8 @@ def train_step(
                 val = torch.vstack(val).sum(dim=0)
                 dp_cp_group = get_data_distribution_group(pg_collection, cfg.model, with_context_parallel=True)
                 torch.distributed.all_reduce(val, group=dp_cp_group)
+                is_empty = val[1] == 0
+                zero_token_step = is_empty if zero_token_step is None else zero_token_step | is_empty
                 loss_reduced[key] = torch.where(val[1] > 0, val[0] / val[1], torch.zeros_like(val[0]))
             elif val[0].numel() == 1:
                 # legacy behavior, we average over the number of microbatches
@@ -1030,6 +1095,10 @@ def train_step(
                 loss_reduced[key] = val
             else:
                 raise ValueError(f"Invalid value shape: {val[0].shape} for key {key}")
+
+        if zero_token_step is not None:
+            accumulate_zero_token_step(global_state, zero_token_step)
+
         return (
             loss_reduced,
             skipped_iter,
@@ -1193,17 +1262,16 @@ def disable_forward_pre_hook(
         model_chunk.disable_forward_pre_hook(param_sync=param_sync)
 
 
-def force_param_sync(model: list[DDP], optimizer: Optional[MegatronOptimizer] = None) -> None:
+def force_param_sync(model: list[MegatronModule], optimizer: Optional[MegatronOptimizer] = None) -> None:
     """Force parameter synchronization for all model chunks.
 
     Args:
-        model: list of model chunks wrapped in DDP.
+        model: Model chunks implementing start_param_sync, directly or through a wrapper.
         optimizer: Optional optimizer used to stage params before forced sync.
     """
     if optimizer is not None:
         optimizer.prepare_model_params_for_param_sync()
     for model_chunk in model:
-        assert isinstance(model_chunk, DDP)
         model_chunk.start_param_sync(force_sync=True)
 
 
@@ -1348,7 +1416,7 @@ def save_checkpoint_and_time(
 
     should_force_param_sync = should_disable_forward_pre_hook(
         state.cfg.ddp.use_megatron_fsdp,
-        state.cfg.optimizer.use_distributed_optimizer,
+        uses_distributed_optimizer(state.cfg.optimizer),
         state.cfg.ddp.overlap_param_gather,
     )
     if should_force_param_sync:
@@ -1581,10 +1649,23 @@ def _finish_train(global_state: GlobalState, checkpoint_manager: CheckpointManag
     destroy_global_state()
 
 
+def _resolve_reads_batch_on_skip(forward_step_func: ForwardStepCallable) -> ReadsBatchOnSkip | None:
+    """Return the forward step's ``reads_batch_on_skip`` policy, looking through ``functools.partial``.
+
+    See ``ReadsBatchOnSkip`` for the lookup order.
+    """
+    step = forward_step_func
+    while getattr(step, "reads_batch_on_skip", None) is None and isinstance(step, functools.partial):
+        step = step.func
+    return getattr(step, "reads_batch_on_skip", None)
+
+
 def _should_skip_and_handle_iteration(
     global_state: GlobalState,
     train_data_iterator: Optional[Union[RerunDataIterator, list[RerunDataIterator]]],
     pg_collection: ProcessGroupCollection,
+    *,
+    reads_batch_on_skip: ReadsBatchOnSkip | None = None,
 ) -> bool:
     """Check if the current iteration should be skipped and handle it if so.
 
@@ -1594,6 +1675,8 @@ def _should_skip_and_handle_iteration(
     Args:
         global_state: Global state containing training state and configuration
         train_data_iterator: Iterator over training data
+        pg_collection: Process groups of this rank
+        reads_batch_on_skip: The forward step's ``reads_batch_on_skip`` policy, if it has one
 
     Returns:
         bool: True if the iteration was skipped, False otherwise
@@ -1602,8 +1685,11 @@ def _should_skip_and_handle_iteration(
     if (global_state.train_state.step + 1) not in cfg.train.iterations_to_skip:
         return False
 
+    _check_skip_can_advance_train_data_iterator(
+        cfg, train_data_iterator, pg_collection, reads_batch_on_skip=reads_batch_on_skip
+    )
     # Perform dummy train step to fast forward train_data_iterator
-    _dummy_train_step(global_state, train_data_iterator, pg_collection)
+    _dummy_train_step(global_state, train_data_iterator, pg_collection, reads_batch_on_skip=reads_batch_on_skip)
 
     # Update step and sample counters
     global_state.train_state.step += 1
@@ -1619,33 +1705,95 @@ def _dummy_train_step(
     global_state: GlobalState,
     train_data_iterator: Optional[Union[RerunDataIterator, list[RerunDataIterator]]],
     pg_collection: ProcessGroupCollection,
+    *,
+    reads_batch_on_skip: ReadsBatchOnSkip | None = None,
 ) -> None:
     """Single dummy training step to fast forward train_data_iterator.
 
     This function consumes data from the iterator without performing any actual computation,
-    effectively skipping the iteration while maintaining data iterator consistency.
-
-    Advance the data iterator on first and last PP stages when data_iterator is not None.
+    effectively skipping the iteration while maintaining data iterator consistency. The rank reads
+    what a real iteration would read from the iterator (see ``_num_batches_read_on_skip``).
 
     Args:
         global_state: Global state containing configuration
         train_data_iterator: Iterator over training data
+        pg_collection: Process groups of this rank
+        reads_batch_on_skip: The forward step's ``reads_batch_on_skip`` policy, if it has one
     """
     cfg = global_state.cfg
-    num_microbatches = get_num_microbatches()
     rerun_state_machine = get_rerun_state_machine()
 
     while rerun_state_machine.should_run_forward_backward(train_data_iterator):
-        pp_group = pg_collection.pp
-        if is_pp_first_stage(pp_group) or is_pp_last_stage(pp_group):
-            if train_data_iterator is not None:
-                if cfg.dataset.dataloader_type == "batch":
-                    # Finetuning: Consume global batch once
-                    _ = next(train_data_iterator)
-                else:
-                    # Pretrain: Consume microbatches one at a time
-                    for _ in range(num_microbatches):
-                        _ = next(train_data_iterator)
+        num_batches = _num_batches_read_on_skip(cfg, pg_collection, reads_batch_on_skip)
+        if train_data_iterator is not None:
+            for _ in range(num_batches):
+                _ = next(train_data_iterator)
+
+
+def _num_batches_read_on_skip(
+    cfg: ConfigContainer,
+    pg_collection: ProcessGroupCollection,
+    reads_batch_on_skip: ReadsBatchOnSkip | None,
+) -> int:
+    """Return how many batches this rank reads from its training data iterator on a skipped iteration.
+
+    1. Global-batch packing: TP rank 0 of the first/last pipeline stage reads ``num_microbatches``
+       samples for the packing scheduler.
+    2. ``dataloader_type="batch"``: every rank with an iterator reads one global batch, as
+       ``train_step`` does through ``prepare_finetuning_batch`` before the forward step runs.
+    3. Otherwise the forward step reads micro-batches itself. ``reads_batch_on_skip`` says whether
+       it does on this rank for steps that define it; without it the first and last pipeline
+       stages read. A reading rank reads ``num_microbatches`` batches.
+    """
+    pp_group = pg_collection.pp
+    if global_batch_packing_enabled(cfg.model):
+        # PP > 1 is rejected in validation, so the first and last stages are this rank.
+        reads = pg_collection.tp.rank() == 0 and (is_pp_first_stage(pp_group) or is_pp_last_stage(pp_group))
+        return get_num_microbatches() if reads else 0
+    if cfg.dataset.dataloader_type == "batch":
+        # The training loop reads the global batch on every rank, whatever the stage needs from it.
+        return 1
+    if reads_batch_on_skip is not None:
+        reads = reads_batch_on_skip(cfg, pg_collection)
+    else:
+        reads = is_pp_first_stage(pp_group) or is_pp_last_stage(pp_group)
+    return get_num_microbatches() if reads else 0
+
+
+def _check_skip_can_advance_train_data_iterator(
+    cfg: ConfigContainer,
+    train_data_iterator: Optional[Union[RerunDataIterator, list[RerunDataIterator]]],
+    pg_collection: ProcessGroupCollection,
+    *,
+    reads_batch_on_skip: ReadsBatchOnSkip | None,
+) -> None:
+    """Reject, on every training rank at once, a skipped iteration that a rank cannot perform.
+
+    A skipped iteration reads from one training data iterator. It cannot advance a caller-supplied
+    list of per-model-chunk iterators, because it does not know how many batches each chunk would
+    read. Every rank reaches the same skipped iteration, reports whether it would read while holding
+    such a list, and all ranks raise if any does, before any of them reads a batch or updates the
+    skip counters.
+
+    Raises:
+        ValueError: If any rank would have to advance a list of per-model-chunk iterators.
+    """
+    unsupported = (
+        isinstance(train_data_iterator, list)
+        and _num_batches_read_on_skip(cfg, pg_collection, reads_batch_on_skip) > 0
+    )
+    if torch.distributed.is_initialized():
+        # Every rank runs this loop, and some ranks may hold no iterator at all.
+        device = "cuda" if torch.distributed.get_backend() == "nccl" else "cpu"
+        unsupported_anywhere = torch.tensor([int(unsupported)], dtype=torch.int, device=device)
+        torch.distributed.all_reduce(unsupported_anywhere, op=torch.distributed.ReduceOp.MAX)
+        unsupported = bool(unsupported_anywhere.item())
+    if unsupported:
+        raise ValueError(
+            "train.iterations_to_skip does not support a list of per-model-chunk training data iterators on a "
+            "rank that reads batches. Pass one training data iterator, which Bridge shares between the model "
+            "chunks, or remove the iterations from train.iterations_to_skip."
+        )
 
 
 def _handle_mxfp8_param_buffer_copy(
@@ -1689,19 +1837,30 @@ def _handle_mxfp8_param_buffer_copy(
             child._copy_main_params_to_param_buffer()
 
 
-def _delete_cuda_graphs(cuda_graph_helper: TECudaGraphHelper | None):
-    """
-    Delete the CUDA graph object as they hold a reference to the some of the nccl buffers, thus blocking the
-    process-destory (torch.dist.destroy_process_group()) at the end of the training loop.
+def _delete_local_cuda_graph_runners(model: list[MegatronModule]) -> None:
+    torch.cuda.synchronize()
+    for model_chunk in model:
+        for module in model_chunk.modules():
+            if isinstance(module, CudaGraphManager):
+                for runner in module.cudagraph_runners:
+                    runner.fwd_graph = None
+                    runner.bwd_graph = None
+                    runner.mempool = None
+                module.cudagraph_runners.clear()
+                module.custom_cudagraphs_lookup_table.clear()
 
-    TODO: Move this method to MCore.
 
-    Args:
-        cuda_graph_helper: The TECudaGraphHelper object.
-
-    """
-
-    print_rank_0("Deleting CUDA graphs")
+def _release_cuda_graph_references(optimizer: MegatronOptimizer | None) -> None:
+    """Release full-iteration graph references without synchronizing CUDA."""
+    # MCore's gradient-conversion graph retains the forward/backward graph and
+    # its NCCL buffers independently of FullCudaGraphWrapper's global handles.
+    pending = [optimizer]
+    while pending:
+        opt = pending.pop()
+        if hasattr(opt, "_cudagraphed_grad_copy"):
+            opt._cudagraphed_grad_copy = None
+        # Layer-wise optimizers can themselves be children of ChainedOptimizer.
+        pending.extend(getattr(opt, "chained_optimizers", []))
 
     # Explicitly delete full CUDA graphs because of
     # https://github.com/pytorch/pytorch/issues/115388#issuecomment-3009880966
@@ -1720,12 +1879,40 @@ def _delete_cuda_graphs(cuda_graph_helper: TECudaGraphHelper | None):
         OptimizerCudaGraphWrapper.result = None
         OptimizerCudaGraphWrapper.curr_iteration = 0
 
+
+def _delete_cuda_graphs(
+    cuda_graph_helper: TECudaGraphHelper | None,
+    model: list[MegatronModule] | None = None,
+    optimizer: MegatronOptimizer | None = None,
+):
+    """
+    Delete the CUDA graph object as they hold a reference to the some of the nccl buffers, thus blocking the
+    process-destory (torch.dist.destroy_process_group()) at the end of the training loop.
+
+    TODO: Move this method to MCore.
+
+    Args:
+        cuda_graph_helper: The TECudaGraphHelper object.
+        model: The list of model chunks (MegatronModule instances).
+        optimizer: Optimizer whose gradient conversion may retain the training graph.
+    """
+
+    print_rank_0("Deleting CUDA graphs")
+
+    _release_cuda_graph_references(optimizer)
+
     # Cleanup CUDA graphs object for partial Cuda-graphs (implemented in TransformerEngine).
     # Guard on graphs_created(): with TE-scoped graphs (e.g. cuda_graph_scope="attn") the helper
     # may finish its capture phase without actually producing any graphs, in which case
     # delete_cuda_graphs() asserts. Mirrors the guard in upstream mcore training.py.
     if cuda_graph_helper is not None and cuda_graph_helper.graphs_created():
         cuda_graph_helper.delete_cuda_graphs()
+
+    # Cleanup per-layer CUDA graphs owned by MCore CudaGraphManager (cuda_graph_impl="local").
+    # TODO: Ideally, we should fix the delete_cuda_graphs() in MCore to maintain the recorded runners and clean them up properly.
+    if model is not None:
+        _delete_local_cuda_graph_runners(model)
+    delete_local_cuda_graphs()
 
     # Run GC to collect the freshed object
     gc.collect()

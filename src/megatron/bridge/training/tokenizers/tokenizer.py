@@ -101,12 +101,21 @@ def _resolve_hf_tokenizer_revision(config: TokenizerConfig) -> TokenizerConfig:
         return config
 
     from huggingface_hub import snapshot_download
+    from huggingface_hub.constants import HF_HUB_OFFLINE
+
+    # Respect an explicit local_files_only override from the tokenizer
+    # kwargs; when absent, follow the process wide offline flag.
+    if "local_files_only" in hf_tokenizer_kwargs:
+        local_files_only = bool(hf_tokenizer_kwargs["local_files_only"])
+    else:
+        local_files_only = bool(HF_HUB_OFFLINE)
 
     snapshot_path = snapshot_download(
         repo_id=tokenizer_model,
         revision=revision,
         allow_patterns=list(_HF_TOKENIZER_SNAPSHOT_ALLOW_PATTERNS),
         ignore_patterns=list(_HF_MODEL_WEIGHT_IGNORE_PATTERNS),
+        local_files_only=local_files_only,
     )
 
     resolved_config = copy(config)
@@ -140,5 +149,11 @@ def build_tokenizer(config: TokenizerConfig, **kwargs) -> MegatronTokenizer:
 
     if config.chat_template_path is not None:
         config = dataclasses.replace(config, chat_template=_resolve_chat_template(config), chat_template_path=None)
+
+    prompt_format = getattr(config, "tokenizer_prompt_format", None)
+    if prompt_format is not None and getattr(config, "sft_tokenizer_prompt_format", None) != prompt_format:
+        # Overrides applied after construction may change Bridge's canonical prompt format.
+        config = copy(config)
+        config.sft_tokenizer_prompt_format = prompt_format
 
     return build_mcore_tokenizer(_resolve_hf_tokenizer_revision(config), **kwargs)

@@ -13,14 +13,16 @@
 # limitations under the License.
 import logging
 import math
+from collections.abc import Mapping
 from functools import partial
 from typing import Any, Callable, Iterable
 
 import torch
+from megatron.core import tensor_parallel
 from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
-from megatron.core.utils import get_batch_on_this_cp_rank, get_model_config
+from megatron.core.utils import get_batch_on_this_cp_rank, get_model_config, unwrap_model
 
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.training.losses import (
@@ -78,6 +80,10 @@ def get_batch_from_iterator(
     # Instead of raw tensors, expect a single 'visual_inputs' object in batch
     required_device_keys.add("visual_inputs")
 
+    if batch.get("padding_mask") is not None:
+        # The MoE layers of every PP stage keep padding tokens out of routing with it.
+        required_device_keys.add("padding_mask")
+
     required_device_keys.update(("tokens", "input_ids", "position_ids"))
     if is_last_pp_stage:
         required_device_keys.update(("labels", "loss_mask"))
@@ -117,6 +123,7 @@ def get_batch(
     torch.Tensor,
     torch.Tensor,
     Any,
+    torch.Tensor | None,
 ]:
     """Generate a batch.
 
@@ -127,7 +134,8 @@ def get_batch(
         is_first_pp_stage: Whether the current stage is the first stage
         is_last_pp_stage: Whether the current stage is the last stage
     Returns:
-        TODO: add description
+        Tokens, labels, loss mask, attention mask, position ids, the multi-modal inputs, and the
+        batch-first padding mask (True marks padding), which is None unless the dataset emits one.
     """
     # All PP stages load from iterator to get input_ids and visual grid info
     # This allows each stage to compute MRoPE position_ids locally without broadcasting
@@ -154,6 +162,7 @@ def get_batch(
         batch.get("attention_mask"),
         batch.get("position_ids"),
         multi_modal_inputs,
+        batch.get("padding_mask"),
     )
 
 
@@ -167,13 +176,23 @@ def _pad_and_pack_qwen3_vl_step(
     use_fp8_padding: bool = False,
     force_to_pad_to_seq_len: bool = False,
     seq_length: int = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PackedSeqParams]:
+    padding_mask: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    PackedSeqParams,
+    torch.Tensor | None,
+]:
     """Prepare Qwen3-VL step-owned sequence tensors and packed metadata.
 
     Qwen3-VL keeps tokens in ``[B, S]`` form for model-specific CP/SP handling,
     while still building ``PackedSeqParams`` for attention boundaries.
     This is an internal compatibility path for Qwen3-VL; new models should
-    prefer collate-time packing via ``prepare_sequence_batch``.
+    prefer collate-time packing via ``prepare_sequence_batch``. Positions added
+    by the padding here are marked as padding in ``padding_mask``.
     """
 
     batch_size, cur_len = tokens.shape
@@ -193,6 +212,7 @@ def _pad_and_pack_qwen3_vl_step(
     loss_mask = pad_or_truncate_2d_to_len(loss_mask, target_len=target_len, max_cap=target_len, pad_value=0)
     attention_mask = pad_or_truncate_attn_to_len(attention_mask, target_len=target_len, max_cap=target_len)
     position_ids = pad_or_truncate_pos_to_len(position_ids, target_len=target_len, max_cap=target_len)
+    padding_mask = pad_or_truncate_2d_to_len(padding_mask, target_len=target_len, max_cap=target_len, pad_value=True)
 
     seqlens_in_batch = torch.ones(batch_size, dtype=torch.int32, device=device) * target_len
     seqlens_in_batch_padded = torch.ones(batch_size, dtype=torch.int32, device=device) * target_len
@@ -212,7 +232,7 @@ def _pad_and_pack_qwen3_vl_step(
         cu_seqlens_kv_padded=cu_seqlens_padded,
     )
 
-    return tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params
+    return tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params, padding_mask
 
 
 def _forward_step_common(
@@ -253,6 +273,7 @@ def _forward_step_common(
             attention_mask,
             position_ids,
             multi_modal_inputs,
+            padding_mask,
         ) = get_batch(data_iterator, state.cfg, use_mtp, is_first_pp_stage=is_first, is_last_pp_stage=is_last)
     timers("batch-generator").stop()
 
@@ -260,16 +281,20 @@ def _forward_step_common(
     # needs the original input IDs before doing model-specific CP/SP handling.
     enable_in_batch_packing = getattr(state.cfg.dataset, "enable_in_batch_packing", False)
 
-    tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params = _pad_and_pack_qwen3_vl_step(
-        tokens,
-        labels,
-        loss_mask,
-        attention_mask,
-        position_ids,
-        this_pg_collection,
-        use_fp8_padding=True,
-        force_to_pad_to_seq_len=this_pg_collection.pp.size() > 1 or this_pg_collection.ep.size() > 1,
-        seq_length=config.seq_length,
+    tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params, padding_mask = (
+        _pad_and_pack_qwen3_vl_step(
+            tokens,
+            labels,
+            loss_mask,
+            attention_mask,
+            position_ids,
+            this_pg_collection,
+            use_fp8_padding=True,
+            force_to_pad_to_seq_len=this_pg_collection.pp.size() > 1 or this_pg_collection.ep.size() > 1,
+            # A builder-backed model's config is its transformer config, which has no seq_length.
+            seq_length=state.cfg.model.seq_length,
+            padding_mask=padding_mask,
+        )
     )
 
     # Accumulate FLOPS metadata across micro-batches. When in-batch packing is
@@ -285,7 +310,11 @@ def _forward_step_common(
     # Every DP rank using this VLM step must enter the same reduction, including
     # a rank whose current sample happens to contain no media.
     vision_patch_stats = (0, 0, 0)
-    spatial_merge_size = getattr(vision_config, "spatial_merge_size", 2)
+    spatial_merge_size = (
+        vision_config.get("spatial_merge_size", 2)
+        if isinstance(vision_config, Mapping)
+        else getattr(vision_config, "spatial_merge_size", 2)
+    )
     if isinstance(multi_modal_inputs, dict):
         for grid in (multi_modal_inputs.get("image_grid_thw"), multi_modal_inputs.get("video_grid_thw")):
             if grid is not None and grid.numel() > 0:
@@ -308,13 +337,28 @@ def _forward_step_common(
         "attention_mask": attention_mask,
         "position_ids": position_ids,
     }
+    if padding_mask is not None and not enable_in_batch_packing:
+        # MoE layers drop padding tokens from routing and router statistics. Padded batches
+        # only: in-batch packing re-lays the tokens out as THD, which a [B, S] mask does not match.
+        forward_args["padding_mask"] = padding_mask
 
     original_tokens = tokens.clone()
     forward_args = get_batch_on_this_cp_rank(
         forward_args,
-        is_hybrid_cp=False,
+        dynamic_cp=False,
         cp_group=this_pg_collection.cp,
     )
+    sequence_parallel = getattr(config, "sequence_parallel", False)
+    if forward_args.get("padding_mask") is not None and sequence_parallel and not unwrap_model(model).pre_process:
+        # Qwen3VLModel scatters the mask along with its embeddings on the first PP stage only.
+        # Later stages receive sequence-parallel activations, so they need the local mask too.
+        forward_args["padding_mask"] = (
+            tensor_parallel.scatter_to_sequence_parallel_region(
+                forward_args["padding_mask"].transpose(0, 1).contiguous(), group=this_pg_collection.tp
+            )
+            .transpose(0, 1)
+            .contiguous()
+        )
     forward_args["packed_seq_params"] = None
     forward_args["input_ids"] = original_tokens
     # calculate position_ids in model forward

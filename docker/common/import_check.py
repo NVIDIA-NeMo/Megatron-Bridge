@@ -21,7 +21,9 @@ version ranges; it never exercises an import, so a nominally-satisfied
 dependency that crashes the moment it is imported slips through. This script
 closes that gap: it enumerates installed distributions, resolves each one's
 top-level importable modules, imports every module in an isolated subprocess,
-and exits non-zero if any import raises (or hangs).
+and exits non-zero if any import raises (or hangs). Submodules that importing
+their package does not load are listed in ``EXTRA_SUBMODULES`` and imported
+too.
 
 Run with no arguments to check the active interpreter's environment::
 
@@ -44,12 +46,25 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+# Submodules to import alongside their installed top-level package, because importing the
+# package alone does not load them. Each is checked for the distributions that ship it.
+# sentencepiece's generated protobuf module requires a minimum protobuf runtime, and
+# transformers imports it to convert SentencePiece models. OpenTelemetry's SDK imports
+# helpers from the API release it was built with, and MLflow imports the SDK's metrics
+# module when it sets a tracking URI; the shared ``opentelemetry`` namespace package loads
+# no SDK code.
+EXTRA_SUBMODULES: dict[str, tuple[str, ...]] = {
+    "opentelemetry": ("opentelemetry.sdk.metrics",),
+    "sentencepiece": ("sentencepiece.sentencepiece_model_pb2",),
+}
+
+
 @dataclass(frozen=True)
 class ImportResult:
-    """Outcome of importing a single top-level module.
+    """Outcome of importing a single module.
 
     Attributes:
-        module: The top-level module name that was imported.
+        module: The module name that was imported.
         ok: True when the import subprocess exited cleanly.
         detail: Trailing diagnostic output when the import failed, else "".
     """
@@ -127,11 +142,41 @@ def _modules_from_top_level_txt(dist: md.Distribution) -> set[str]:
     return {line.strip() for line in text.splitlines() if line.strip().isidentifier()}
 
 
+def _ships_module(dist: md.Distribution, module: str) -> bool:
+    """Return whether a distribution's file list contains a module.
+
+    Namespace packages such as ``opentelemetry`` are shared by several
+    distributions, so an extra submodule is attributed only to the
+    distributions that ship it.
+
+    Args:
+        dist: The installed distribution to inspect.
+        module: The dotted module name.
+
+    Returns:
+        True when the distribution ships the module, or lists no files.
+    """
+    if dist.files is None:
+        return True
+    path = module.replace(".", "/")
+    for entry in dist.files:
+        file = entry.as_posix()
+        if file in (f"{path}.py", f"{path}/__init__.py"):
+            return True
+        if file.startswith(f"{path}.") and file.endswith((".so", ".pyd")):
+            return True
+    return False
+
+
 def discover_modules(skip: set[str]) -> dict[str, list[str]]:
     """Map each importable top-level module to the distributions providing it.
 
+    A top-level module listed in ``EXTRA_SUBMODULES`` also contributes the
+    submodules from that table that its distribution ships.
+
     Args:
-        skip: Module names to exclude from the result.
+        skip: Module names to exclude from the result. Skipping a top-level
+            module also skips its extra submodules.
 
     Returns:
         A mapping of module name to the sorted list of distribution names that
@@ -145,6 +190,9 @@ def discover_modules(skip: set[str]) -> dict[str, list[str]]:
             if module in skip:
                 continue
             providers.setdefault(module, set()).add(name)
+            for extra in EXTRA_SUBMODULES.get(module, ()):
+                if extra not in skip and _ships_module(dist, extra):
+                    providers.setdefault(extra, set()).add(name)
     return {module: sorted(names) for module, names in providers.items()}
 
 
@@ -155,7 +203,7 @@ def import_one(module: str, timeout: float) -> ImportResult:
     hang in one module from aborting the whole sweep.
 
     Args:
-        module: The top-level module name to import.
+        module: The module name to import.
         timeout: Seconds to allow before treating the import as hung.
 
     Returns:

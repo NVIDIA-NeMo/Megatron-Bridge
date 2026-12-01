@@ -15,9 +15,11 @@
 import json
 import re
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Generic, List, Literal, Optional, Tuple, TypeVar, Union, cast
+from typing import Any, Callable, Dict, Generic, Iterator, List, Literal, Optional, Tuple, TypeVar, Union, cast
 
 import torch
 import torch.distributed
@@ -32,6 +34,13 @@ from megatron.core.utils import (
 )
 from torch.distributed._tensor import DTensor
 
+from megatron.bridge.models.conversion.glu import (
+    classify_glu_fc1,
+    deinterleave_glu_tensor,
+    get_glu_interleave_size,
+    interleave_glu_tensor,
+)
+from megatron.bridge.models.conversion.gtp import _get_mapping_shape, _is_gtp_param
 from megatron.bridge.models.conversion.utils import (
     get_module_and_param_from_name,
     is_modelopt_dynamic_module,
@@ -48,6 +57,13 @@ import logging
 
 
 logger = logging.getLogger(__name__)
+
+
+# Export policy is scoped to one conversion operation rather than stored on a
+# mapping instance. Some mappings (notably AutoMapping) create their concrete
+# delegate lazily while ``megatron_to_hf`` is running, so an instance property
+# would not reliably reach the object that performs the PP broadcast.
+_SKIP_PP_BROADCAST: ContextVar[bool] = ContextVar("megatron_bridge_skip_pp_broadcast", default=False)
 
 
 @dataclass(frozen=True)
@@ -262,6 +278,26 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         # `build_conversion_tasks`, which raises otherwise.
         self.allow_hf_name_mismatch = False
 
+    @classmethod
+    @contextmanager
+    def skip_pp_broadcast(cls) -> Iterator[None]:
+        """Disable PP replication for the duration of one HF export.
+
+        In this mode ``broadcast_from_pp_rank`` and
+        ``broadcast_obj_from_pp_rank`` return the value local to the current
+        rank. TP/EP collectives remain enabled, so mappings still perform all
+        required shard reconstruction and HF layout conversion on the owning
+        pipeline stage.
+
+        The policy is held in a :class:`ContextVar` so it also applies to
+        mappings created lazily by wrappers such as :class:`AutoMapping`.
+        """
+        token = _SKIP_PP_BROADCAST.set(True)
+        try:
+            yield
+        finally:
+            _SKIP_PP_BROADCAST.reset(token)
+
     def local_hf_param_specs(self, global_param_name: Optional[str] = None) -> tuple[LocalHFParamSpec, ...]:
         """Describe canonical local HF views for one mapped parameter.
 
@@ -360,11 +396,21 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
             )
         if isinstance(weight, DTensor) or _module_uses_fsdp(megatron_module):
             raise ValueError(f"{global_param_name}: local HF parameter iteration does not support DTensor/FSDP")
+        if _is_gtp_param(weight):
+            raise ValueError(
+                f"{global_param_name}: local HF parameter views cannot represent GTP sharding; "
+                "use the gathered HF weight export instead"
+            )
 
         specs = self.local_hf_param_specs(global_param_name)
         if not specs:
             raise ValueError(
                 f"{global_param_name}: mapping {type(self).__name__} cannot be represented as canonical local HF views"
+            )
+        if self._local_glu_interleave_size(megatron_module, param_name=global_param_name) is not None:
+            raise ValueError(
+                f"{global_param_name}: interleaved GLU storage cannot be represented as canonical local HF views; "
+                "use gathered logical export, or deinterleave the fused tensor before selecting projection views"
             )
         shard_group, shard_dim, shard_size = self._local_hf_sharding(weight, megatron_module)
 
@@ -481,7 +527,10 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         """Resolve wildcard patterns with captured values.
 
         Handles both ** (any characters) and * (digits) wildcards in order.
-        ** patterns are processed before * patterns to avoid conflicts.
+        ** patterns are processed before * patterns to avoid conflicts, so
+        ``captures`` must list every ** value first and every * value second,
+        each in text order. ``MegatronMappingRegistry`` reorders regex groups
+        into this order before calling ``resolve()``.
         """
         resolved_megatron_param = self.megatron_param
         capture_index = 0
@@ -622,13 +671,19 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
                 in the calling code).
         """
 
+        # PP-local export deliberately leaves non-owning stages with ``None``.
+        # The caller filters those tasks, while the owning stage continues into
+        # the normal TP/EP gathering and layout-conversion code below.
+        if _SKIP_PP_BROADCAST.get():
+            return tensor
+
         # Fast-path when we are not using pipeline parallelism.
         if self.pp_size == 1:
             return tensor
 
         # ------------------------------------------------------------------
-        # 1.  Gather (shape, dtype, tensor_parallel flag, partition_dim) from
-        #     every PP rank so that we can find the source rank.
+        # 1.  Gather the tensor specification from every PP rank so that we
+        #     can find the source rank and preserve layout metadata.
         # ------------------------------------------------------------------
         if cache_key is not None and cache_key in self._tensor_spec_output_cache:
             tensor_spec_output = self._tensor_spec_output_cache[cache_key]
@@ -638,7 +693,10 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
                 dtype = tensor.dtype
                 tensor_parallel = getattr(tensor, "tensor_model_parallel", None)
                 partition_dim = getattr(tensor, "partition_dim", None)
+                fsdp_full_tensor = getattr(tensor, "_megatron_bridge_fsdp_full_tensor", None)
                 tensor_spec = (shape, dtype, tensor_parallel, partition_dim)
+                if fsdp_full_tensor is not None:
+                    tensor_spec += (fsdp_full_tensor,)
             else:
                 tensor_spec = None
 
@@ -674,7 +732,7 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         #     and dtype before the broadcast.
         # ------------------------------------------------------------------
         if tensor is None:
-            shape, dtype, tensor_parallel, partition_dim = target_tensor_spec
+            shape, dtype, tensor_parallel, partition_dim, *extra_metadata = target_tensor_spec
             # Use CPU by default, unless CUDA is available
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             tensor = torch.empty(shape, dtype=dtype, device=device)
@@ -682,6 +740,8 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
                 tensor.tensor_model_parallel = tensor_parallel
             if partition_dim is not None:
                 tensor.partition_dim = partition_dim
+            if extra_metadata and extra_metadata[0] is not None:
+                tensor._megatron_bridge_fsdp_full_tensor = extra_metadata[0]
 
         # ------------------------------------------------------------------
         # 4.  Broadcast from the source PP rank to all other PP ranks.
@@ -709,7 +769,12 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         Raises:
             ValueError: If object does not exist on any rank.
         """
+        if _SKIP_PP_BROADCAST.get():
+            return obj
+
         if self.pp_size == 1:
+            if obj is None:
+                raise ValueError(f"{self.megatron_param}: Object must exist on at least one PP rank")
             return obj
 
         # Check if we already have a cached result (only if cache_key is provided)
@@ -735,7 +800,7 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
                 break
 
         if src_rank is None:
-            raise ValueError("Object must exist on at least one PP rank")
+            raise ValueError(f"{self.megatron_param}: Object must exist on at least one PP rank")
 
         # ------------------------------------------------------------------
         # 3. Broadcast the object from the source rank to all ranks
@@ -956,7 +1021,7 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         # Use regex to replace any trailing number with 0
         return re.sub(r"\d+$", "0", param_name)
 
-    def _get_config(self, module: nn.Module) -> Any:
+    def _get_config(self, module: nn.Module, *, required: bool = True) -> Any:
         """Extract configuration from module hierarchy."""
         current = module
         while current is not None:
@@ -978,10 +1043,22 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
                 else:
                     current = None
 
+        if not required:
+            return None
         raise ValueError(
             f"Could not find config in module hierarchy for {module.__class__.__name__}. "
             f"Ensure the module or its parent has a 'config' attribute."
         )
+
+    def _local_glu_interleave_size(self, module: nn.Module | None, *, param_name: str | None = None) -> int | None:
+        """Resolve the opt-in layout from the owner, when config is available."""
+        name = self.megatron_param if param_name is None else param_name
+        if module is None or classify_glu_fc1(name) is None:
+            return None
+        config = getattr(module, "config", None)
+        if config is None and isinstance(module, nn.Module):
+            config = self._get_config(module, required=False)
+        return get_glu_interleave_size(config, name)
 
     def gather_from_ep_ranks(
         self,
@@ -1297,13 +1374,20 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
             actual_dim0_size = hf_weights.shape[0]
             # DTensor.shape is already the global shape across TP ranks, while
             # a regular Megatron parameter stores only its local TP shard.
-            expect_dim0_size = target_param.shape[0]
+            expect_dim0_size = _get_mapping_shape(target_param)[0]
             if not isinstance(target_param, DTensor):
                 expect_dim0_size *= self.tp_size
             if actual_dim0_size != expect_dim0_size:
-                assert self.megatron_param in {"embedding.word_embeddings.weight", "output_layer.weight"}, (
-                    f"{hf_weights.shape=} {target_param.shape=} {self.tp_size=} {self.megatron_param=} {self.hf_param=}"
+                # Only vocabulary tensors may be zero-padded, including under a wrapper
+                # prefix such as a VLM's ``language_model.``.
+                vocab_params = (
+                    "embedding.word_embeddings.weight",
+                    "output_layer.weight",
+                    "output_layer.bias",
                 )
+                assert any(
+                    self.megatron_param == name or self.megatron_param.endswith("." + name) for name in vocab_params
+                ), f"{hf_weights.shape=} {target_param.shape=} {self.tp_size=} {self.megatron_param=} {self.hf_param=}"
                 hf_weights = _pad_right_dim0(hf_weights, pad_size=expect_dim0_size - actual_dim0_size)
 
             # For bias (1D), we still split along dim 0
@@ -1319,7 +1403,7 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
         if isinstance(target_param, DTensor):
             output_shape = target_param.orig_param.shape
         else:
-            output_shape = target_param.shape
+            output_shape = _get_mapping_shape(target_param)
         # Scatter to all ranks. Each rank gets its sharded shape from its module.
         return self.scatter_to_tp_ranks(
             splits,
@@ -1483,13 +1567,14 @@ class RowParallelMapping(MegatronParamMapping[torch.Tensor]):
 
         # HF fused expert weights (e.g. down_proj) may be stored in [in, out]
         # layout while Megatron expects [out, in]. Detect via the unsharded dim:
-        # for RowParallel, dim 0 is never split, so hf_weights.shape[0] must
-        # equal target_param.shape[0].
+        # RowParallel TP does not split dim 0. GTP may split it further in storage,
+        # so compare against the logical TP-local shape.
+        target_shape = _get_mapping_shape(target_param)
         if (
             hf_weights is not None
             and hf_weights.ndim == 2
-            and hf_weights.shape[0] != target_param.shape[0]
-            and hf_weights.shape[1] == target_param.shape[0]
+            and hf_weights.shape[0] != target_shape[0]
+            and hf_weights.shape[1] == target_shape[0]
         ):
             hf_weights = hf_weights.t().contiguous()
 
@@ -1520,7 +1605,7 @@ class RowParallelMapping(MegatronParamMapping[torch.Tensor]):
         if isinstance(target_param, DTensor):
             output_shape = target_param.orig_param.shape
         else:
-            output_shape = target_param.shape
+            output_shape = _get_mapping_shape(target_param)
         # Scatter to all ranks. Each rank gets its sharded shape from its module.
         return self.scatter_to_tp_ranks(
             splits,
@@ -1964,27 +2049,30 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
         # Need to determine type even if module is None (different PP rank)
         assert self.megatron_param is not None, "`megatron_param` is required for AutoMapping."
 
-        if self._mapping is None:
+        mapping = self._mapping
+        if mapping is None:
             if megatron_module is not None:
-                self._detected_type = self._detect_parallelism_type(megatron_module)
+                detected_type = self._detect_parallelism_type(megatron_module)
                 # Broadcast to other ranks
-                self._detected_type = self.broadcast_obj_from_pp_rank(self._detected_type, "detected_type")
+                detected_type = self.broadcast_obj_from_pp_rank(detected_type, "detected_type")
             else:
                 # Receive from owning rank
-                self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
-                if self._detected_type is None:
-                    # PP group likely has 1 member - skipping.
-                    return {}
+                detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
 
-            # If no PP rank detected a type (e.g. Megatron parameter without an
-            # HF counterpart, such as MoE modules on dense layers created by
-            # moe_layer_freq), skip export gracefully.
-            if self._detected_type is None:
+            # A stage-local export has nothing to receive for a non-local task.
+            # Full export must instead reject missing owners in the broadcast helper.
+            if _SKIP_PP_BROADCAST.get() and detected_type is None:
                 return {}
 
-            self._mapping = self._get_or_create_mapping(self._detected_type)
+            mapping = self._get_or_create_mapping(detected_type)
+            # A PP-local export skips this task on non-owning stages. Do not
+            # cache the lazy delegate only on the owner, or a later full export
+            # could enter different PP collectives on different ranks.
+            if not _SKIP_PP_BROADCAST.get():
+                self._detected_type = detected_type
+                self._mapping = mapping
 
-        result = self._mapping.megatron_to_hf(megatron_weights, megatron_module)
+        result = mapping.megatron_to_hf(megatron_weights, megatron_module)
 
         # Apply reverse permutation if specified (after gathering)
         if self.permute_dims is not None and result:
@@ -2523,11 +2611,13 @@ class MambaInProjMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             d_tot_ssm = config.mamba_state_dim * config.mamba_num_groups
 
             # Define component indices in the concatenated tensor
-            z_shard_idx = torch.arange(d_inner)
-            x_shard_idx = torch.arange(d_inner, 2 * d_inner)
-            B_shard_idx = torch.arange(2 * d_inner, 2 * d_inner + d_tot_ssm)
-            C_shard_idx = torch.arange(2 * d_inner + d_tot_ssm, 2 * d_inner + 2 * d_tot_ssm)
-            dt_shard_idx = torch.arange(2 * (d_inner + d_tot_ssm), 2 * (d_inner + d_tot_ssm) + config.mamba_num_heads)
+            z_shard_idx = torch.arange(d_inner, device=hf_weights.device)
+            x_shard_idx = torch.arange(d_inner, 2 * d_inner, device=hf_weights.device)
+            B_shard_idx = torch.arange(2 * d_inner, 2 * d_inner + d_tot_ssm, device=hf_weights.device)
+            C_shard_idx = torch.arange(2 * d_inner + d_tot_ssm, 2 * d_inner + 2 * d_tot_ssm, device=hf_weights.device)
+            dt_shard_idx = torch.arange(
+                2 * (d_inner + d_tot_ssm), 2 * (d_inner + d_tot_ssm) + config.mamba_num_heads, device=hf_weights.device
+            )
 
             # Reshape for tensor parallel distribution
             target_shape = (self.tp_size, -1, config.hidden_size)
@@ -2573,11 +2663,15 @@ class MambaInProjMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         n_heads_local = config.mamba_num_heads // self.tp_size
 
         # Extract local components
-        z_shard_idx = torch.arange(d_inner_local)
-        x_shard_idx = torch.arange(d_inner_local) + d_inner_local
-        B_shard_idx = torch.arange(d_tot_ssm_local) + 2 * d_inner_local
-        C_shard_idx = torch.arange(d_tot_ssm_local) + 2 * d_inner_local + d_tot_ssm_local
-        dt_shard_idx = torch.arange(n_heads_local) + 2 * (d_inner_local + d_tot_ssm_local)
+        z_shard_idx = torch.arange(d_inner_local, device=megatron_weights.device)
+        x_shard_idx = torch.arange(d_inner_local, device=megatron_weights.device) + d_inner_local
+        B_shard_idx = torch.arange(d_tot_ssm_local, device=megatron_weights.device) + 2 * d_inner_local
+        C_shard_idx = (
+            torch.arange(d_tot_ssm_local, device=megatron_weights.device) + 2 * d_inner_local + d_tot_ssm_local
+        )
+        dt_shard_idx = torch.arange(n_heads_local, device=megatron_weights.device) + 2 * (
+            d_inner_local + d_tot_ssm_local
+        )
 
         local_components = [
             megatron_weights[z_shard_idx],
@@ -2616,7 +2710,9 @@ class ChunkedMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         self._tp_mapping = ColumnParallelMapping(megatron_param, megatron_param)
 
     @abstractmethod
-    def get_shard_idx(self, config: TransformerConfig, local_tp: bool) -> List[int]:
+    def get_shard_idx(
+        self, config: TransformerConfig, local_tp: bool, device: torch.device | None = None
+    ) -> List[int]:
         """Get shard indices for the given config."""
         ...
 
@@ -2636,7 +2732,7 @@ class ChunkedMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
                 assert "bias" in self.megatron_param, "Only bias and weight are supported for conv1d"
                 target_shape = (self.tp_size, -1)
 
-            shard_idx = self.get_shard_idx(config, local_tp=False)
+            shard_idx = self.get_shard_idx(config, local_tp=False, device=hf_weights.device)
 
             # Extract and reshape components
             sharded_weights = [hf_weights[idx].reshape(target_shape) for idx in shard_idx]
@@ -2671,7 +2767,7 @@ class ChunkedMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             config = remove_non_pickleables(config, max_depth=3)
             config = self.broadcast_obj_from_pp_rank(config, cache_key="config")
 
-        shard_idx = self.get_shard_idx(config, local_tp=True)
+        shard_idx = self.get_shard_idx(config, local_tp=True, device=megatron_weights.device)
 
         local_components = [megatron_weights[idx] for idx in shard_idx]
 
@@ -2695,7 +2791,9 @@ class GDNConv1dMapping(ChunkedMapping):
     tensor-parallel distributed format for GDN SSM layers.
     """
 
-    def get_shard_idx(self, config: TransformerConfig, local_tp: bool) -> List[int]:
+    def get_shard_idx(
+        self, config: TransformerConfig, local_tp: bool, device: torch.device | None = None
+    ) -> List[int]:
         """Get shard indices for the given config."""
         qk_dim = config.linear_key_head_dim * config.linear_num_key_heads
         v_dim = config.linear_value_head_dim * config.linear_num_value_heads
@@ -2703,9 +2801,9 @@ class GDNConv1dMapping(ChunkedMapping):
             qk_dim = qk_dim // self.tp_size
             v_dim = v_dim // self.tp_size
 
-        q_shard_idx = torch.arange(qk_dim)
-        k_shard_idx = torch.arange(qk_dim) + qk_dim
-        v_shard_idx = torch.arange(v_dim) + qk_dim * 2
+        q_shard_idx = torch.arange(qk_dim, device=device)
+        k_shard_idx = torch.arange(qk_dim, device=device) + qk_dim
+        v_shard_idx = torch.arange(v_dim, device=device) + qk_dim * 2
 
         return [q_shard_idx, k_shard_idx, v_shard_idx]
 
@@ -2717,7 +2815,9 @@ class MambaConv1dMapping(ChunkedMapping):
     tensor-parallel distributed format for Mamba SSM layers.
     """
 
-    def get_shard_idx(self, config: TransformerConfig, local_tp: bool) -> List[int]:
+    def get_shard_idx(
+        self, config: TransformerConfig, local_tp: bool, device: torch.device | None = None
+    ) -> List[int]:
         """Get shard indices for the given config."""
         d_inner = config.mamba_num_heads * config.mamba_head_dim
         d_tot_ssm = config.mamba_state_dim * config.mamba_num_groups
@@ -2726,9 +2826,9 @@ class MambaConv1dMapping(ChunkedMapping):
             d_tot_ssm = d_tot_ssm // self.tp_size
 
         # Extract local components
-        x_shard_idx = torch.arange(d_inner)
-        B_shard_idx = torch.arange(d_tot_ssm) + d_inner
-        C_shard_idx = torch.arange(d_tot_ssm) + d_inner + d_tot_ssm
+        x_shard_idx = torch.arange(d_inner, device=device)
+        B_shard_idx = torch.arange(d_tot_ssm, device=device) + d_inner
+        C_shard_idx = torch.arange(d_tot_ssm, device=device) + d_inner + d_tot_ssm
 
         return [x_shard_idx, B_shard_idx, C_shard_idx]
 
@@ -3113,6 +3213,12 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             raise ValueError(f"{global_param_name}: mapping does not expose canonical local HF views")
         if megatron_module is None or _module_uses_fsdp(megatron_module):
             raise ValueError(f"{global_param_name}: native MXFP8 export does not support DTensor/FSDP parameters")
+        interleave_size = self._local_glu_interleave_size(megatron_module)
+        if interleave_size is not None:
+            raise ValueError(
+                f"{global_param_name}: direct native MXFP8 export does not support interleaved GLU storage; "
+                "use the logical export path so the weight is dequantized before its row layout is converted"
+            )
         shard_group: MXFP8ShardGroup = "etp" if self.is_expert else "tp"
         return _project_gated_native_mxfp8(
             weight,
@@ -3129,15 +3235,85 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         """Describe fused gate/up projections as column-parallel views."""
         return ("etp" if self.is_expert else "tp"), -2, self.tp_size
 
+    def _to_logical_glu_layout(
+        self,
+        tensor: torch.Tensor,
+        interleave_size: int,
+        *,
+        fsdp_full_tensor: bool,
+    ) -> torch.Tensor:
+        """Restore canonical rows while preserving TP-local physical layouts."""
+        if fsdp_full_tensor:
+            # A gathered FSDP tensor concatenates TP-local physical shards.
+            # Convert all shards in one allocation without mixing their rows.
+            if tensor.shape[0] % self.tp_size:
+                raise ValueError(
+                    f"{self.megatron_param}: gathered FSDP rows ({tensor.shape[0]}) must be divisible "
+                    f"by tensor parallel size ({self.tp_size})"
+                )
+            shards = tensor.reshape(self.tp_size, -1, *tensor.shape[1:])
+            return deinterleave_glu_tensor(shards, interleave_size, row_dim=1).reshape(tensor.shape)
+        return deinterleave_glu_tensor(tensor, interleave_size)
+
+    def _split_logical_tp_shards(
+        self,
+        tensor: torch.Tensor,
+        *,
+        fsdp_full_tensor: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Assemble each projection from TP-local ``[gate; up]`` shards."""
+        if self.tp_size == 1:
+            if tensor.shape[0] % 2:
+                raise ValueError(f"{self.megatron_param}: fused GLU tensor must contain an even number of rows")
+            gate, up = torch.chunk(tensor, 2, dim=0)
+            return gate, up
+        if fsdp_full_tensor:
+            if tensor.shape[0] % self.tp_size:
+                raise ValueError(
+                    f"{self.megatron_param}: gathered FSDP rows ({tensor.shape[0]}) must be divisible "
+                    f"by tensor parallel size ({self.tp_size})"
+                )
+            shards = torch.chunk(tensor, self.tp_size, dim=0)
+        else:
+            shards = self.gather_from_tp_ranks(tensor)
+
+        gate_parts = []
+        up_parts = []
+        for shard in shards:
+            if shard.shape[0] % 2:
+                raise ValueError(f"{self.megatron_param}: each fused GLU shard must contain an even number of rows")
+            gate, up = torch.chunk(shard, 2, dim=0)
+            gate_parts.append(gate)
+            up_parts.append(up)
+        return torch.cat(gate_parts, dim=0), torch.cat(up_parts, dim=0)
+
     def hf_to_megatron(
         self,
         hf_weights: Dict[str, torch.Tensor],
         megatron_module: nn.Module,
     ) -> torch.Tensor:
         """Split gate and up separately, then concatenate corresponding shards."""
+        interleave_size = self._local_glu_interleave_size(megatron_module)
+
+        def to_physical_layout(tensor: torch.Tensor) -> torch.Tensor:
+            if interleave_size is None:
+                return tensor
+            return interleave_glu_tensor(tensor, interleave_size)
+
+        def get_gate_and_up() -> tuple[torch.Tensor, torch.Tensor]:
+            gate = hf_weights["gate"]
+            up = hf_weights["up"]
+            if gate.shape != up.shape:
+                raise ValueError(
+                    f"{self.megatron_param}: gate and up tensors must have the same shape, "
+                    f"got {tuple(gate.shape)} and {tuple(up.shape)}"
+                )
+            return gate, up
+
         # For single TP, just concatenate and return
         if self.tp_size == 1:
-            return torch.cat([hf_weights["gate"], hf_weights["up"]], dim=0)
+            gate, up = get_gate_and_up()
+            return to_physical_layout(torch.cat([gate, up], dim=0))
 
         # Get target parameter info from megatron module
         # Some parameters are named with global expert number, e.g. experts.weight15,
@@ -3148,12 +3324,7 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
 
         # On rank 0, split gate and up separately, then concatenate corresponding pieces
         if self.tp_rank == 0:
-            gate = hf_weights["gate"]
-            up = hf_weights["up"]
-
-            # Verify shapes match
-            assert gate.shape == up.shape, "Gate and up weights must have the same shape"
-
+            gate, up = get_gate_and_up()
             # Check divisibility for TP splitting
             gate_output_size = gate.shape[0]
             if gate_output_size % self.tp_size != 0:
@@ -3167,14 +3338,16 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             up_splits = torch.chunk(up, self.tp_size, dim=0)
 
             # Concatenate corresponding pieces: [gate_shard_i; up_shard_i] for each rank i
-            splits = [torch.cat([gate_splits[i], up_splits[i]], dim=0) for i in range(self.tp_size)]
+            splits = [
+                to_physical_layout(torch.cat([gate_splits[i], up_splits[i]], dim=0)) for i in range(self.tp_size)
+            ]
         else:
             splits = None
 
         if isinstance(target_param, DTensor):
             output_shape = target_param.orig_param.shape
         else:
-            output_shape = target_param.shape
+            output_shape = _get_mapping_shape(target_param)
         # Scatter the concatenated shards to each rank
         return self.scatter_to_tp_ranks(
             splits,
@@ -3189,41 +3362,31 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         megatron_module: Optional[nn.Module],
     ) -> Dict[str, torch.Tensor]:
         """Gather concatenated shards and split into gate and up."""
-        # Handle cross-PP broadcast first
+        # Canonicalize on the owning PP stage before broadcasting. The FSDP
+        # layout bit rides in the tensor-spec exchange already required by the
+        # broadcast, avoiding a per-parameter metadata collective.
+        if megatron_weights is not None:
+            fsdp_full_tensor = self.tp_size > 1 and _module_uses_fsdp(megatron_module)
+            interleave_size = self._local_glu_interleave_size(megatron_module)
+            if interleave_size is not None:
+                megatron_weights = self.maybe_dequantize(megatron_weights)
+                megatron_weights = self._to_logical_glu_layout(
+                    megatron_weights,
+                    interleave_size,
+                    fsdp_full_tensor=fsdp_full_tensor,
+                )
+            if fsdp_full_tensor:
+                megatron_weights._megatron_bridge_fsdp_full_tensor = True
+
+        # Broadcast TP-local logical rows (or the already-full FSDP tensor).
         megatron_weights = self.broadcast_from_pp_rank(megatron_weights, cache_key=str(self.hf_param))
 
         if megatron_weights is None:
             return {}
 
-        # Dequantize if needed
+        fsdp_full_tensor = getattr(megatron_weights, "_megatron_bridge_fsdp_full_tensor", False)
         megatron_weights = self.maybe_dequantize(megatron_weights)
-
-        # Handle TP gathering
-        if self.tp_size == 1:
-            # No TP, just split the concatenated tensor
-            fused_mlp = megatron_weights
-            gate, up = torch.chunk(fused_mlp, 2, dim=0)
-
-        else:
-            if _module_uses_fsdp(megatron_module):
-                gathered_shards = torch.chunk(megatron_weights, self.tp_size, dim=0)
-            else:
-                # Gather shards from all TP ranks
-                gathered_shards = self.gather_from_tp_ranks(megatron_weights)
-
-            # Split each shard back into gate and up parts
-            gate_parts = []
-            up_parts = []
-            for shard in gathered_shards:
-                # Each shard is [gate_shard; up_shard] concatenated along dim 0
-                # This works for both bias (1D) and weight (2D) tensors
-                gate_shard, up_shard = torch.chunk(shard, 2, dim=0)
-                gate_parts.append(gate_shard)
-                up_parts.append(up_shard)
-
-            # Concatenate all gate parts and all up parts separately
-            gate = torch.cat(gate_parts, dim=0)
-            up = torch.cat(up_parts, dim=0)
+        gate, up = self._split_logical_tp_shards(megatron_weights, fsdp_full_tensor=fsdp_full_tensor)
 
         if self.is_expert:
             gathered_gate_weights_dict = self.gather_from_ep_ranks(gate, megatron_module, self.hf_param["gate"])
@@ -3245,9 +3408,12 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             return self.megatron_to_hf(megatron_weights, megatron_module)
 
         fused_q, fused_scale = None, None
-
         if megatron_weights is not None:
             megatron_weights = self.maybe_dequantize(megatron_weights)
+            interleave_size = self._local_glu_interleave_size(megatron_module)
+            if interleave_size is not None:
+                # The quantized stream rejects FSDP before entering mappings.
+                megatron_weights = deinterleave_glu_tensor(megatron_weights, interleave_size)
 
             assert quant_block_size is not None, "quant_block_size must be provided for quantization"
 
@@ -3451,8 +3617,13 @@ class FusedExpertMapping(AutoMapping):
         return self.hf_param
 
     def local_hf_param_specs(self, global_param_name: Optional[str] = None) -> tuple[LocalHFParamSpec, ...]:
-        """Describe this local expert as a canonical per-expert HF weight."""
-        if self.permute_dims is not None or self.transpose_on_export:
+        """Describe a canonical per-expert view, not the grouped destination layout.
+
+        Grouped transposition applies only after expert assembly. These logical
+        views do not qualify direct native MXFP8 transport, which rejects it.
+        """
+        # Grouped destination transposition does not change the canonical expert view.
+        if self.permute_dims is not None:
             return ()
         expert_idx = extract_expert_number_from_param(global_param_name or self.megatron_param)
         prefix = self.hf_param.removesuffix(".weight").removesuffix(".down_proj")
@@ -3537,8 +3708,13 @@ class FusedGatedExpertMapping(AutoMapping):
         return self.hf_param
 
     def local_hf_param_specs(self, global_param_name: Optional[str] = None) -> tuple[LocalHFParamSpec, ...]:
-        """Describe canonical gate and up views for this local expert."""
-        if self.permute_dims is not None or self.transpose_on_export:
+        """Describe canonical gate/up views, not the grouped destination layout.
+
+        Grouped transposition applies only after expert assembly. These logical
+        views do not qualify direct native MXFP8 transport, which rejects it.
+        """
+        # Grouped destination transposition does not change the canonical expert views.
+        if self.permute_dims is not None:
             return ()
         expert_idx = extract_expert_number_from_param(global_param_name or self.megatron_param)
         prefix = self.hf_param.removesuffix(".weight").removesuffix(".gate_up_proj")
@@ -3560,6 +3736,12 @@ class FusedGatedExpertMapping(AutoMapping):
             raise ValueError(f"{global_param_name}: native MXFP8 export does not support mapping transforms")
         if megatron_module is None or _module_uses_fsdp(megatron_module):
             raise ValueError(f"{global_param_name}: native MXFP8 export does not support DTensor/FSDP parameters")
+        interleave_size = self._gated_mapping._local_glu_interleave_size(megatron_module)
+        if interleave_size is not None:
+            raise ValueError(
+                f"{global_param_name}: direct native MXFP8 export does not support interleaved GLU storage; "
+                "use the logical export path so the weight is dequantized before its row layout is converted"
+            )
 
         specs = self.local_hf_param_specs(global_param_name)
         return _project_gated_native_mxfp8(
@@ -3579,7 +3761,7 @@ class FusedGatedExpertMapping(AutoMapping):
 
         normalized_param = self._normalize_expert_param_name(self.megatron_param)
         _, target_param = get_module_and_param_from_name(megatron_module, normalized_param)
-        target_shape = target_param.shape
+        target_shape = _get_mapping_shape(target_param)
 
         if target_shape[0] % 2 != 0:
             raise ValueError(f"Expected even fused dim for {self.megatron_param}, got {target_shape}.")
@@ -3620,6 +3802,38 @@ class FusedGatedExpertMapping(AutoMapping):
                 continue
             concat_dim = 0 if tensor.ndim == 2 else 1
             fused[base_name] = torch.cat([tensor, up_tensor], dim=concat_dim)
+        return fused
+
+    def megatron_to_hf_quant(
+        self,
+        megatron_weights: Optional[torch.Tensor],
+        megatron_module: Optional[nn.Module],
+        quantization_checker: Callable[[str], bool],
+        quant_fn: Callable[..., Tuple[torch.Tensor, torch.Tensor]],
+        quant_block_size: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Quantize canonical gate/up shards before gathering fused experts."""
+        if self.permute_dims is not None or self.transpose_on_export:
+            return super().megatron_to_hf_quant(
+                megatron_weights, megatron_module, quantization_checker, quant_fn, quant_block_size
+            )
+        if not quantization_checker(self.megatron_param):
+            return self.megatron_to_hf(megatron_weights, megatron_module)
+        converted = self._gated_mapping.megatron_to_hf_quant(
+            megatron_weights, megatron_module, quantization_checker, quant_fn, quant_block_size
+        )
+        fused = {}
+        for name, gate in converted.items():
+            if not name.endswith(".gate"):
+                continue
+            base_name = name.removesuffix(".gate")
+            # EP gathering adds a leading expert axis to both data and scales.
+            # Scale tensors may also have a trailing singleton dimension.
+            concat_dim = 0 if gate.ndim == 2 else 1
+            fused[base_name] = torch.cat((gate, converted[f"{base_name}.up"]), dim=concat_dim)
+            fused[f"{base_name}_scale_inv"] = torch.cat(
+                (converted[f"{base_name}.gate_scale_inv"], converted[f"{base_name}.up_scale_inv"]), dim=concat_dim
+            )
         return fused
 
     def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
@@ -3694,12 +3908,12 @@ def split_qkv_biases(config: TransformerConfig, qkv: torch.Tensor) -> Tuple[torc
     # Extract Q, K, V from interleaved pattern
     q_slice = torch.cat(
         [
-            torch.arange(total_heads_per_group * i, total_heads_per_group * i + heads_per_group)
+            torch.arange(total_heads_per_group * i, total_heads_per_group * i + heads_per_group, device=qkv.device)
             for i in range(num_query_groups)
         ]
     )
-    k_slice = torch.arange(total_heads_per_group - 2, qkv_total_dim, total_heads_per_group)
-    v_slice = torch.arange(total_heads_per_group - 1, qkv_total_dim, total_heads_per_group)
+    k_slice = torch.arange(total_heads_per_group - 2, qkv_total_dim, total_heads_per_group, device=qkv.device)
+    v_slice = torch.arange(total_heads_per_group - 1, qkv_total_dim, total_heads_per_group, device=qkv.device)
 
     if getattr(config, "attention_output_gate", False):
         z_slice = torch.cat(
@@ -3707,6 +3921,7 @@ def split_qkv_biases(config: TransformerConfig, qkv: torch.Tensor) -> Tuple[torc
                 torch.arange(
                     total_heads_per_group * i + heads_per_group,
                     total_heads_per_group * i + heads_per_group * 2,
+                    device=qkv.device,
                 )
                 for i in range(num_query_groups)
             ]
@@ -3880,12 +4095,12 @@ def split_qkv_weights(
     # Extract Q, K, V from interleaved pattern
     q_slice = torch.cat(
         [
-            torch.arange(total_heads_per_group * i, total_heads_per_group * i + heads_per_group)
+            torch.arange(total_heads_per_group * i, total_heads_per_group * i + heads_per_group, device=qkv.device)
             for i in range(num_query_groups)
         ]
     )
-    k_slice = torch.arange(total_heads_per_group - 2, qkv_total_dim, total_heads_per_group)
-    v_slice = torch.arange(total_heads_per_group - 1, qkv_total_dim, total_heads_per_group)
+    k_slice = torch.arange(total_heads_per_group - 2, qkv_total_dim, total_heads_per_group, device=qkv.device)
+    v_slice = torch.arange(total_heads_per_group - 1, qkv_total_dim, total_heads_per_group, device=qkv.device)
 
     if getattr(provider, "attention_output_gate", False):
         z_slice = torch.cat(
@@ -3893,6 +4108,7 @@ def split_qkv_weights(
                 torch.arange(
                     total_heads_per_group * i + heads_per_group,
                     total_heads_per_group * i + heads_per_group * 2,
+                    device=qkv.device,
                 )
                 for i in range(num_query_groups)
             ]
@@ -3962,12 +4178,12 @@ def _split_qkv_weights_scale_by_row(
     # Extract Q, K, V from interleaved pattern
     q_slice = torch.cat(
         [
-            torch.arange(total_heads_per_group * i, total_heads_per_group * i + heads_per_group)
+            torch.arange(total_heads_per_group * i, total_heads_per_group * i + heads_per_group, device=qkv.device)
             for i in range(num_query_groups)
         ]
     )
-    k_slice = torch.arange(total_heads_per_group - 2, qkv_total_dim, total_heads_per_group)
-    v_slice = torch.arange(total_heads_per_group - 1, qkv_total_dim, total_heads_per_group)
+    k_slice = torch.arange(total_heads_per_group - 2, qkv_total_dim, total_heads_per_group, device=qkv.device)
+    v_slice = torch.arange(total_heads_per_group - 1, qkv_total_dim, total_heads_per_group, device=qkv.device)
 
     if getattr(provider, "attention_output_gate", False):
         z_slice = torch.cat(
@@ -3975,6 +4191,7 @@ def _split_qkv_weights_scale_by_row(
                 torch.arange(
                     total_heads_per_group * i + heads_per_group,
                     total_heads_per_group * i + heads_per_group * 2,
+                    device=qkv.device,
                 )
                 for i in range(num_query_groups)
             ]
@@ -4023,7 +4240,9 @@ def split_qkvg_weights(
 
         q_slice = torch.cat(
             [
-                torch.arange(total_heads_per_group * i, total_heads_per_group * i + heads_per_group)
+                torch.arange(
+                    total_heads_per_group * i, total_heads_per_group * i + heads_per_group, device=qkvg.device
+                )
                 for i in range(num_query_groups)
             ]
         )
@@ -4032,12 +4251,13 @@ def split_qkvg_weights(
                 torch.arange(
                     total_heads_per_group * i + heads_per_group,
                     total_heads_per_group * i + heads_per_group * 2,
+                    device=qkvg.device,
                 )
                 for i in range(num_query_groups)
             ]
         )
-        k_slice = torch.arange(total_heads_per_group - 2, qkvg_total_dim, total_heads_per_group)
-        v_slice = torch.arange(total_heads_per_group - 1, qkvg_total_dim, total_heads_per_group)
+        k_slice = torch.arange(total_heads_per_group - 2, qkvg_total_dim, total_heads_per_group, device=qkvg.device)
+        v_slice = torch.arange(total_heads_per_group - 1, qkvg_total_dim, total_heads_per_group, device=qkvg.device)
 
         q = qkvg_reshaped[q_slice].reshape(-1, hidden_size)
         k = qkvg_reshaped[k_slice].reshape(-1, hidden_size)
@@ -4298,8 +4518,8 @@ def split_kv_biases(config: TransformerConfig, kv: torch.Tensor) -> Tuple[torch.
 
     kv_reshaped = kv.view(kv_total_dim, head_size)
 
-    k_slice = torch.arange(0, kv_total_dim, 2)
-    v_slice = torch.arange(1, kv_total_dim, 2)
+    k_slice = torch.arange(0, kv_total_dim, 2, device=kv.device)
+    v_slice = torch.arange(1, kv_total_dim, 2, device=kv.device)
 
     k = kv_reshaped[k_slice].reshape(-1)
     v = kv_reshaped[v_slice].reshape(-1)
@@ -4333,9 +4553,90 @@ def split_kv_weights(provider: TransformerConfig, kv: torch.Tensor) -> Tuple[tor
 
     kv_reshaped = kv.view(kv_total_dim, head_size, hidden_size)
 
-    k_slice = torch.arange(0, kv_total_dim, 2)
-    v_slice = torch.arange(1, kv_total_dim, 2)
+    k_slice = torch.arange(0, kv_total_dim, 2, device=kv.device)
+    v_slice = torch.arange(1, kv_total_dim, 2, device=kv.device)
 
     k = kv_reshaped[k_slice].reshape(-1, hidden_size)
     v = kv_reshaped[v_slice].reshape(-1, hidden_size)
     return k, v
+
+
+class HCAlphaMapping(MegatronParamMapping):
+    """Map a 3-element HF hyper-connection scale tensor to/from Megatron's
+    three separate ``alpha_pre`` / ``alpha_post`` / ``alpha_res`` parameters.
+
+    The HF checkpoint stores the three scaling coefficients stacked along dim 0
+    as ``<layer>.hc_{kind}_scale`` (shape ``[3]``); Megatron keeps them as three
+    independent ``nn.Parameter([1])`` tensors on a single module.
+
+    One :class:`HCAlphaMapping` is registered **per alpha parameter** (index 0, 1,
+    or 2). Import extracts element ``[index:index+1]`` from the HF scale tensor.
+    Only the ``index == 0`` (``alpha_pre``) mapping exports: it gathers all three
+    alphas from the same module and concatenates them back into the ``[3]`` tensor.
+    The ``index != 0`` mappings return ``{}`` on export (the primary already wrote
+    all three), so they exist only to drive the import side and suppress export
+    "no mapping found" warnings.
+
+    This serves both models with a single wrapped ``hyper_connection`` submodule
+    (e.g. GLM-5.3-Flash) and models with separate ``self_attention_hyper_connection`` /
+    ``mlp_hyper_connection`` submodules (e.g. DeepSeek-V4); the caller chooses the
+    ``megatron_param`` path accordingly.
+    """
+
+    def __init__(self, megatron_param: str, hf_param: str, index: int):
+        super().__init__(megatron_param=megatron_param, hf_param=hf_param)
+        self._index = index
+        # index != 0 imports from the shared HF scale tensor but never exports
+        # (the index-0 mapping writes all three alphas). Its HF key collides with
+        # the index-0 key, so skip the strict hf_keys presence check.
+        self.allow_hf_name_mismatch = index != 0
+
+    def resolve(self, captures):
+        resolved_mg, resolved_hf = self._resolve_names(captures)
+        return HCAlphaMapping(resolved_mg, resolved_hf, self._index)
+
+    def hf_to_megatron(self, hf_weights, megatron_module):
+        attr = ("alpha_pre", "alpha_post", "alpha_res")[self._index]
+        return hf_weights[self._index : self._index + 1].to(getattr(megatron_module, attr).device)
+
+    def megatron_to_hf(self, megatron_weights, megatron_module):
+        if self._index != 0:
+            return {}
+        parts = []
+        for attr, weight in (
+            ("alpha_pre", megatron_weights),
+            ("alpha_post", getattr(megatron_module, "alpha_post", None)),
+            ("alpha_res", getattr(megatron_module, "alpha_res", None)),
+        ):
+            parts.append(self.broadcast_from_pp_rank(weight, cache_key=f"{self.hf_param}_{attr}"))
+        if parts[0] is None:
+            return {}
+        return {self.hf_param: torch.cat([self.maybe_dequantize(part).float() for part in parts])}
+
+
+class InitOnlyMapping(MegatronParamMapping[torch.Tensor]):
+    """Keep Megatron initialization for parameters that have no HF counterpart.
+
+    Used for hyper-connection / MTP parameters that MCore creates but the source
+    checkpoint does not store. The mapping declares a synthetic HF key ending in
+    ``__init_only__`` (which never exists in any checkpoint) and returns ``None``
+    on import so the random init is preserved. Export is a no-op.
+
+    Bridges that want this behaviour should also short-circuit the HF state-dict
+    lookup for the synthetic key (e.g. in ``maybe_modify_loaded_hf_weight``).
+    """
+
+    def __init__(self, megatron_param: str):
+        super().__init__(megatron_param=megatron_param, hf_param=megatron_param + ".__init_only__")
+        self.allow_hf_name_mismatch = True
+
+    def resolve(self, captures):
+        resolved_mg, _ = self._resolve_names(captures)
+        return InitOnlyMapping(resolved_mg)
+
+    def hf_to_megatron(self, hf_weights, megatron_module):
+        # hf_weights is None when the (synthetic) HF key is absent -> keep init.
+        return None
+
+    def megatron_to_hf(self, megatron_weights, megatron_module):
+        return {}
