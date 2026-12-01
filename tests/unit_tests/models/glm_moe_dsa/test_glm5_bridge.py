@@ -661,7 +661,10 @@ def test_model_config_follows_hf_mlp_layer_types() -> None:
 
 def test_model_config_slices_hf_mlp_layer_types_longer_than_num_hidden_layers() -> None:
     """``AutoConfig.from_pretrained(repo, num_hidden_layers=4)`` keeps the full-depth list; transformers reads its head."""
-    hf_config = _glm5_hf_config(num_hidden_layers=4, mlp_layer_types=["dense"] + ["sparse"] * 5)
+    # The config validates the list against num_hidden_layers at construction; from_pretrained
+    # applies the num_hidden_layers override afterwards, so set it after building the full depth.
+    hf_config = _glm5_hf_config(num_hidden_layers=6, mlp_layer_types=["dense"] + ["sparse"] * 5)
+    hf_config.num_hidden_layers = 4
 
     model_config = GLM5Bridge().hf_config_to_model_config(hf_config)
 
@@ -670,12 +673,8 @@ def test_model_config_slices_hf_mlp_layer_types_longer_than_num_hidden_layers() 
 
 def test_model_config_derives_dsa_schedule_from_indexer_types() -> None:
     """The scalars are absent from GLM-5.1-style references, so a re-import must read ``indexer_types``."""
-    types = [
-        "shared" if is_dsa_skip_topk_layer(layer_number, 3, 4) else "full" for layer_number in range(1, 9)
-    ]
-    hf_config = _glm5_hf_config(
-        num_hidden_layers=8, index_topk_freq=1, index_skip_topk_offset=0, indexer_types=types
-    )
+    types = ["shared" if is_dsa_skip_topk_layer(layer_number, 3, 4) else "full" for layer_number in range(1, 9)]
+    hf_config = _glm5_hf_config(num_hidden_layers=8, index_topk_freq=1, index_skip_topk_offset=0, indexer_types=types)
 
     model_config = GLM5Bridge().hf_config_to_model_config(hf_config)
 
@@ -690,9 +689,7 @@ def test_model_config_derives_dsa_schedule_from_indexer_types() -> None:
 
 
 def test_model_config_keeps_dsa_scalars_that_match_indexer_types() -> None:
-    types = [
-        "shared" if is_dsa_skip_topk_layer(layer_number, 3, 4) else "full" for layer_number in range(1, 9)
-    ]
+    types = ["shared" if is_dsa_skip_topk_layer(layer_number, 3, 4) else "full" for layer_number in range(1, 9)]
     hf_config = _glm5_hf_config(num_hidden_layers=8, indexer_types=types)
 
     model_config = GLM5Bridge().hf_config_to_model_config(hf_config)
@@ -702,7 +699,10 @@ def test_model_config_keeps_dsa_scalars_that_match_indexer_types() -> None:
 
 def test_model_config_rejects_indexer_types_that_are_not_a_periodic_schedule() -> None:
     hf_config = _glm5_hf_config(
-        num_hidden_layers=4, indexer_types=["full", "shared", "full", "full"], index_topk_freq=1, index_skip_topk_offset=0
+        num_hidden_layers=4,
+        indexer_types=["full", "shared", "full", "full"],
+        index_topk_freq=1,
+        index_skip_topk_offset=0,
     )
     with pytest.raises(ValueError, match="not a periodic top-k schedule"):
         GLM5Bridge().hf_config_to_model_config(hf_config)

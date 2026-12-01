@@ -85,7 +85,9 @@ def _dsa_schedule_from_hf_config(hf_config: PretrainedConfig) -> tuple[int, int]
     num_layers = hf_config.num_hidden_layers
     indexer_types = list(indexer_types)
     if len(indexer_types) < num_layers:
-        raise ValueError(f"GLM-5 indexer_types has {len(indexer_types)} entries but num_hidden_layers is {num_layers}.")
+        raise ValueError(
+            f"GLM-5 indexer_types has {len(indexer_types)} entries but num_hidden_layers is {num_layers}."
+        )
     indexer_types = indexer_types[:num_layers]
     unsupported = sorted(set(indexer_types) - {"full", "shared"})
     if unsupported:
