@@ -343,6 +343,7 @@ jobs:
           pre-commit install
           pre-commit run --all-files --show-diff-on-failure --color=always
           python3 .github/scripts/test_coverage_config.py
+          python3 .github/scripts/test_pr_eol.py
 
   cicd-wait-in-queue:
     needs: [pre-flight, lint-check, configure]
