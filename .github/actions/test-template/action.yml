@@ -116,10 +116,17 @@ runs:
       shell: bash
       env:
         MOUNT_FS: ${{ inputs.is_unit_test == 'false' }}
+        TEST_DATA_PATH: ${{ inputs.test-data-path }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        SHARD_ID: ${{ inputs.shard-id }}
+        NUM_SHARDS: ${{ inputs.num-shards }}
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout }}
       run: |
+        [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::timeout must be an integer"; exit 1; }
         echo "::group::Start test container"
         if [[ "$MOUNT_FS" == "true" ]]; then
-          VOLUME_ARGS="--volume ${{ inputs.test-data-path }}:/home/TestData --env HF_HUB_OFFLINE=1"
+          VOLUME_ARGS="--volume $(printf '%q' "$TEST_DATA_PATH"):/home/TestData --env HF_HUB_OFFLINE=1"
           # The shared offline cache may be read-only to the container user.
           # All ranks in these single-container jobs share this writable lock directory.
           VOLUME_ARGS+=" --env MEGATRON_CONFIG_LOCK_DIR=/home/ubuntu/.cache/huggingface"
@@ -143,19 +150,19 @@ runs:
           --runtime=nvidia --gpus all \
           --shm-size=64g \
           --cpus=40 \
-          --env GHA_RUNNER=${{ inputs.runner }} \
+          --env GHA_RUNNER=$(printf '%q' "$TEST_RUNNER") \
           --env HYDRA_FULL_ERROR=1 \
           --env HF_HOME=$HF_HOME \
           --env HF_MODULES_CACHE=$HF_MODULES_CACHE \
           --env NEMO_HOME=$NEMO_HOME \
           --env RUN_ID=${{ github.run_id }} \
           --env UV_NO_SYNC=1 \
-          --env SHARD_ID=${{ inputs.shard-id }} \
-          --env NUM_SHARDS=${{ inputs.num-shards }} \
+          --env SHARD_ID=${SHARD_ID:+$(printf '%q' "$SHARD_ID")} \
+          --env NUM_SHARDS=${NUM_SHARDS:+$(printf '%q' "$NUM_SHARDS")} \
           --workdir /opt/Megatron-Bridge \
           $VOLUME_ARGS \
-          ${{ inputs.container-image }} \
-          bash -c "sleep $(( ${{ inputs.timeout }} * 60 + 60 ))"
+          $(printf '%q' "$CONTAINER_IMAGE") \
+          bash -c "sleep $(( ${TIMEOUT_MINUTES} * 60 + 60 ))"
         RUN_TEST_EOF
         )
 
@@ -166,9 +173,13 @@ runs:
     - name: Create run-script
       id: create
       shell: bash
+      env:
+        IS_UNIT_TEST: ${{ inputs.is_unit_test }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout }}
       run: |
+        [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::timeout must be an integer"; exit 1; }
         echo "::group::Create run-script"
-        COVERAGE_PREFIX=$([[ "${{ inputs.is_unit_test }}" == "true" ]] && echo "unit-test" || echo "e2e")
+        COVERAGE_PREFIX=$([[ "$IS_UNIT_TEST" == "true" ]] && echo "unit-test" || echo "e2e")
         echo "coverage-prefix=$COVERAGE_PREFIX" | tee -a "$GITHUB_OUTPUT"
 
         cmd=$(cat <<'RUN_TEST_EOF'
@@ -190,19 +201,19 @@ runs:
             export BASH_ENV=/dev/null
           fi
 
-          timeout $(( ${{ inputs.timeout }} * 60 ))s bash "tests/${{ inputs.is_unit_test == 'true' && 'unit_tests' || format('functional_tests/launch_scripts/{0}', inputs.script_dir) }}/$1.sh" || EXIT_CODE=$?
+          timeout $(( $3 * 60 ))s bash "tests/$2/$1.sh" || EXIT_CODE=$?
 
           if [[ "$EXIT_CODE" -eq 124 ]]; then
-            echo "::error:: Test timed out after ${{ inputs.timeout }} minutes. Please reach out to the PIC."
+            echo "::error:: Test timed out after $3 minutes. Please reach out to the PIC."
           fi
 
           exit $EXIT_CODE
-        ' bash "$SCRIPT"
+        ' bash "$SCRIPT" "$TEST_PATH" "$TIMEOUT_MINUTES"
 
         RUN_TEST_EOF
         )
 
-        echo "timeout_in_seconds=$(( ${{ inputs.timeout }} * 60 ))" | tee -a "$GITHUB_OUTPUT"
+        echo "timeout_in_seconds=$(( ${TIMEOUT_MINUTES} * 60 ))" | tee -a "$GITHUB_OUTPUT"
         echo "$cmd" | tee "job.sh"
         echo "::endgroup::"
 
@@ -211,11 +222,15 @@ runs:
       shell: bash -e -u -o pipefail {0}
       env:
         SCRIPT: ${{ inputs.script }}
+        TEST_PATH: ${{ inputs.is_unit_test == 'true' && 'unit_tests' || format('functional_tests/launch_scripts/{0}', inputs.script_dir) }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
       run: |
         echo -e "\033[1;34m┌─ launching test ─────────────────────────────────────────────────────────┐\033[0m"
         echo -e "\033[1;34m│  script    : $SCRIPT\033[0m"
-        echo -e "\033[1;34m│  runner    : ${{ inputs.runner }}\033[0m"
-        echo -e "\033[1;34m│  container : ${{ inputs.container-image }}\033[0m"
+        echo -e "\033[1;34m│  runner    : $TEST_RUNNER\033[0m"
+        echo -e "\033[1;34m│  container : $CONTAINER_IMAGE\033[0m"
         echo -e "\033[1;34m└──────────────────────────────────────────────────────────────────────────┘\033[0m"
         echo "::group::Logs"
         EXIT_CODE=0
@@ -230,19 +245,22 @@ runs:
       if: always()
       env:
         SCRIPT: ${{ inputs.script }}
+        COVERAGE_PREFIX: ${{ steps.create.outputs.coverage-prefix }}
+        MAIN_EXIT_CODE: ${{ steps.run-main-script.outputs.exit_code }}
+        IS_OPTIONAL: ${{ inputs.is-optional }}
       run: |
         docker exec nemo_container_${{ github.run_id }} /opt/venv/bin/coverage combine || true
         docker exec nemo_container_${{ github.run_id }} /opt/venv/bin/coverage xml || true
         docker cp nemo_container_${{ github.run_id }}:/opt/Megatron-Bridge/.coverage .coverage || true
         docker cp nemo_container_${{ github.run_id }}:/opt/Megatron-Bridge/coverage.xml coverage.xml || true
 
-        coverage_report=coverage-${{ steps.create.outputs.coverage-prefix }}-${{ github.run_id }}-$(uuidgen)
+        coverage_report=coverage-${COVERAGE_PREFIX}-${{ github.run_id }}-$(uuidgen)
         echo "coverage_report=$coverage_report" | tee -a "$GITHUB_OUTPUT"
 
-        EXIT_CODE=${{ steps.run-main-script.outputs.exit_code }}
+        EXIT_CODE=$MAIN_EXIT_CODE
         IS_SUCCESS=$([[ "$EXIT_CODE" -eq 0 ]] && echo "true" || echo "false")
 
-        if [[ "$IS_SUCCESS" == "false" && "${{ inputs.is-optional }}" == "true" ]]; then
+        if [[ "$IS_SUCCESS" == "false" && "$IS_OPTIONAL" == "true" ]]; then
           echo "::warning::Test failed but is marked optional — treating as success."
           IS_SUCCESS=true
         fi

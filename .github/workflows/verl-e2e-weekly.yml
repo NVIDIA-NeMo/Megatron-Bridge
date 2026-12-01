@@ -43,6 +43,8 @@ jobs:
       has_scripts: ${{ steps.scan.outputs.has_scripts }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Scan verl_ci/run_*.sh into a matrix
         id: scan
@@ -96,10 +98,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Start verl container
         shell: bash -x -e -u -o pipefail {0}
+        env:
+          TIMEOUT_MINUTES: ${{ matrix.timeout }}
         run: |
+          [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::timeout must be an integer"; exit 1; }
           docker rm -f "$CONTAINER" || true
           docker run \
             --rm -d \
@@ -112,13 +119,15 @@ jobs:
             --volume "${GITHUB_WORKSPACE}:/opt/Megatron-Bridge" \
             --workdir /workspace \
             "$VERL_IMAGE" \
-            bash -c "sleep $(( ${{ matrix.timeout }} * 60 + 300 ))"
+            bash -c "sleep $(( TIMEOUT_MINUTES * 60 + 300 ))"
 
       - name: Run ${{ matrix.script }}
         shell: bash -x -e -u -o pipefail {0}
+        env:
+          SCRIPT_NAME: ${{ matrix.script }}
         run: |
           docker exec \
-            -e SCRIPT_PATH="/opt/Megatron-Bridge/.github/workflows/verl_ci/${{ matrix.script }}.sh" \
+            -e SCRIPT_PATH="/opt/Megatron-Bridge/.github/workflows/verl_ci/${SCRIPT_NAME}.sh" \
             -e VERL_REF="$VERL_REF" \
             -e VERL_DATA_ROOT="$VERL_DATA_ROOT" \
             "$CONTAINER" bash -euxo pipefail -c '
