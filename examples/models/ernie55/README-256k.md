@@ -148,7 +148,7 @@ The `false` and `true` arms use identical MoK macrobatches (16,384), expert rout
 
 #### Variable packed lengths with a fixed MoK workspace
 
-For training with variable packed lengths, set `max_local_tokens` to the largest **physical token count per EP rank in one microbatch**. The following helper builds the standalone MoK revision that implements workspace reuse and the routed-weight descriptor API. Run it inside the training environment even if the base image has its own MoK wheel. A separate checkout gives access to the build helper while the historical training sources in step 1 stay pinned.
+For training with variable packed lengths, set `max_local_tokens` to the largest **physical token count per EP rank in one microbatch**. The following helper builds the standalone MoK revision that implements workspace reuse and the routed-weight descriptor API. Run it inside the training environment even if the base image has its own MoK wheel. A separate checkout gives access to the build helper while the historical training sources in step 1 stay pinned. The example helper defaults to SM103 for GB300. The new integration branch also targets Rubin in an explicit `MOK_ARCH=ALL` build, which requires an nvcc with `sm_107a` support.
 
 ```bash
 export BRIDGE_MOK_TOOLS=$WORK/Megatron-Bridge-mok-tools
@@ -156,6 +156,7 @@ git -C "$BRIDGE" fetch origin refs/pull/7000/head
 git -C "$BRIDGE" worktree add --detach "$BRIDGE_MOK_TOOLS" FETCH_HEAD
 export UV_PROJECT_ENVIRONMENT=$(python -c 'import sys; print(sys.prefix)')
 export MOK_ARCH=SM103
+export MOK_REVISION=b436379403215c61679c2d164dcbe8ac891b5e0f
 bash "$BRIDGE_MOK_TOOLS/examples/models/ernie55/install_mok_workspace.sh" "$WORK/mok-capacity-wheels"
 python -c 'from mok.functional import MoKConfig; assert MoKConfig(max_local_tokens=16384).max_local_tokens == 16384'
 ```
@@ -323,13 +324,13 @@ Reusing the original forward's selected IDs, valid counts and FP32 scores within
 
 This configuration uses 64 GB300 GPUs in one NVLink domain, BF16 MoK with MoonEP, CP64/EP64, TP1/PP1/DP1, MBS1, MTP and eager execution. Each optimizer step accumulates 16 single-document rows of 1,048,576 positions. Full uniform recomputation groups two symbols. Bridge retains the original D selection for replay, overlaps the latent KV gather and computes the chunked main and MTP losses.
 
-1. Use the Linux SM103 training environment and the shared `WORK`, `MCORE`, and `BRIDGE` checkouts described in step 1. For this recipe, use the wheel and CUDA head builds below in place of the 256K builds. MoK builds routed-weight descriptors on Qi’s routed-only SiTU branch. MCore’s MoE PR provides MoonEP replica placement, expert views and gradient reduction. Its attention PR supplies the packed DSv4 zigzag layout and DSA/recompute controls used by this recipe. Bridge configures the ERNIE layers, same-microbatch top-k replay and chunked main/MTP heads. Both MCore PRs target the same upstream dev commit, `0e9d511edb`. The checkout below fetches their published merge and verifies its two parents and full source tree. [MoK package](https://github.com/QiZhangNV/mixture-of-kittens/pull/11) · [MCore MoE #9506](https://github.com/NVIDIA/Megatron-LM/pull/9506) · [MCore attention #9913](https://github.com/NVIDIA/Megatron-LM/pull/9913) · [Bridge recipe](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
+1. Use the Linux SM103 training environment and the shared `WORK`, `MCORE`, and `BRIDGE` checkouts described in step 1. For this recipe, use the wheel and CUDA head builds below in place of the 256K builds. MoK builds routed-weight descriptors on Qi’s `qizhang/mcore-integration` branch, which includes routed-only SiTU. MCore’s MoE PR provides MoonEP replica placement, expert views and gradient reduction. Its attention PR supplies the packed DSv4 zigzag layout and DSA/recompute controls used by this recipe. Bridge configures the ERNIE layers, same-microbatch top-k replay and chunked main/MTP heads. Both MCore PRs target the same upstream dev commit, `0e9d511edb`. The checkout below fetches their published merge and verifies its two parents and full source tree. [MoK package](https://github.com/QiZhangNV/mixture-of-kittens/pull/11) · [MCore MoE #9506](https://github.com/NVIDIA/Megatron-LM/pull/9506) · [MCore attention #9913](https://github.com/NVIDIA/Megatron-LM/pull/9913) · [Bridge recipe](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
 
 ```bash
 export MOK="$WORK/MoK-1m"
 git clone https://github.com/QiZhangNV/mixture-of-kittens.git "$MOK"
 git -C "$MOK" fetch origin refs/pull/11/head
-git -C "$MOK" checkout --detach d5a117ca159a001c59fbc95dc415aed2a92e0a91
+git -C "$MOK" checkout --detach b436379403215c61679c2d164dcbe8ac891b5e0f
 bash "$MOK/scripts/prepare_thunderkittens.sh"
 mkdir -p "$WORK/mok-1m-wheels"
 MOK_ARCH=SM103 python -m pip wheel --no-build-isolation --no-deps --no-cache-dir \
@@ -391,9 +392,34 @@ python "$EX/benchmark_256k.py" summarize --first-step 4 --last-step 6 \
   --tokens-per-update 16777216 "$LOGS"/gbs16-node*.log
 ```
 
+#### Compare cuTeMoK and standalone MoK at 1M
+
+Use the same 64 GPUs, checkpoint, input, Bridge and MCore commits from the GBS16 recipe. All three configurations use BF16 routed SiTU with scales 4 and 25, natural routing, MTP and the same two-layer recomputation. The backend comparison keeps MoonEP disabled in both arms. The third arm measures expert replication on the standalone backend.
+
+Install the same cuDNN frontend for all three runs. The tested GB300 environment uses CUDA 13, Python 3.12 on aarch64 and CUTLASS DSL 4.8.1. Run the installation once into a shared directory, then export the resulting path on every worker. [cuDNN frontend release](https://github.com/NVIDIA/cudnn-frontend/releases/tag/v1.34.0.dev86552867) · [MCore backend selection](https://github.com/NVIDIA/Megatron-LM/pull/9578)
+
+```bash
+CUDNN_TAG=1.34.0.dev86552867
+CUDNN_FILE=nvidia_cudnn_frontend-${CUDNN_TAG}-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl
+python -m pip install --no-deps --target "$WORK/cudnn-frontend-$CUDNN_TAG" \
+  "https://github.com/NVIDIA/cudnn-frontend/releases/download/v${CUDNN_TAG}/${CUDNN_FILE}#sha256=d11433a2d9103a2eac46f92638cb10b8abe0360270e2d314da45866526f47c45"
+export PYTHONPATH="$WORK/cudnn-frontend-$CUDNN_TAG:${PYTHONPATH:-}"
+python -c 'from cudnn.moe_ep import cutemok; print(cutemok.__file__)'
+```
+
+In step 3, change the arm name, the MoonEP argument and the backend overrides as shown below. Keep the remaining training arguments identical. Use a different W&B run name for each arm.
+
+| Arm | First two arguments to `run_arm` | Additional model overrides |
+| --- | --- | --- |
+| cuTeMoK | `cute false` | `model.moe_megakernel_backend=cutemok` |
+| Standalone MoK | `native false` | `model.moe_megakernel_backend=mok` and `++model.moe_megakernel_backend_config.max_local_tokens=16384` |
+| Standalone MoK with MoonEP | `moon true` | `model.moe_megakernel_backend=mok` |
+
+For the standalone control, the explicit workspace capacity equals the actual 16,384 local positions on every rank. In the pinned MCore revision, either this setting or MoonEP selects standalone MoK. A bare `mok` setting can resolve to cuTeMoK when the package is available. The cuTeMoK arm uses its public `cutemok_forward` and `cutemok_backward` calls.
+
 #### Three-repository 1M reproduction
 
-The recipe uses native BF16 routed SiTU with MoK `d5a117ca15`. MoK supplies the per-expert descriptors and fixed-capacity workspace on Qi’s existing kernel interface.
+The following measurements used native BF16 routed SiTU. These runs predate the move of MoK #11 to its integration branch. The archived `d5a117ca15` revision and the new `b436379403` revision carry the same two patches for per-expert descriptors and fixed-capacity workspace.
 
 Each full training run uses the same checkpoint and single-document fixture. Each step processes 262,144 physical input positions per GPU. Throughput uses total elapsed time across updates 4–6. Memory columns show the largest PyTorch allocator watermarks across those updates and all 64 GPUs.
 
@@ -408,7 +434,14 @@ The run before the MCore split paired archived MCore `5d3a4643f4` and Bridge `ae
 
 The split-PR run used the published merge `4c81fa4bcc` and Bridge `662244a171`. All six optimizer updates completed with zero skips and zero NaNs. On every rank, the per-step call counts matched the pre-split run for MoK, MoonEP, D top-k replay, latent KV gather and both loss heads. The two runs used different NVLink racks, with one run per revision. Throughput differed by −0.12%, peak allocated memory matched, and peak reserved memory differed by −0.371 GiB.
 
-To rerun that pre-split measurement, use the same native MoK wheel. Fetch `refs/heads/codex/archive-9506-before-moe-attn-split-20261201` from the MCore fork and check out `5d3a4643f49aa7153cfb8248561354878fe9d732`. Use Bridge `ae349ffd6b27a5d796c16e53ce11bb2641a508a1` with the same launch block. [Archived pre-split MCore](https://github.com/jingqiny-99/Megatron-LM/tree/5d3a4643f49aa7153cfb8248561354878fe9d732)
+To reproduce either side of the MCore split comparison with the exact MoK package, select the archived MoK commit **before** building its wheel in the checkout step above:
+
+```bash
+git -C "$MOK" fetch https://github.com/jingqiny-99/mixture-of-kittens.git refs/heads/codex/archive-mok-pr11-native-prior-target-20261201
+git -C "$MOK" checkout --detach d5a117ca159a001c59fbc95dc415aed2a92e0a91
+```
+
+To rerun the pre-split MCore measurement with that same wheel, fetch `refs/heads/codex/archive-9506-before-moe-attn-split-20261201` from the MCore fork and check out `5d3a4643f49aa7153cfb8248561354878fe9d732`. Use Bridge `ae349ffd6b27a5d796c16e53ce11bb2641a508a1` with the same launch block. [Archived pre-split MCore](https://github.com/jingqiny-99/Megatron-LM/tree/5d3a4643f49aa7153cfb8248561354878fe9d732)
 
 Earlier first-microbatch head comparisons used the archived MoK revision `2caac64e37`. Against previous native Bridge, its sampled main/MTP logits differed by 2.228% / 3.164% relative L2. The archived report also records a separate diagnostic build. [Archived numerical results](https://github.com/jingqiny-99/Megatron-Bridge/blob/4dd9615f2098647b261be3a28eb25f4df5006b57/examples/models/ernie55/README-256k.md#three-repository-1m-reproduction) · [Archived MoK source](https://github.com/jingqiny-99/mixture-of-kittens/tree/codex/archive-mok-pr11-strict-20261201)
 
