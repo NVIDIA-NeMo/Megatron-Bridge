@@ -70,8 +70,8 @@ def initialize_megatron(
     get_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]] = None,
     get_position_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]] = None,
     restart_store: Optional[torch.distributed.Store] = None,
-    pg_collection: Optional[ProcessGroupCollection] = None,
-) -> Callable[[], None] | ProcessGroupCollection | None:
+    pg_collection: ProcessGroupCollection | None = None,
+) -> Callable[[], ProcessGroupCollection] | ProcessGroupCollection | None:
     """Initialize Megatron core components and distributed setup.
 
     Sets up logging, initializes distributed environment (torch.distributed),
@@ -87,8 +87,8 @@ def initialize_megatron(
         pg_collection: Retained collection when reusing an initialized standard Core grid.
 
     Returns:
-        An optional callable to finish MPU initialization if lazy_mpu_init is True,
-        otherwise None.
+        The initialized process-group collection, a callable returning it when
+        lazy_mpu_init is True, or None when skip_mpu_initialization is True.
     """
 
     if not allow_no_cuda:
@@ -179,8 +179,8 @@ def torch_dist_init(
     skip_mpu_initialization: bool,
     restart_store: Optional[torch.distributed.Store] = None,
     use_inprocess_restart: bool = False,
-    pg_collection: Optional[ProcessGroupCollection] = None,
-) -> Callable[[], None] | ProcessGroupCollection | None:
+    pg_collection: ProcessGroupCollection | None = None,
+) -> Callable[[], ProcessGroupCollection] | ProcessGroupCollection | None:
     """Initialize torch.distributed and dependent components.
 
     Handles the core distributed setup, including process group initialization,
@@ -195,11 +195,14 @@ def torch_dist_init(
         num_distributed_optimizer_instances: Number of parallel optimizer instances.
         get_embedding_ranks: Optional function to determine embedding layer ranks.
         get_position_embedding_ranks: Optional function to determine position embedding ranks.
-        skip_mpu_initialization: If True, returns a function to finish MPU setup later.
+        skip_mpu_initialization: If True, skip model-parallel initialization.
+        restart_store: Optional store for in-process restart.
+        use_inprocess_restart: Whether in-process restart is enabled.
+        pg_collection: Retained collection when reusing an initialized standard Core grid.
 
     Returns:
-        An optional callable to finish MPU initialization if skip_mpu_initialization
-        or lazy_mpu_init is True, otherwise None.
+        The initialized process-group collection, a callable returning it when
+        lazy_mpu_init is True, or None when skip_mpu_initialization is True.
     """
 
     # Reset process-wide logging selection when initializing another training run.
@@ -220,6 +223,7 @@ def torch_dist_init(
             use_inprocess_restart=use_inprocess_restart,
             pg_collection=pg_collection,
         )
+        _bind_cuda_context_on_autograd_worker()
 
         # Random seeds for reproducibility.
         if get_rank_safe() == 0:
@@ -588,8 +592,12 @@ def _create_pg_collection(
         dp=dp_pg,
         dp_cp=dp_cp_pg,
         dp_cp_ag=dp_cp_ag_pg,
+        # GTP is rejected with decentralized process groups, so gtp_remat_size is 1.
+        dp_cp_gtp_remat=dp_cp_pg,
         expt_dp=expt_dp_pg,
         expt_dp_ag=expt_dp_ag_pg,
+        # Expert GTP is rejected as well. TE grouped-expert checkpointing reads this group for replica ids.
+        expt_dp_gtp_remat=expt_dp_pg,
         intra_dp_cp=dp_cp_pg,
         intra_expt_dp=intra_expt_dp_pg if intra_expt_dp_pg is not None else expt_dp_pg,
         inter_dist_opt=inter_dist_opt_pg,
@@ -744,7 +752,7 @@ def _initialize_distributed(
     get_position_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]],
     restart_store: Optional[torch.distributed.Store] = None,
     use_inprocess_restart: bool = False,
-    pg_collection: Optional[ProcessGroupCollection] = None,
+    pg_collection: ProcessGroupCollection | None = None,
 ) -> ProcessGroupCollection:
     """Initialize torch.distributed and core model parallel."""
 
@@ -1053,6 +1061,28 @@ def force_nccl_backend_init(device_id: torch.device) -> None:
     tensor = torch.ones(128, device=device_id)
     torch.distributed.all_reduce(tensor)
     torch.cuda.synchronize()
+
+
+def _bind_cuda_context_on_autograd_worker() -> None:
+    """Make PyTorch's autograd worker thread for the current GPU hold that GPU's CUDA context.
+
+    PyTorch runs CUDA backward work on one worker thread per GPU. A worker calls ``cudaSetDevice`` only
+    when its GPU is not already the thread's current device, so the worker for GPU 0 holds no CUDA
+    context until its first CUDA runtime call. Transformer Engine 2.18 and later set up their
+    runtime-compiled normalization kernels per thread through CUDA driver calls that do not bind a
+    context. A recomputed TE norm that is the first CUDA work of a backward pass on GPU 0, for example
+    in a pipeline stage that ends in an MoE layer, then fails with "CUDA Error: invalid device context".
+    A one-element backward pass makes the worker's first CUDA call a kernel launch through the CUDA
+    runtime, which binds the GPU's primary context to the worker for the rest of the process.
+
+    Remove this once Bridge pins a Transformer Engine whose RTC helpers in ``common/util/rtc.cpp``
+    (the occupancy query and the function-attribute setters) call ``cuda_driver::ensure_context_exists()``.
+    """
+    if not torch.cuda.is_available():
+        return
+    with torch.enable_grad():
+        probe = torch.ones(1, device=torch.cuda.current_device(), requires_grad=True)
+        (probe * 2.0).sum().backward()
 
 
 def is_rank_in_pg(pg_collection: ProcessGroupCollection) -> bool:

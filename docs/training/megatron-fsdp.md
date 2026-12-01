@@ -78,36 +78,30 @@ When Megatron FSDP is enabled, Bridge also adjusts some settings
 automatically, including disabling `average_in_collective` and several
 buffer-reuse optimizations that do not match the FSDP path.
 
-### Separate all-gather communicator
+### Separate all-gather communicators
 
-For Megatron FSDP configurations that overlap parameter all-gather with gradient
-reduce-scatter, enable a second communicator over the same replica ranks:
+For non-hybrid Megatron FSDP v1, request separate parameter all-gather
+communicators to allow overlap with gradient reduce-scatter:
 
 ```python
 cfg.dist.create_separate_param_all_gather_groups = True
 ```
 
-In the standard MPU path, Core initialization creates the groups. In the
-decentralized path, Bridge creates them from its explicit grid. Both populate
-`ProcessGroupCollection.dp_cp_ag`; with expert parallelism
-it also populates `ProcessGroupCollection.expt_dp_ag`. This works with both the
-standard MCore process-group initialization and `use_decentralized_pg=True`.
-Non-default expert rank ordering and offsets also require the separate
-[Core topology correction](https://github.com/NVIDIA/Megatron-LM/pull/5754).
+The standard Core initializer returns a `ProcessGroupCollection` containing the
+ordinary groups and the optional `dp_cp_ag` and `expt_dp_ag` groups. Bridge passes
+this collection to model setup. With `use_decentralized_pg=True`, Bridge creates
+the separate communicators from its explicit grid instead. Expert AG groups are
+created only when expert parallelism is greater than one.
 
-Core returns a complete `ProcessGroupCollection`, including ordinary groups and
-the optional AG groups; Bridge passes that collection to the model. The standard
-initializer returns a collection even with the AG flag off. This integration requires
-the collection-return API from [Core #9482](https://github.com/NVIDIA/Megatron-LM/pull/9482).
-Merge that Core change and adopt it through Bridge's normal dependency update before
-merging this integration; this PR does not change Bridge's Core dependency pins.
-Ordinary groups still come from the existing MPU bootstrap, and AG handles have no MPU accessor. When reusing an
-initialized standard Core grid with this option, pass the retained collection as `pg_collection` to
-`initialize_megatron`; otherwise initialization fails rather than allocating duplicates.
+When reusing an initialized standard Core grid, pass the retained collection as
+`pg_collection` to `initialize_megatron`. AG handles have no MPU accessor;
+requesting them without the retained collection raises an error.
 
-The option only creates and wires the communicators. The FSDP/optimizer overlap
-configuration must still select parameter-gather overlap for them to provide a
-performance benefit.
+This option requires the Core API introduced in
+[Core #9482](https://github.com/NVIDIA/Megatron-LM/pull/9482). Separate AG groups
+are not supported with HSDP or HFSDP; Core rejects these combinations. Creating
+communicators alone does not enable overlap: the FSDP configuration must also
+enable parameter-gather overlap.
 
 ## Compatibility and Caveats
 

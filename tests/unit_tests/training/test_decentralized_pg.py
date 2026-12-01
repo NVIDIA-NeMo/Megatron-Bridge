@@ -48,7 +48,7 @@ class TestDistributedInitConfigDecentralizedPg:
         assert config.use_decentralized_pg is False
 
     def test_create_separate_param_all_gather_groups_defaults_to_false(self):
-        """Separate optimizer all-gather communicators are opt-in."""
+        """Separate parameter all-gather communicators are opt-in."""
         config = DistributedInitConfig()
         assert config.create_separate_param_all_gather_groups is False
 
@@ -99,54 +99,55 @@ class TestCreatePgCollectionFunction:
         assert result.dp_cp_ag is None
         assert result.expt_dp_ag is None
 
-    @patch("megatron.bridge.training.initialize.HyperCommGrid")
-    @patch("torch.distributed.get_world_size", return_value=8)
-    @patch("torch.distributed.new_subgroups_by_enumeration")
-    def test_create_pg_collection_adds_distinct_all_gather_groups(
-        self, mock_subgroups, mock_world_size, mock_hyper_grid, mock_model_config
-    ):
-        """AG groups use the public grid enumeration and preserve dense/expert membership."""
+    @pytest.mark.parametrize(
+        "tp,cp,ep,pp,offset", [(1, 1, 1, 1, 0), (2, 1, 2, 1, 0), (1, 2, 2, 1, 0), (1, 1, 2, 2, 8)]
+    )
+    def test_create_pg_collection_adds_distinct_all_gather_groups(self, mock_model_config, tp, cp, ep, pp, offset):
+        """Real grid enumeration preserves each dense/expert group's ordered ranks."""
         from megatron.bridge.training.initialize import _create_pg_collection
 
-        mock_model_config.expert_model_parallel_size = 2
-        base_grid = MagicMock()
-        expert_grid = MagicMock()
-        base_grid.create_pg.side_effect = lambda _dims: MagicMock()
-        expert_grid.create_pg.side_effect = lambda _dims: MagicMock()
-        base_grid.get_rank_enum.side_effect = lambda dims: (
-            [[rank] for rank in range(8)] if dims == ["pp"] else [list(range(8))]
-        )
-        expert_dp_ranks = [[0, 2, 4, 6], [1, 3, 5, 7]]
-        expert_grid.get_rank_enum.return_value = expert_dp_ranks
-        mock_hyper_grid.side_effect = [base_grid, expert_grid]
-
+        mock_model_config.tensor_model_parallel_size = tp
+        mock_model_config.context_parallel_size = cp
+        mock_model_config.expert_model_parallel_size = ep
+        mock_model_config.pipeline_model_parallel_size = pp
         created_groups = {}
 
         def create_subgroups(rank_lists, *, backend, group_desc=None):
+            ranks = next((ranks for ranks in rank_lists if offset in ranks), None)
             group = MagicMock()
+            group.ranks = ranks
             if group_desc is not None:
-                created_groups[group_desc] = (group, rank_lists, backend)
-            return group, None
+                created_groups[group_desc] = group
+            assert backend == "nccl"
+            return group, []
 
-        mock_subgroups.side_effect = create_subgroups
+        with (
+            patch.dict("os.environ", {"WORLD_SIZE": str(offset + 8)}),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_rank", return_value=offset),
+            patch("torch.distributed.new_subgroups_by_enumeration", side_effect=create_subgroups),
+        ):
+            result = _create_pg_collection(
+                mock_model_config,
+                num_distributed_optimizer_instances=1,
+                create_separate_param_all_gather_groups=True,
+                world_size=8,
+                rank_offset=offset,
+            )
 
-        result = _create_pg_collection(
-            mock_model_config,
-            num_distributed_optimizer_instances=1,
-            create_separate_param_all_gather_groups=True,
-        )
-
-        dense_group, dense_ranks, dense_backend = created_groups["DATA_PARALLEL_GROUP_WITH_CP_AG"]
-        expert_group, actual_expert_ranks, expert_backend = created_groups["EXPERT_DATA_PARALLEL_GROUP_AG"]
-        assert result.dp_cp_ag is dense_group
-        assert result.expt_dp_ag is expert_group
+        assert result.dp_cp_ag is created_groups["DATA_PARALLEL_GROUP_WITH_CP_AG"]
         assert result.dp_cp_ag is not result.dp_cp
-        assert result.expt_dp_ag is not result.expt_dp
-        assert dense_ranks == [list(range(8))]
-        assert actual_expert_ranks == expert_dp_ranks
-        assert dense_backend == expert_backend == "nccl"
-        base_grid.get_rank_enum.assert_any_call(["dp", "cp"])
-        expert_grid.get_rank_enum.assert_called_once_with(["dp"])
+        assert result.dp_cp_ag.ranks == result.dp_cp.ranks
+        assert len(result.dp_cp_ag.ranks) == 8 // (tp * pp)
+        if ep > 1:
+            assert result.expt_dp_ag is created_groups["EXPERT_DATA_PARALLEL_GROUP_AG"]
+            assert result.expt_dp_ag is not result.expt_dp
+            assert result.expt_dp_ag.ranks == result.expt_dp.ranks
+            expert_tp = mock_model_config.expert_tensor_parallel_size or tp
+            assert len(result.expt_dp_ag.ranks) == 8 // (expert_tp * ep * pp)
+        else:
+            assert result.expt_dp_ag is None
+            assert "EXPERT_DATA_PARALLEL_GROUP_AG" not in created_groups
 
     @patch("megatron.bridge.training.initialize.HyperCommGrid")
     @patch("torch.distributed.get_world_size", return_value=8)
@@ -233,6 +234,58 @@ class TestCreatePgCollectionFunction:
         mock_hyper_grid.assert_called()
         call_kwargs = mock_hyper_grid.call_args[1]
         assert call_kwargs["shape"][3] == 2  # PP size
+
+    @patch("megatron.bridge.training.initialize.HyperCommGrid")
+    @patch("torch.distributed.get_world_size", return_value=8)
+    @patch("torch.distributed.new_subgroups_by_enumeration")
+    def test_create_pg_collection_sets_dp_cp_gtp_remat(
+        self, mock_subgroups, mock_world_size, mock_hyper_grid, mock_model_config
+    ):
+        """dp_cp_gtp_remat is the dp_cp group, distinct from the dp group."""
+        from megatron.bridge.training.initialize import _create_pg_collection
+
+        mock_model_config.context_parallel_size = 2
+        groups = {}
+        mock_grid_instance = MagicMock()
+        mock_grid_instance.create_pg.side_effect = lambda dims: groups.setdefault(tuple(dims), MagicMock())
+        mock_grid_instance._gen_rank_enum.return_value = [[0], [1], [2], [3], [4], [5], [6], [7]]
+        mock_hyper_grid.return_value = mock_grid_instance
+        mock_subgroups.return_value = (MagicMock(), [])
+
+        result = _create_pg_collection(mock_model_config, num_distributed_optimizer_instances=1)
+
+        assert result.dp_cp_gtp_remat is groups[("dp", "cp")]
+        assert result.dp_cp_gtp_remat is result.dp_cp
+        assert result.dp_cp_gtp_remat is not result.dp
+
+    @patch("megatron.bridge.training.initialize.HyperCommGrid")
+    @patch("torch.distributed.get_world_size", return_value=8)
+    @patch("torch.distributed.new_subgroups_by_enumeration")
+    def test_create_pg_collection_sets_expt_dp_gtp_remat(
+        self, mock_subgroups, mock_world_size, mock_hyper_grid, mock_model_config
+    ):
+        """expt_dp_gtp_remat is the expert grid's dp group, distinct from the dense dp group."""
+        from megatron.bridge.training.initialize import _create_pg_collection
+
+        mock_model_config.expert_model_parallel_size = 4
+        grid_groups = {}
+
+        def make_grid(**kwargs):
+            groups = grid_groups.setdefault(tuple(kwargs["dim_names"]), {})
+            grid = MagicMock()
+            grid.create_pg.side_effect = lambda dims: groups.setdefault(tuple(dims), MagicMock())
+            grid._gen_rank_enum.return_value = [[0], [1], [2], [3], [4], [5], [6], [7]]
+            return grid
+
+        mock_hyper_grid.side_effect = make_grid
+        mock_subgroups.return_value = (MagicMock(), [])
+
+        result = _create_pg_collection(mock_model_config, num_distributed_optimizer_instances=1)
+
+        expert_dp_group = grid_groups[("tp", "ep", "dp", "pp")][("dp",)]
+        assert result.expt_dp_gtp_remat is expert_dp_group
+        assert result.expt_dp_gtp_remat is result.expt_dp
+        assert result.expt_dp_gtp_remat is not result.dp
 
 
 class TestCreateDistTrainPgsFunction:
@@ -454,18 +507,43 @@ class TestSetRandomSeedWithPgCollection:
 class TestTorchDistInitReturnValue:
     """Tests for torch_dist_init function return value."""
 
-    def test_torch_dist_init_returns_pg_collection_when_not_lazy(self):
-        """Test that torch_dist_init returns ProcessGroupCollection when not using lazy init."""
-        # This test verifies the function signature and return type annotation
-        import inspect
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_torch_dist_init_retains_collection(self, lazy):
+        """Immediate and deferred initialization preserve caller-owned AG handles."""
+        from types import SimpleNamespace
 
         from megatron.bridge.training.initialize import torch_dist_init
 
-        sig = inspect.signature(torch_dist_init)
-
-        # Verify the return type annotation includes ProcessGroupCollection
-        return_annotation = sig.return_annotation
-        assert "ProcessGroupCollection" in str(return_annotation) or "Callable" in str(return_annotation)
+        collection = MagicMock()
+        model = SimpleNamespace(
+            num_moe_experts=None, cuda_graph_impl="none", tp_comm_overlap=False, tensor_model_parallel_size=1
+        )
+        with (
+            patch(
+                "megatron.bridge.training.initialize._initialize_distributed", return_value=collection
+            ) as initialize,
+            patch("megatron.bridge.training.initialize._set_random_seed") as seed,
+            patch("megatron.bridge.training.initialize._bind_cuda_context_on_autograd_worker"),
+            patch("megatron.bridge.training.initialize.get_rank_safe", return_value=0),
+            patch("megatron.bridge.training.initialize.parallel_state"),
+        ):
+            result = torch_dist_init(
+                model,
+                SimpleNamespace(lazy_mpu_init=lazy),
+                MagicMock(),
+                1,
+                1,
+                None,
+                None,
+                False,
+                pg_collection=collection,
+            )
+            if lazy:
+                initialize.assert_not_called()
+                result = result()
+            assert result is collection
+            assert initialize.call_args.kwargs["pg_collection"] is collection
+            assert seed.call_args.kwargs["pg_collection"] is collection
 
 
 class TestInitializeDistributedRaisesOnNoDevices:
@@ -636,6 +714,7 @@ class TestInitializeDistributedBranching:
     @patch("megatron.bridge.training.initialize.get_rank_safe", return_value=0)
     @pytest.mark.parametrize("already_initialized", [False, True])
     @pytest.mark.parametrize("missing_ag", [None, "dense", "expert"])
+    @pytest.mark.parametrize("expert_parallel_size", [1, 2])
     def test_mpu_path_uses_core_all_gather_groups(
         self,
         mock_get_rank,
@@ -646,6 +725,7 @@ class TestInitializeDistributedBranching:
         mock_pg_collection_class,
         already_initialized,
         missing_ag,
+        expert_parallel_size,
     ):
         """Bridge retains the complete Core collection and validates a supplied reused collection."""
         from megatron.bridge.training.initialize import _initialize_distributed
@@ -653,7 +733,7 @@ class TestInitializeDistributedBranching:
         mock_model_config = MagicMock()
         mock_model_config.tensor_model_parallel_size = 1
         mock_model_config.expert_tensor_parallel_size = None
-        mock_model_config.expert_model_parallel_size = 2
+        mock_model_config.expert_model_parallel_size = expert_parallel_size
         mock_model_config.gtp_weight_remat_size = 1
         mock_model_config.expert_gtp_weight_remat_size = 1
 
@@ -681,14 +761,14 @@ class TestInitializeDistributedBranching:
                 pg_collection=pg_collection if already_initialized else None,
             )
 
-        if missing_ag:
+        if missing_ag == "dense" or (missing_ag == "expert" and expert_parallel_size > 1):
             with pytest.raises(RuntimeError, match="Pass the retained caller-owned pg_collection"):
                 initialize()
         else:
             result = initialize()
             assert result is pg_collection
             assert result.dp_cp_ag is dense_ag
-            assert result.expt_dp_ag is expert_ag
+            assert result.expt_dp_ag is (None if missing_ag == "expert" else expert_ag)
         mock_parallel_state.create_all_gather_groups.assert_not_called()
         mock_pg_collection_class.use_mpu_process_groups.assert_not_called()
         if already_initialized:
@@ -697,6 +777,34 @@ class TestInitializeDistributedBranching:
             kwargs = mock_parallel_state.initialize_model_parallel.call_args.kwargs
             assert kwargs["create_separate_param_all_gather_groups"] is True
             assert "pg_collection" not in kwargs
+
+    @pytest.mark.parametrize("request_ag", [False, True])
+    def test_reusing_mpu_without_retained_collection(self, request_ag):
+        """Ordinary MPU reuse works; AG handles cannot be recovered from globals."""
+        from types import SimpleNamespace
+
+        from megatron.bridge.training.initialize import _initialize_distributed
+
+        with (
+            patch("megatron.bridge.training.initialize.parallel_state") as parallel_state,
+            patch("megatron.bridge.training.initialize.ProcessGroupCollection") as collection_type,
+            patch("megatron.bridge.training.initialize.is_gtp_remat_active", return_value=False),
+            patch("torch.cuda.device_count", return_value=1),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("megatron.bridge.training.initialize.get_rank_safe", return_value=0),
+        ):
+            parallel_state.model_parallel_is_initialized.return_value = True
+            ordinary = SimpleNamespace(dp_cp_ag=None, expt_dp_ag=None)
+            collection_type.use_mpu_process_groups.return_value = ordinary
+            model = SimpleNamespace(expert_tensor_parallel_size=1, expert_model_parallel_size=1)
+            dist = SimpleNamespace(use_decentralized_pg=False, create_separate_param_all_gather_groups=request_ag)
+            if request_ag:
+                with pytest.raises(RuntimeError, match="Pass the retained caller-owned pg_collection"):
+                    _initialize_distributed(model, dist, 1, None, None)
+            else:
+                assert _initialize_distributed(model, dist, 1, None, None) is ordinary
+            parallel_state.initialize_model_parallel.assert_not_called()
+            parallel_state.create_all_gather_groups.assert_not_called()
 
     @patch("megatron.bridge.training.initialize._create_pg_collection")
     @patch("megatron.bridge.training.initialize.parallel_state")
