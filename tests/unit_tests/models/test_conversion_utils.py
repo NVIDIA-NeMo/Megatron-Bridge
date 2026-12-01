@@ -323,6 +323,20 @@ def test_hf_mlp_layer_types_to_moe_layer_freq_prefers_mlp_layer_types():
     assert hf_mlp_layer_types_to_moe_layer_freq(config, default_first_k_dense_replace=1) == [0, 1, 0, 1]
 
 
+def test_hf_mlp_layer_types_to_moe_layer_freq_slices_list_longer_than_num_hidden_layers():
+    # AutoConfig.from_pretrained(repo, num_hidden_layers=4) keeps the full-depth mlp_layer_types
+    config = SimpleNamespace(
+        num_hidden_layers=4,
+        mlp_layer_types=["dense", "sparse", "sparse", "sparse", "sparse", "sparse"],
+    )
+    assert hf_mlp_layer_types_to_moe_layer_freq(config, default_first_k_dense_replace=1) == [0, 1, 1, 1]
+
+
+def test_hf_mlp_layer_types_to_moe_layer_freq_ignores_unsupported_entries_past_num_hidden_layers():
+    config = SimpleNamespace(num_hidden_layers=2, mlp_layer_types=["dense", "sparse", "moe"])
+    assert hf_mlp_layer_types_to_moe_layer_freq(config, default_first_k_dense_replace=1) == [0, 1]
+
+
 @pytest.mark.parametrize(
     ("first_k_dense_replace", "expected"),
     [(2, [0, 0, 1]), (None, [0, 1, 1]), (5, [0, 0, 0])],

@@ -53,13 +53,16 @@ def hf_mlp_layer_types_to_moe_layer_freq(hf_config: PretrainedConfig, default_fi
     mlp_layer_types = getattr(hf_config, "mlp_layer_types", None)
     if mlp_layer_types is not None:
         mlp_layer_types = list(mlp_layer_types)
-        unsupported = set(mlp_layer_types) - {"dense", "sparse"}
-        if unsupported:
-            raise ValueError(f"Unsupported mlp_layer_types entries: {sorted(unsupported)}")
-        if len(mlp_layer_types) != num_layers:
+        # a load-time num_hidden_layers override leaves the full-depth list in place and transformers
+        # only reads the first num_hidden_layers entries, so a longer list is sliced, a shorter one is an error
+        if len(mlp_layer_types) < num_layers:
             raise ValueError(
                 f"mlp_layer_types has {len(mlp_layer_types)} entries but num_hidden_layers is {num_layers}"
             )
+        mlp_layer_types = mlp_layer_types[:num_layers]
+        unsupported = set(mlp_layer_types) - {"dense", "sparse"}
+        if unsupported:
+            raise ValueError(f"Unsupported mlp_layer_types entries: {sorted(unsupported)}")
         return [int(layer_type == "sparse") for layer_type in mlp_layer_types]
     first_k_dense_replace = getattr(hf_config, "first_k_dense_replace", None)
     if first_k_dense_replace is None:
