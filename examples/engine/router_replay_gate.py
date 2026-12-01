@@ -39,6 +39,7 @@ from dataclasses import replace
 import torch
 from dapo_math import to_datum, without_routing
 from grpo_vllm import chunks, consistency, load_data, parse_args, rollout_round
+from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from sft_from_recipe import PackReplayEngine
@@ -118,6 +119,12 @@ def record_native_routing(
                 mtp_target_scope=policy.recipe.mtp_target_scope,
             )
         recorded = torch.stack([router.recorded_topk_idx for router in state.routers], dim=1)  # [T_local, L, K]
+        tp_group = policy.process_groups.tp
+        if tp_group.size() > 1 and policy.recipe.model.sequence_parallel:
+            # With sequence parallelism each TP rank's routers recorded its 1/tp slice of the tokens.
+            recorded = gather_from_sequence_parallel_region(
+                recorded, tensor_parallel_output_grad=False, group=tp_group
+            )
         pp_group = policy.process_groups.pp
         if pp_group.size() > 1:
             # Each pipeline stage recorded its own layers; the stages hold the layers in order.

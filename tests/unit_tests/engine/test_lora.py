@@ -300,7 +300,7 @@ def _build_engine(monkeypatch, *, peft, checkpoint_path="/base", fp8_param_gathe
     )
     monkeypatch.setattr(RouterReplayState, "mark", staticmethod(lambda: 0))
     monkeypatch.setattr(
-        RouterReplayState, "claim", classmethod(lambda cls, mark, sequence_parallel=False: RouterReplayState([]))
+        RouterReplayState, "claim", classmethod(lambda cls, mark, tp_group=None: RouterReplayState([]))
     )
     recipe = SimpleNamespace(
         model=SimpleNamespace(sequence_parallel=False),

@@ -445,9 +445,9 @@ class TrainingEngine:
             )
         else:
             self._model = _build_frozen_model(recipe, pg_collection)
+        sequence_parallel = runtime.topology.tp > 1 and bool(getattr(recipe.model, "sequence_parallel", False))
         self._router_replay = RouterReplayState.claim(
-            replay_mark,
-            sequence_parallel=runtime.topology.tp > 1 and bool(getattr(recipe.model, "sequence_parallel", False)),
+            replay_mark, tp_group=pg_collection.tp if sequence_parallel else None
         )
         if runtime.topology.pp > 1 and recipe.router_replay:
             self._router_replay.span_pipeline_stages(pg_collection.pp)
