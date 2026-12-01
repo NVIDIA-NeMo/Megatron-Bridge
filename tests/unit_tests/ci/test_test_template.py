@@ -31,7 +31,6 @@ def test_container_startup_cannot_override_gcp_test_environment(
     expressions = {
         "inputs.is_unit_test": str(is_unit_test).lower(),
         "github.run_id": "123",
-        "inputs.github-token": "test-token",
         "contains(inputs.runner, 'gcp')": str("gcp" in runner).lower(),
         "inputs.timeout": "1",
         "inputs.is_unit_test == 'true' && 'unit_tests' || format('functional_tests/launch_scripts/{0}', inputs.script_dir)": (
