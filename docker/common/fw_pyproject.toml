@@ -48,6 +48,7 @@ test = ["coverage>=7.8.1"]
 [tool.uv]
 prerelease = "allow"
 constraint-dependencies = [
+    "aiohttp>=3.14.4",
     "pillow>=13.0.0",
     "langgraph>=1.2.12", # Older releases cap langgraph-sdk below the security fix.
     "langgraph-sdk>=0.4.4", # GHSA-fvww-7h3r-vfhp
@@ -73,14 +74,22 @@ override-dependencies = [
     "pyarrow>=21.0.0,<26",
     "fsspec[http]>=2026.6.0",                  # GHSA-27vj-qcqg-25rc
     "transformers; sys_platform == 'never'",    # Defer to transformers in MBridge install
+    # OpenTelemetry packages require each other at exact releases (the SDK pins the API). Only the API was
+    # installable here (through wandb), so syncing it replaced MBridge's API and broke MLflow's SDK import.
+    "opentelemetry-api; sys_platform == 'never'",                        # Installed by MBridge
+    "opentelemetry-exporter-otlp-proto-common; sys_platform == 'never'", # Installed by MBridge
+    "opentelemetry-proto; sys_platform == 'never'",                      # Installed by MBridge
+    "opentelemetry-sdk; sys_platform == 'never'",                        # Installed by MBridge
+    "opentelemetry-semantic-conventions; sys_platform == 'never'",       # Installed by MBridge
     "packaging>=25.0",
     "nvidia-pytriton>=0.7.0",
-    "flashinfer-python==0.7.2.post1",           # Match flashinfer-cubin installed by MBridge
-    "nvidia-cudnn-frontend==1.32.0",           # Match MBridge; override PyPI MCore's older dev pin
+    "flashinfer-python==0.7.6",                 # Match flashinfer-cubin installed by MBridge
+    "nvidia-cudnn-frontend==1.33.0",           # Match MBridge; override PyPI MCore's older dev pin
     "urllib3>=2.0.7",
     "sh==2.2.4",
     "jupyter-core==5.8.1",
     "protobuf==6.33.5",
+    "sentencepiece==0.2.2",                    # 0.2.3's sentencepiece_model_pb2 requires protobuf >=7.36.1; remove with the protobuf pin.
     "cuda-python>=13.0.0",
     "multi-storage-client!=0.36.0",
     # 0.1.12rc0's tvm_ffi is incompatible with the TVM that tilelang vendors and
