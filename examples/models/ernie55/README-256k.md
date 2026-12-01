@@ -402,12 +402,30 @@ Each full training run uses the same checkpoint and single-document fixture. Eac
 | [MCore with the original integration](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/ib5cax8n) | 98.803 | 2,653.19 | 372.97 | 239.561 / 242.014 |
 | [Earlier packaged revision, native run at `2caac64e37`](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/sfgdwmxo) | 98.497 | 2,661.45 | 374.10 | 239.561 / 242.014 |
 | [Native MoK `d5a117ca15` before the MCore PR split](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/jjq6ptq6) | 97.818 | 2,679.92 | 376.70 | 239.561 / 242.014 |
+| [Merged MoE #9506 and attention #9913, same native MoK](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/lpn6nm7k) | 97.936 | 2,676.68 | 376.23 | 239.561 / 241.643 |
 
 The run before the MCore split paired archived MCore `5d3a4643f4` and Bridge `ae349ffd6b` with the source-verified native MoK wheel. Every rank used the public descriptor helpers, and all six optimizer updates completed. The measured change in throughput from the preceding packaged revision was +0.69%. Peak allocated / reserved was 239.561 / 242.014 GiB. Both counters match the preceding run to the byte.
+
+The split-PR run used the published merge `4c81fa4bcc` and Bridge `662244a171`. All six optimizer updates completed with zero skips and zero NaNs. On every rank, the per-step call counts matched the pre-split run for MoK, MoonEP, D top-k replay, latent KV gather and both loss heads. The two runs used different NVLink racks, with one run per revision. Throughput differed by −0.12%, peak allocated memory matched, and peak reserved memory differed by −0.371 GiB.
 
 To rerun that pre-split measurement, use the same native MoK wheel. Fetch `refs/heads/codex/archive-9506-before-moe-attn-split-20261201` from the MCore fork and check out `5d3a4643f49aa7153cfb8248561354878fe9d732`. Use Bridge `ae349ffd6b27a5d796c16e53ce11bb2641a508a1` with the same launch block. [Archived pre-split MCore](https://github.com/jingqiny-99/Megatron-LM/tree/5d3a4643f49aa7153cfb8248561354878fe9d732)
 
 Earlier first-microbatch head comparisons used the archived MoK revision `2caac64e37`. Against previous native Bridge, its sampled main/MTP logits differed by 2.228% / 3.164% relative L2. The archived report also records a separate diagnostic build. [Archived numerical results](https://github.com/jingqiny-99/Megatron-Bridge/blob/4dd9615f2098647b261be3a28eb25f4df5006b57/examples/models/ernie55/README-256k.md#three-repository-1m-reproduction) · [Archived MoK source](https://github.com/jingqiny-99/mixture-of-kittens/tree/codex/archive-mok-pr11-strict-20261201)
+
+##### Native BF16 heads before and after the MCore PR split
+
+Three independent training starts used the same 64 GB300s, pretrained checkpoint, input document, Bridge `662244a171` and native MoK wheel `d5a117ca15`. They ran in the order pre-split MCore (`5d3a4643f4`), the merge of the two PRs (`4c81fa4bcc`), then a pre-split repeat. The two MCore commits contain the same production `megatron/` tree. Each capture used GA16 loss scaling and stopped after the first backward pass, before any optimizer update. [Pre-split run](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/zk8bskuu) · [Merged run](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/xegqxqtw) · [Pre-split repeat](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/xi5weqdg)
+
+Each cell lists main / MTP. The comparison covers every valid token loss (1,048,568 per head), 167,075 / 166,912 sampled raw logits and 4,198,400 / 4,194,304 sampled head-input gradient elements. The Swift comparison reuses the original native trainer capture on the same token and target coordinates.
+
+| Comparison | Mean CE relative difference | Valid-token CE relative L2 | Sampled logits relative L2 | Head-input gradient relative L2 |
+| --- | ---: | ---: | ---: | ---: |
+| Pre-split → merged | 0.0037% / 0.0058% | 2.9321% / 3.1801% | 2.1563% / 4.7897% | 6.2741% / 5.7308% |
+| Pre-split → pre-split repeat | 0.0322% / 0.0220% | 2.9649% / 3.2015% | 2.2044% / 3.5226% | 7.0460% / 6.6747% |
+| Pre-split repeat → merged | 0.0285% / 0.0162% | 2.9685% / 3.1891% | 2.0960% / 3.7556% | 9.1072% / 5.4184% |
+| Original Swift → merged | 0.0937% / 0.0560% | 3.7916% / 3.7713% | 2.7872% / 3.6719% | 11.6341% / 5.4312% |
+
+Both heads exceeded the existing numerical limits in all four comparisons, including the pre-split repeat. The limits are 0.001% for relative mean CE, 0.5% for relative L2 and 1% for peak-relative error. The MTP logits differed by 4.79% between the pre-split and merged runs and by 3.52% between the two pre-split starts. [Head comparison procedure](SWIFT-HEAD-PARITY.md#compare-captures)
 
 #### Before and after moving the head and checkpoint cache into Bridge
 
