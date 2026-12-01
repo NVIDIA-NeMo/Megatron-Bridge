@@ -390,6 +390,26 @@ python "$EX/benchmark_256k.py" summarize --first-step 4 --last-step 6 \
 
 The measured sources were MoK `2caac64e37`, Megatron-Core `5d3a4643f4` and Bridge `70d8af40a5`. The native and strict SM103 wheels were built separately. Before loading the model, each rank verified the installed MoK Python files and compiled extension against the wheel used for that run.
 
+**Native BF16 training.** The same fixture and checkpoint ran for six optimizer updates. Each step processed 262,144 physical input positions per GPU. Throughput uses total elapsed time across updates 4–6. Memory columns are the largest PyTorch allocator watermarks across those updates and all 64 GPUs.
+
+| Training stack | Mean step (s) | Physical tokens/s/GPU | Trainer TFLOP/s/GPU | Peak allocated / reserved (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| [Previous integration](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/ib5cax8n) | 98.803 | 2,653.19 | 372.97 | 239.561 / 242.014 |
+| [Current three-repository recipe](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/sfgdwmxo) | 98.497 | 2,661.45 | 374.10 | 239.561 / 242.014 |
+
+The new run was 0.31% faster. The runs used different racks, with one measurement per stack. Both allocator peaks matched to the byte. All six new updates completed without a skipped or NaN update. Every rank replayed 112 D selections, planned expert placement 1,376 times and evaluated each head 16 times per update.
+
+**Native BF16 head comparison.** Starting from the same pretrained weights, the following relative differences were measured on the first microbatch. Each cell lists main / MTP. The restart rows measure variation between two independent runs in the same framework. [Native capture](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/fdddmwmq)
+
+| Comparison | Mean CE | Valid-token CE L2 | Sampled logits L2 | Sampled head-input gradient L2 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous native Bridge → current native | 0.009% / 0.012% | 2.944% / 3.192% | 2.228% / 3.164% | 5.496% / 11.736% |
+| Old native Bridge restart A → B | 0.010% / 0.010% | 3.031% / 3.263% | 2.250% / 3.708% | 5.976% / 6.341% |
+| Native Swift A → current native | 0.104% / 0.075% | 3.786% / 3.725% | 2.892% / 2.737% | 13.479% / 4.259% |
+| Native Swift restart A → B | 0.004% / 0.002% | 3.730% / 3.626% | 3.924% / 3.789% | 11.170% / 11.255% |
+
+Both native comparisons exceeded the strict thresholds on both heads. For context, before the move, comparing old Bridge restarts A and B separately to the previous final Bridge gave MTP head-input gradient differences of 12.342% and 11.877%. During the six independent training updates, the largest absolute differences from the prior Bridge run in logged main loss, MTP loss and preclip gradient norm were 0.001412, 0.001451 and 32.695, respectively.
+
 **Strict BF16 head comparison.** At the first microbatch, both the main and MTP heads passed the existing numerical thresholds against the previous strict Bridge and deterministic Swift. The runs used the same pretrained weights, single document and GA16 loss scaling. Each head contributed 1,048,568 valid token losses. On every rank, the MoonEP planner and each of the two MoK descriptor APIs ran 86 times. [Strict run](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/sbzj1nt4) · [Reproduce the head comparison](SWIFT-HEAD-PARITY.md#single-document-1m-input-preparation)
 
 | Reference | Valid-token CE relative L2, main / MTP | Sampled raw logits, both heads | Sampled head-input gradients, both heads |
