@@ -47,13 +47,28 @@ sharing one runtime.
   Not run: `ddp.align_param_gather` (the pipeline schedule starts the gathers, once per
   `forward_backward` call), `optimizer.overlap_param_gather_with_optimizer_step`, pipeline parallelism
   with more than one data-parallel replica, and a value-head engine.
+- **MXFP8 weights sharing the gradient buffer** (`ddp.reuse_grad_buf_for_mxfp8_param_ag`, set by
+  `mixed_precision="bf16_with_mxfp8_mixed"`) are supported with `ddp.overlap_param_gather` off and on.
+  With the overlap on, `export` in an open accumulation window raises (`TODO(mxfp8)`): finishing the
+  gathers zeroes the buffer that holds the window's gradients. Not run with MXFP8: the policy and
+  value losses, LoRA and pipeline parallelism.
+- **Gradient accumulation with a quantized model** (FP8, MXFP8, FP4) and
+  `gradient_accumulation_fusion` needs a Megatron Core whose schedules take
+  `is_first_fwd_bwd_per_step`. On an older one, `forward_backward` raises for every call after the
+  first of a window, because the first microbatch of each call would overwrite the weight gradients
+  of the calls before it.
 - **Dense `bshd` layout** (`TODO(bshd)`): `batch_layout="bshd"` raises in packing and CP sharding; only
   THD packing works.
 - **Dynamic context parallelism** (`TODO(dynamic-cp)`): one CP degree per call; a per-microbatch degree
   would need planner, shard and unshard changes.
 - **Packing algorithm choice** (`TODO(packing)`): first-fit decreasing only.
-- **Router replay with sequence parallelism** (`TODO(replay-sp)`): replay raises when TP > 1 with
-  sequence parallelism, because each TP rank's router sees a slice of the sequence.
+- **Tensor parallelism with sequence parallelism** (`model.tensor_model_parallel_size` above 1 with
+  `model.sequence_parallel`): scoring, one update and router replay were run at TP 2, CP 4 on the
+  Qwen3.5 text recipe. Megatron's fused Gated DeltaNet kernel needs a per-rank channel count that is a
+  multiple of 8, and the layer splits its heads over the TP and CP ranks, so this model (32 value
+  heads) trains only with TP times CP of at most 8: at TP 2, CP 8 the backward raises (scoring works).
+  Not run at TP 2: gradient accumulation, checkpoints, export, LoRA, `cpu()`/`cuda()`, the value head
+  and pipeline parallelism.
 - **Full-logits path** (`TODO(logits)`): losses that declare `requires_logits`,
   `forward_only(return_entropy=True)`, `target_entropy` and `chunked_vocab_apply` raise;
   `ModelOutput.logits` and `ForwardOutput.entropy` are always `None`. Needs the model called without

@@ -27,6 +27,12 @@ With ``--update`` the runs instead apply one optimizer update on a trainable eng
 weights, and save or compare a fixed sample of every tensor together with the loss sum and the
 gradient norm. Use deterministic kernels: two runs of one layout then give identical weights, and
 the pipelined layout differs from the reference in a few last-bit roundings only.
+
+A layout that changes the arithmetic (another tensor or context parallel size) also changes some
+expert choices, so its update is not comparable token by token. For those, ``--record-routing``
+saves the experts the reference layout picks and trains on them, and ``--replay-routing`` makes the
+other layout train on the same ones (both need ``"router_replay": true`` in ``--overrides``, and one
+pack per data-parallel replica).
 """
 
 from __future__ import annotations
@@ -35,8 +41,10 @@ import argparse
 import json
 import logging
 import time
+from dataclasses import replace
 
 import torch
+from router_replay_gate import record_native_routing
 from score_packed_parquet import _check_gathered, _mean_nll, packs_to_datums
 
 import megatron.bridge.engine.recipes as recipes
@@ -63,6 +71,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--sample-size", type=int, default=65536, help="Elements kept per exported tensor")
     parser.add_argument("--update-tolerance", type=float, default=1e-5, help="Largest fraction of changed elements")
+    parser.add_argument("--grad-norm-tolerance", type=float, default=1e-5, help="Largest relative difference")
+    parser.add_argument("--record-routing", help="With --update: train on this layout's expert choices, save them")
+    parser.add_argument("--replay-routing", help="With --update: train on the expert choices saved in this file")
     return parser.parse_args()
 
 
@@ -92,6 +103,22 @@ def _check_update(args: argparse.Namespace, recipe, datums: list) -> None:
     """Apply one optimizer update and save, or compare, a fixed sample of every exported weight tensor."""
     engine = TrainingEngine.from_recipe(recipe, checkpoint_path=args.checkpoint, trainable=True)
     print_rank_0(f"[engine] built; parallel_info={engine.parallel_info}")
+    if args.record_routing:
+        # The recorder compares with a routing the Datums already carry; any valid one will do here.
+        topk = recipe.model.moe_router_topk
+        shape = (len(engine.router_replay_layers), topk)
+        placeholder = [
+            replace(datum, routed_experts=torch.arange(topk).expand(datum.num_tokens, *shape).clone())
+            for datum in datums
+        ]
+        datums = record_native_routing(engine, placeholder)[1]
+        if get_rank_safe() == 0:
+            torch.save([datum.routed_experts for datum in datums], args.record_routing)
+            print_rank_0(f"[routing] recorded {shape[0]} layers, wrote {args.record_routing}")
+    if args.replay_routing:
+        routing = torch.load(args.replay_routing)
+        datums = [replace(datum, routed_experts=experts) for datum, experts in zip(datums, routing)]
+        print_rank_0(f"[routing] replaying {args.replay_routing}")
     summary = engine.forward_backward(datums)
     result = engine.optim_step(AdamParams(learning_rate=args.learning_rate, weight_decay=0.1))
     grad_norm = result["grad_norm"]
@@ -128,7 +155,9 @@ def _check_update(args: argparse.Namespace, recipe, datums: list) -> None:
                 print_rank_0(
                     f"[compare]   {name}: {float(changed[name].float().mean()):.2e} differ, max |diff| {gap:.2e}"
                 )
-            assert norm_diff < 1e-5, f"gradient norm differs from the reference by {norm_diff:.2e} (relative)"
+            assert norm_diff < args.grad_norm_tolerance, (
+                f"gradient norm differs from the reference by {norm_diff:.2e} (relative)"
+            )
             assert count / total <= args.update_tolerance, "the update differs from the reference"
     engine.close()
 

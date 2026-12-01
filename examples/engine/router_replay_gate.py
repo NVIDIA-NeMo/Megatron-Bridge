@@ -118,13 +118,18 @@ def record_native_routing(
                 mrope=uses_mrope(policy.recipe.model),
                 mtp_target_scope=policy.recipe.mtp_target_scope,
             )
-        recorded = torch.stack([router.recorded_topk_idx for router in state.routers], dim=1)  # [T_local, L, K]
+        prepared = microbatches[0].routed_experts[0]  # [T_local, L, K], -1 at padding
         tp_group = policy.process_groups.tp
-        if tp_group.size() > 1 and policy.recipe.model.sequence_parallel:
-            # With sequence parallelism each TP rank's routers recorded its 1/tp slice of the tokens.
-            recorded = gather_from_sequence_parallel_region(
-                recorded, tensor_parallel_output_grad=False, group=tp_group
-            )
+        if not state.routers:
+            # A pipeline stage without MoE layers records nothing; it still joins the stage gather below.
+            recorded = prepared.new_empty((prepared.shape[0], 0, prepared.shape[2]))
+        else:
+            recorded = torch.stack([router.recorded_topk_idx for router in state.routers], dim=1)  # [T_local, L, K]
+            if tp_group.size() > 1 and policy.recipe.model.sequence_parallel:
+                # With sequence parallelism each TP rank's routers recorded its 1/tp slice of the tokens.
+                recorded = gather_from_sequence_parallel_region(
+                    recorded, tensor_parallel_output_grad=False, group=tp_group
+                )
         pp_group = policy.process_groups.pp
         if pp_group.size() > 1:
             # Each pipeline stage recorded its own layers; the stages hold the layers in order.
@@ -135,7 +140,6 @@ def record_native_routing(
         state.clear()
         for router in state.routers:
             router.recorded_topk_idx = None
-    prepared = microbatches[0].routed_experts[0]  # [T_local, L, K], -1 at padding
     valid = prepared[:, 0, 0] >= 0
     hits = (recorded[valid, :, :, None] == prepared[valid, :, None, :]).any(-1).float()
     overlap = torch.tensor([hits.sum(), hits.numel()], device=hits.device, dtype=torch.float64)
@@ -335,8 +339,10 @@ def main() -> None:
     if report["train_vs_score_logprob_diff_vllm_routing_one_call"] > 1e-6:
         failures.append("training forward under replay differs from the scoring forward under replay")
     # Every router must have replayed once in the forward and once in the recompute per microbatch.
+    # A pipeline stage without MoE layers has no router and no calls.
     calls = report["router_calls_vllm_routing_four_calls"]
-    if calls.get("REPLAY_FORWARD", 0) != calls.get("REPLAY_BACKWARD", 0) or not calls.get("REPLAY_FORWARD"):
+    replayed = bool(calls.get("REPLAY_FORWARD")) == bool(policy._router_replay.routers)
+    if calls.get("REPLAY_FORWARD", 0) != calls.get("REPLAY_BACKWARD", 0) or not replayed:
         failures.append(f"router replay calls are unbalanced between forward and recompute: {calls}")
     if backward_floor > 1e-3 * abs(replay_four):
         failures.append(f"replayed training is not repeatable: {replay_four} vs {replay_four_repeat}")

@@ -114,6 +114,10 @@ class RouterReplayState:
             raise ValueError(f"routed_experts has {routed.shape[-2]} layers, the model has {self.num_layers}.")
         # The router flattens [s, b] sequence-major; batch 1 for the packed layout.
         ids = routed.transpose(0, 1).reshape(-1, *routed.shape[2:])
+        if self.tp_group is not None:
+            # With sequence parallelism each TP rank's router sees its 1/tp slice of the tokens; the model
+            # slices the padding mask the same way.
+            ids = scatter_to_sequence_parallel_region(ids, group=self.tp_group)
         topk = ids.shape[-1]
         # Packing uses -1 for padding positions, which have no recorded expert choices.
         # MCore replays choices via scores.gather(), so replace these sentinels with valid
@@ -124,10 +128,6 @@ class RouterReplayState:
         fallback = torch.arange(topk, device=ids.device).view(1, 1, topk).expand_as(ids)
         # Only padded positions may be -1 (check_microbatches enforces it); they get a valid, distinct routing.
         ids = torch.where(ids < 0, fallback, ids)
-        if self.tp_group is not None:
-            # With sequence parallelism each TP rank's router sees its 1/tp slice of the tokens; the model
-            # slices the padding mask the same way.
-            ids = scatter_to_sequence_parallel_region(ids, group=self.tp_group)
         columns = range(len(self.routers))
         if self.model_layer_indices is not None:
             # This stage's routers replay their own layers' columns among the whole model's MoE layers.
