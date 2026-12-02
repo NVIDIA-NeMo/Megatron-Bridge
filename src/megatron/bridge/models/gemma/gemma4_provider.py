@@ -42,6 +42,7 @@ from megatron.bridge.models.gemma.modeling_gemma4 import (
     _install_ple_forward,
     _install_tied_kv,
     gemma4_block_spec,
+    gemma4_dense_te_attention_unavailable_reason,
     get_gemma4_layer_spec,
     wire_gemma4_kv_sharing,
 )
@@ -136,17 +137,14 @@ class Gemma4DenseProvider(GPTModelProvider):
         if vp_stage is not None or getattr(self, "pipeline_model_parallel_size", 1) != 1:
             raise NotImplementedError("Gemma4DenseProvider currently supports PP=1 only.")
 
-        if getattr(self, "context_parallel_size", 1) != 1:
-            # get_gemma4_layer_spec() builds the dense layer from LocalSpecProvider,
-            # whose core_attention() is the non-TE DotProductAttention. That module
-            # asserts context_parallel_size == 1, so CP fails deep inside layer
-            # construction with "Context parallelism is only supported by
-            # TEDotProductAttention! when instantiating Gemma4DenseSelfAttention".
-            # Surface it here instead, next to the PP guard, so the message names the
-            # provider and the knob to change.
+        te_unavailable = gemma4_dense_te_attention_unavailable_reason(self, HAVE_TE)
+        if getattr(self, "context_parallel_size", 1) != 1 and te_unavailable is not None:
+            # Without TE attention the layer spec uses the local DotProductAttention, which
+            # asserts context_parallel_size == 1 deep inside layer construction. Surface it here
+            # instead, next to the PP guard, so the message names the provider and the reason.
             raise NotImplementedError(
-                "Gemma4DenseProvider currently supports CP=1 only: its layer spec uses "
-                "the local DotProductAttention, which does not implement context "
+                f"Gemma4DenseProvider supports CP > 1 only with Transformer Engine attention: "
+                f"{te_unavailable}, and the local DotProductAttention does not implement context "
                 "parallelism."
             )
 
@@ -182,7 +180,7 @@ class Gemma4DenseProvider(GPTModelProvider):
         try:
             model = GPTModel(
                 config=config,
-                transformer_layer_spec=get_gemma4_layer_spec(config),
+                transformer_layer_spec=get_gemma4_layer_spec(config, use_transformer_engine=HAVE_TE),
                 vocab_size=padded_vocab,
                 max_sequence_length=self.seq_length,
                 **logit_dtype_kwarg(GPTModel, self.logit_dtype),
