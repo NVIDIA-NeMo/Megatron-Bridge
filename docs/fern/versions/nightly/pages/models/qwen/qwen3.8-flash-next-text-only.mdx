@@ -78,10 +78,10 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </span>
       <span class="verification-combination-meta">BF16</span>
     </button>
-    <button type="button" class="verification-combination" data-capability="import-export" data-precision="bf16" data-hardware="" data-status="unverified" data-entry="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" aria-controls="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" aria-pressed="false">
+    <button type="button" class="verification-combination" data-capability="import-export" data-precision="bf16" data-hardware="" data-status="verified" data-entry="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" aria-controls="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" aria-pressed="false">
       <span class="verification-combination-heading">
         <strong>Import · GPU</strong>
-        <span class="verification-status verification-status--unverified" title="Unverified">○ Unverified</span>
+        <span class="verification-status verification-status--verified" title="Verified">✓ Verified</span>
       </span>
       <span class="verification-combination-meta">BF16</span>
     </button>
@@ -151,12 +151,12 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
     <article id="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" class="verification-model-detail" data-entry-detail="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" tabindex="-1">
       <header class="verification-model-detail-heading">
         <h4>Import · GPU</h4>
-        <span class="verification-status verification-status--unverified" title="Unverified">○ Unverified</span>
+        <span class="verification-status verification-status--verified" title="Verified">✓ Verified</span>
       </header>
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>not specified</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>—</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-01</dd></div>
       </dl>
       <section class="verification-command-section">
         <h5>Exact command</h5>
@@ -170,7 +170,7 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>The text_only=True GPU import completed and its persisted standalone language checkpoint reloaded for the verified pretraining run, including TP-to-EP PLE resharding. Vision encoder and projector weights are excluded. Exact standalone-text keys, shapes, dtypes and values have not been independently checked; the full-VLM roundtrip is not text-only conversion evidence. MTP is unsupported and excluded.</p>
+        <p>On 8 GB200 GPUs at this item&#x27;s Bridge commit, the text_only=True GPU import completed at TP4/PP1/EP8/ETP1 and saved a torch_dist iter_0000000 checkpoint. A fresh 32-GPU pretrain process at the same commit then loaded that persisted standalone language checkpoint through --pretrained_checkpoint at TP2/EP32 and completed 30 finite updates. Vision encoder and projector weights are excluded. Exact standalone-text keys, shapes, dtypes and values have not been independently checked; the full-VLM roundtrip is not text-only conversion evidence. MTP is unsupported and excluded. Run on a NeMo nightly base container (2026-12-01).</p>
       </section>
     </article>
     <article id="qwen3-8-flash-next-text-only-megatron-to-hf-cpu" class="verification-model-detail" data-entry-detail="qwen3-8-flash-next-text-only-megatron-to-hf-cpu" tabindex="-1">

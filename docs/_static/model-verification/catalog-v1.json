@@ -11334,7 +11334,7 @@
           "workflow": "hf_to_megatron_cpu"
         },
         {
-          "bridge_commit": "1359a94264fadc590826edd29638b60bda554f5d",
+          "bridge_commit": "0912fa4720385f0275f9a31bdd4fbfbcb69669e0",
           "command_topologies": [
             {
               "expert_parallel": "8",
@@ -11352,13 +11352,13 @@
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "qwen3-8-flash-next-text-only-hf-to-megatron-gpu",
-          "expected_result": "The text_only=True GPU import completed and its persisted standalone language checkpoint reloaded for the verified pretraining run, including TP-to-EP PLE resharding. Vision encoder and projector weights are excluded. Exact standalone-text keys, shapes, dtypes and values have not been independently checked; the full-VLM roundtrip is not text-only conversion evidence. MTP is unsupported and excluded.",
+          "expected_result": "On 8 GB200 GPUs at this item's Bridge commit, the text_only=True GPU import completed at TP4/PP1/EP8/ETP1 and saved a torch_dist iter_0000000 checkpoint. A fresh 32-GPU pretrain process at the same commit then loaded that persisted standalone language checkpoint through --pretrained_checkpoint at TP2/EP32 and completed 30 finite updates. Vision encoder and projector weights are excluded. Exact standalone-text keys, shapes, dtypes and values have not been independently checked; the full-VLM roundtrip is not text-only conversion evidence. MTP is unsupported and excluded. Run on a NeMo nightly base container (2026-12-01).",
           "hardware": null,
-          "last_verified": null,
+          "last_verified": "2026-12-01",
           "metrics": {},
           "precision": "bf16",
           "source_pointer": "items.hf_to_megatron_gpu",
-          "status": "unverified",
+          "status": "verified",
           "variant": null,
           "workflow": "hf_to_megatron_gpu"
         },
