@@ -11352,7 +11352,7 @@
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "qwen3-8-flash-next-text-only-hf-to-megatron-gpu",
-          "expected_result": "On 8 GB200 GPUs at this item's Bridge commit, the text_only=True GPU import completed at TP4/PP1/EP8/ETP1 and saved a torch_dist iter_0000000 checkpoint. A fresh 32-GPU pretrain process at the same commit then loaded that persisted standalone language checkpoint through --pretrained_checkpoint at TP2/EP32 and completed 30 finite updates. Vision encoder and projector weights are excluded. Exact standalone-text keys, shapes, dtypes and values have not been independently checked; the full-VLM roundtrip is not text-only conversion evidence. MTP is unsupported and excluded. Run on a NeMo nightly base container (2026-12-01).",
+          "expected_result": "On 8 GB200 GPUs at this item's Bridge commit, the text_only=True GPU import completed at TP4/PP1/EP8/ETP1 and saved a torch_dist iter_0000000 checkpoint. A fresh export process reloaded it, and all 1,294 supported standalone language tensors matched the pinned checkpoint exactly by key, shape, dtype and bytes (see megatron_to_hf_gpu). A fresh 32-GPU pretrain process also loaded the persisted checkpoint through --pretrained_checkpoint at TP2/EP32 and completed 30 finite updates. Vision encoder and projector weights are excluded. MTP is unsupported and excluded. Run on a NeMo nightly base container (2026-12-01).",
           "hardware": null,
           "last_verified": "2026-12-01",
           "metrics": {},
@@ -11380,19 +11380,31 @@
           "workflow": "megatron_to_hf_cpu"
         },
         {
-          "bridge_commit": "1359a94264fadc590826edd29638b60bda554f5d",
-          "command_topologies": [],
-          "commands": [],
+          "bridge_commit": "0912fa4720385f0275f9a31bdd4fbfbcb69669e0",
+          "command_topologies": [
+            {
+              "expert_parallel": "8",
+              "expert_tensor_parallel": "1",
+              "gpus_per_node": "4",
+              "nodes": "2",
+              "pipeline_parallel": "1",
+              "tensor_parallel": "4",
+              "total_gpus": 8
+            }
+          ],
+          "commands": [
+            "./scripts/conversion/convert.sh export --executor slurm --device gpu --nodes 2 --gpus-per-node 4 --tp 4 --pp 1 --ep 8 --etp 1 --hf-model Qwen/Qwen3.8-Flash-Next --hf-revision de4b8e4d43b917e7706784d8bb445c9af86a3540 --torch-dtype bfloat16 --export-weight-dtype bfloat16 --distributed-save --text-only --megatron-path work/checkpoints/qwen3.8-flash-next-text --hf-path work/exports/exported-hf-text"
+          ],
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "qwen3-8-flash-next-text-only-megatron-to-hf-gpu",
-          "expected_result": "Standalone text-only export, HF reload and exact weight equality have not been verified. The full-VLM roundtrip on the companion card does not qualify this namespace.",
+          "expected_result": "On 8 GB200 GPUs at this item's Bridge commit, a fresh process reloaded the text_only=True native checkpoint and exported a standalone Qwen4ExpForCausalLM checkpoint. All 1,294 supported tensors match the pinned checkpoint exactly by key, shape, dtype and bytes: 1,291 BF16 tensors and three I64 PLE buffers. Export keys use the standalone model. prefix for the source model.language_model. tensors. The 333 vision tensors and 31 unsupported MTP tensors are excluded. Transformers reloads the exported configuration; it matches the source text configuration except the standalone architecture and unsupported MTP configuration. This does not verify inference or training-trajectory equivalence. Run on a NeMo nightly base container (2026-12-01).",
           "hardware": null,
-          "last_verified": null,
+          "last_verified": "2026-12-01",
           "metrics": {},
           "precision": "bf16",
           "source_pointer": "items.megatron_to_hf_gpu",
-          "status": "unverified",
+          "status": "verified",
           "variant": null,
           "workflow": "megatron_to_hf_gpu"
         },
@@ -11579,7 +11591,7 @@
       "min_transformers_version": "5.16.1",
       "slug": "qwen3.8-flash-next-text-only",
       "source_card": "examples/model_verification_cards/qwen3.8-flash-next-text-only/card.yaml",
-      "summary": "Performance disclaimer: this card does not record a canonical pretrain performance result; reported timing and throughput metrics are functional verification observations, not standalone optimized performance results. This text-only card covers text_only=True: the standalone language model extracted from the same VLM checkpoint, excluding vision encoder and projector weights. The EARLY, UNOPTIMIZED recipe completed 30 fixed-4096-token pretraining updates with frozen EP-sharded PLE tables and Muon. GPU import and native reload were exercised by that run; exact standalone-text conversion equality remains unverified. Full-VLM conversion and image SFT are recorded separately in the qwen3.8-flash-next card.",
+      "summary": "Performance disclaimer: this card does not record a canonical pretrain performance result; reported timing and throughput metrics are functional verification observations, not standalone optimized performance results. This text-only card covers text_only=True: the standalone language model extracted from the same VLM checkpoint, excluding vision encoder and projector weights. The EARLY, UNOPTIMIZED recipe completed 30 fixed-4096-token pretraining updates with frozen EP-sharded PLE tables and Muon. The standalone-text GPU import and export roundtrip retained all 1,294 supported language tensors exactly. Full-VLM conversion and image SFT are recorded separately in the qwen3.8-flash-next card.",
       "title": "qwen3_8_flash_next_text_only"
     },
     {
