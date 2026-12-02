@@ -189,8 +189,12 @@ def test_nemotron_3_super_mxfp8_uses_full_iteration_stack(
     ) == (expected_tp, 1, None, expected_ep)
 
 
-def test_nemotron_3_super_vrnvl72_mxfp8_tunes_the_nccl_ep_stack() -> None:
-    cfg = nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config()
+@pytest.mark.parametrize(
+    "recipe",
+    [nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config, nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config],
+)
+def test_nemotron_3_super_vrnvl72_tunes_the_nccl_ep_stack(recipe: Callable[[], ConfigContainer]) -> None:
+    cfg = recipe()
 
     assert cfg.model.moe_router_fusion is True
     assert cfg.model.moe_paged_stash is False
@@ -200,19 +204,19 @@ def test_nemotron_3_super_vrnvl72_mxfp8_tunes_the_nccl_ep_stack() -> None:
 
 
 @pytest.mark.parametrize(
-    ("recipe", "expected_tp", "expected_ep"),
+    ("recipe", "expected_tp", "expected_ep", "paged_stash"),
     [
-        (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16),
-        (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16),
-        (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16),
+        (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, True),
+        (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, True),
+        (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16, False),
     ],
 )
 def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
-    recipe: Callable[[], ConfigContainer], expected_tp: int, expected_ep: int
+    recipe: Callable[[], ConfigContainer], expected_tp: int, expected_ep: int, paged_stash: bool
 ) -> None:
     cfg = recipe()
 
-    _assert_full_iteration_hybridep(cfg)
+    _assert_full_iteration_hybridep(cfg, paged_stash=paged_stash)
     assert cfg.mixed_precision.fp4 == "e2m1"
     assert cfg.mixed_precision.fp4_param_gather is False
     assert cfg.mixed_precision.fp8_dot_product_attention is False

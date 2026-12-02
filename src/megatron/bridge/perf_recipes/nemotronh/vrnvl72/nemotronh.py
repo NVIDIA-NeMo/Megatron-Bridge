@@ -203,6 +203,13 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
     cfg.model.expert_model_parallel_size = 16
+    # Fused top-k/score routing shortens the VRNVL72 step.
+    cfg.model.moe_router_fusion = True
+    # Static expert buffers (capacity factor 1.5) without the paged stash: the stash's copies cost step
+    # time, and the extra activation memory fits on VRNVL72.
+    cfg.model.moe_paged_stash = False
+    # Expert dispatch/combine is exposed at 32 SMs on VRNVL72; 64 SMs shortens the step.
+    cfg.model.moe_flex_dispatcher_num_sms = 64
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -217,6 +224,8 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
         "NCCL_NVLS_ENABLE": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        # Combine pushes with twice the dispatch SM budget.
+        "NCCL_EP_COMBINE_SMS": 128,
         # Transformer Engine overlap settings for this model.
         "CUDNNFE_CLUSTER_OVERLAP_MARGIN": 8,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
