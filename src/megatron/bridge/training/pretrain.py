@@ -14,9 +14,9 @@
 
 import logging
 import os
+from typing import TYPE_CHECKING
 
 import torch.distributed as dist
-from nvidia_resiliency_ext.inprocess import CallWrapper
 
 from megatron.bridge.data.utils import get_dataset_provider
 from megatron.bridge.training import fault_tolerance
@@ -31,6 +31,10 @@ from megatron.bridge.training.train import _finish_train, _release_cuda_graph_re
 from megatron.bridge.training.utils.log_utils import barrier_and_log
 from megatron.bridge.utils.common_utils import print_rank_0
 from megatron.bridge.utils.decorators import experimental_fn
+
+
+if TYPE_CHECKING:
+    from nvidia_resiliency_ext.inprocess import CallWrapper
 
 
 logger = logging.getLogger(__name__)
@@ -111,7 +115,7 @@ def _pretrain(
     forward_step_func: ForwardStepCallable,
     callback_manager: CallbackManager | None = None,
     store: dist.Store | None = None,
-    inprocess_call_wrapper: CallWrapper | None = None,
+    inprocess_call_wrapper: "CallWrapper | None" = None,
 ) -> None:
     """Internal function containing the actual pretrain logic.
 
