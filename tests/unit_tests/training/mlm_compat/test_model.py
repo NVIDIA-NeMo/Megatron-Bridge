@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import argparse
+from collections.abc import Callable, Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
 
 from megatron.bridge.training.mlm_compat.model import (
@@ -26,6 +28,16 @@ from megatron.bridge.training.mlm_compat.model import (
     _mamba_provider,
 )
 from megatron.bridge.utils.instantiate_utils import InstantiationException
+
+
+@pytest.fixture(autouse=True)
+def mock_mpu_pg_collection() -> Iterator[MagicMock]:
+    groups = ProcessGroupCollection(tp=object(), cp=object(), pp=object(), embd=None)
+    with patch(
+        "megatron.bridge.training.mlm_compat.model.ProcessGroupCollection.use_mpu_process_groups",
+        return_value=groups,
+    ) as mock_groups:
+        yield mock_groups
 
 
 def common_mock_args() -> argparse.Namespace:
@@ -83,7 +95,7 @@ def common_mock_args() -> argparse.Namespace:
     return args
 
 
-def common_mock_transformer_cfg():
+def common_mock_transformer_cfg() -> TransformerConfig:
     return TransformerConfig(
         num_layers=3,
         hidden_size=256,
@@ -170,6 +182,7 @@ class TestGPTProvider:
         mock_gpt_args,
         mock_transformer_config,
         mock_transformer_layer_spec,
+        mock_mpu_pg_collection,
     ):
         """Test basic GPT model creation with local transformer implementation."""
         mock_config_func.return_value = mock_transformer_config
@@ -198,6 +211,7 @@ class TestGPTProvider:
             rope_scaling=False,
             mtp_block_spec=None,
             vp_stage=None,
+            pg_collection=mock_mpu_pg_collection.return_value,
         )
 
     @patch("megatron.bridge.training.mlm_compat.model._get_transformer_layer_spec")
@@ -246,6 +260,7 @@ class TestGPTProvider:
         call_args = mock_gpt_model_class.call_args
         assert call_args[1]["config"] == mock_transformer_config
 
+    @pytest.mark.parametrize("pp_rank", [None, 1])
     @patch("megatron.bridge.training.mlm_compat.model.get_gpt_decoder_block_spec")
     @patch("megatron.bridge.training.mlm_compat.model._transformer_config_from_args")
     @patch("megatron.bridge.training.mlm_compat.model.GPTModel")
@@ -257,6 +272,7 @@ class TestGPTProvider:
         mock_gpt_args,
         mock_transformer_config,
         mock_transformer_layer_spec,
+        pp_rank,
     ):
         """Test GPT model creation with MoE experts."""
         mock_gpt_args.num_experts = 8
@@ -265,7 +281,11 @@ class TestGPTProvider:
         mock_model_instance = MagicMock()
         mock_gpt_model_class.return_value = mock_model_instance
 
-        _gpt_provider(mock_gpt_args)
+        groups = None
+        if pp_rank is not None:
+            groups = ProcessGroupCollection(pp=MagicMock())
+            groups.pp.rank.return_value = pp_rank
+        _gpt_provider(mock_gpt_args, pg_collection=groups)
 
         mock_decoder_block_spec.assert_called_once_with(
             mock_transformer_config,
@@ -273,6 +293,7 @@ class TestGPTProvider:
             normalization="LayerNorm",
             qk_l2_norm=False,
             vp_stage=None,
+            pp_rank=pp_rank,
         )
 
     @patch("megatron.bridge.training.mlm_compat.model.get_gpt_heterogeneous_layer_spec")
@@ -296,7 +317,7 @@ class TestGPTProvider:
 
         _gpt_provider(mock_gpt_args)
 
-        mock_heterogeneous_spec.assert_called_once_with(mock_transformer_config, False)
+        mock_heterogeneous_spec.assert_called_once_with(mock_transformer_config, False, vp_stage=None, pp_rank=None)
 
     @patch("megatron.bridge.training.mlm_compat.model.get_gpt_mtp_block_spec")
     @patch("megatron.bridge.training.mlm_compat.model._get_transformer_layer_spec")
@@ -327,7 +348,37 @@ class TestGPTProvider:
             mock_transformer_layer_spec,
             use_transformer_engine=False,
             vp_stage=None,
+            pp_rank=None,
         )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("pp_rank", [0, 1])
+    def test_gpt_provider_places_mtp_on_explicit_last_stage(
+        self, mock_gpt_args: argparse.Namespace, pp_rank: int
+    ) -> None:
+        mock_gpt_args.mtp_num_layers = 1
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=2,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.float32,
+            mtp_num_layers=1,
+            use_cpu_initialization=True,
+        )
+        groups = ProcessGroupCollection(pp=MagicMock())
+        groups.pp.rank.return_value = pp_rank
+        with (
+            patch("megatron.core.parallel_state.get_pipeline_model_parallel_rank", return_value=1 - pp_rank),
+            patch("megatron.bridge.training.mlm_compat.model.GPTModel") as constructor,
+        ):
+            _gpt_provider(mock_gpt_args, config=config, pg_collection=groups)
+
+        mtp_spec = constructor.call_args.kwargs["mtp_block_spec"]
+        if pp_rank == 1:
+            assert len(mtp_spec.layer_specs) == 1
+        else:
+            assert mtp_spec is None
 
     @patch("megatron.bridge.training.mlm_compat.model.get_gpt_mtp_block_spec")
     @patch("megatron.bridge.training.mlm_compat.model._get_transformer_layer_spec")
@@ -404,6 +455,7 @@ class TestHybridModelProvider:
         mock_args,
         mock_transformer_config,
         mock_hybrid_stack_spec,
+        mock_mpu_pg_collection,
     ):
         """Test basic Hybrid model creation with default parameters."""
         mock_import.return_value = mock_hybrid_stack_spec
@@ -431,6 +483,7 @@ class TestHybridModelProvider:
             rotary_percent=1.0,
             rotary_base=10000,
             vp_stage=None,
+            pg_collection=mock_mpu_pg_collection.return_value,
         )
 
     @patch("megatron.bridge.training.mlm_compat.model.import_module")
@@ -658,4 +711,48 @@ class TestMambaModelProviderCompatibility:
             result = _mamba_provider(args, config=config, pre_process=False, post_process=True, vp_stage=3)
 
         assert result is model
-        mock_hybrid.assert_called_once_with(args, config=config, pre_process=False, post_process=True, vp_stage=3)
+        mock_hybrid.assert_called_once_with(
+            args, config=config, pre_process=False, post_process=True, vp_stage=3, pg_collection=None
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("provider", [_gpt_provider, _hybrid_provider, _mamba_provider])
+@pytest.mark.parametrize("supply_groups", [False, True])
+def test_provider_process_groups(
+    provider: Callable[..., object], supply_groups: bool, mock_mpu_pg_collection: MagicMock
+) -> None:
+    """Explicit grids retain identity; legacy callers resolve a complete collection once."""
+    args = common_mock_args()
+    args.use_rope_scaling = False
+    args.transformer_impl = "local"
+    args.heterogeneous_layers_config_path = None
+    args.spec = ["megatron.core.models.hybrid.hybrid_layer_specs", "hybrid_stack_spec"]
+    args.hybrid_layer_pattern = None
+    args.hybrid_override_pattern = None
+    args.mtp_hybrid_override_pattern = None
+    args.use_legacy_models = False
+    args.rank = 0
+    expected = mock_mpu_pg_collection.return_value
+    kwargs = {}
+    if supply_groups:
+        expected = ProcessGroupCollection(tp=object(), cp=object(), pp=MagicMock(), embd=None)
+        expected.pp.rank.return_value = 0
+        kwargs["pg_collection"] = expected
+        mock_mpu_pg_collection.side_effect = AssertionError("explicit groups must not resolve the global grid")
+
+    with (
+        patch("megatron.bridge.training.mlm_compat.model._get_transformer_layer_spec"),
+        patch("megatron.bridge.training.mlm_compat.model.import_module"),
+        patch("megatron.bridge.training.mlm_compat.model.GPTModel") as mock_gpt,
+        patch("megatron.bridge.training.mlm_compat.model.HybridModel") as mock_hybrid,
+    ):
+        result = provider(args, config=common_mock_transformer_cfg(), **kwargs)
+
+    constructor = mock_gpt if provider is _gpt_provider else mock_hybrid
+    assert result is constructor.return_value
+    assert constructor.call_args.kwargs["pg_collection"] is expected
+    if supply_groups:
+        mock_mpu_pg_collection.assert_not_called()
+    else:
+        mock_mpu_pg_collection.assert_called_once_with()
