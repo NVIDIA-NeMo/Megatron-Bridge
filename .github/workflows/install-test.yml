@@ -136,6 +136,8 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12"]
+    permissions:
+      contents: read
     steps:
       - name: Install git
         shell: bash -x -e -u -o pipefail {0}
@@ -150,6 +152,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Update MCore submodule (if triggered from MCore)
         if: ${{ github.event.inputs.mcore_commit != '' }}
@@ -247,6 +250,8 @@ jobs:
         || always()
       )
       && !cancelled()
+    permissions:
+      actions: read
     steps:
       - name: Get workflow result
         id: result

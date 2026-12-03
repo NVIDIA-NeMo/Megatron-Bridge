@@ -318,6 +318,11 @@ def test_explicit_environment_invariants_across_all_flat_recipes():
             },
         ),
         (
+            "kimi/gb300/kimi_k3.py",
+            "kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config",
+            {"TORCH_DIST_USE_NCCL2": 0},
+        ),
+        (
             "llama/h100/llama3.py",
             "llama3_8b_pretrain_8gpu_h100_fp8cs_config",
             {
