@@ -190,6 +190,29 @@ class MyEngine(TrainingEngine):
 
 Loss methods may also return additive diagnostic metrics alongside the scalar. See [losses.py](losses.py) for reference implementations. Objectives needing additional communication can access `engine.process_groups`.
 
+#### Losses on the raw logits
+
+A loss that needs more than the target's logprob (scores at other token ids such as the sampler's top-k, entropy, a teacher distribution) is run with `engine.forward_backward(data, loss_fn="with_candidates", return_logits=True)`. It then receives this rank's differentiable logits in `output.logits` and no `output.logprobs`: the recipe's cross entropy does not run for that call, and the loss does its own scoring.
+
+```python
+class MyEngine(TrainingEngine):
+    def with_candidates(self, batch: PreparedMicrobatch, output: ModelOutput) -> torch.Tensor:
+        active = batch.active_mask
+        # [1, T_local, 1 + K] ids: the target, then K candidate ids the Datums carry as a [T, K] loss input.
+        token_ids = torch.cat([batch.target_ids.unsqueeze(-1), batch.loss_inputs["candidate_token_ids"]], dim=-1)
+        scores = my_logprobs_at(output.logits, token_ids, self.process_groups.tp)  # your framework's kernel
+        base = -(scores[..., 0][active] * batch.advantages[active].float()).sum()
+        return base + (batch.loss_inputs["candidate_coefficients"][active] * scores[..., 1:][active]).sum()
+```
+
+- **Shape and dtype.** `output.logits` is `[1, T_local, V / tp]` for the packed layout, in the model's dtype (BF16 for a BF16 recipe), unnormalized. `output.vocab_start_index` and `output.vocab_end_index` give the vocabulary ids this rank holds.
+- **Tensor parallelism is the loss's job.** Each TP rank holds every position of its CP slice and one slice of the vocabulary, so a softmax normalizer needs a reduction over `engine.process_groups.tp`. `torch.distributed` collectives do not carry gradients, so the reduction belongs inside a custom autograd function. With TP 1 a local normalizer is correct.
+- **Memory is the loss's job.** At long context a rank's logits are several GB; a plain `logits.float().log_softmax()` keeps FP32 copies of them for the backward. Score in chunks of positions. The loss is the only reader of the logits, so its backward may overwrite them.
+- **The engine ships no scoring kernel.** `examples/engine/logits_loss_gate.py` has a worked one: `VocabParallelLogProbs` returns FP32 logprobs at K ids per position, chunked and TP-aware.
+- **Per-token inputs with trailing dims.** Custom `loss_inputs` may be `[T, ...]` on a Datum of `T` tokens (for example `[T, K]` candidate ids or sampler logprobs); the engine packs, pads with 0 and CP-slices them like the targets.
+- **Scoring is unchanged.** `forward_only` returns target logprobs from the recipe's cross entropy, which differ in rounding from logprobs a loss computes from the logits. `forward_only(return_logits=True)` is reserved and raises.
+- **Not supported:** a value-head engine and the vision-language recipe reject `return_logits=True`.
+
 #### Gradient accumulation
 
 - Each `forward_backward` call adds **FP32 gradient sums** without updating weights. A call can contain multiple microbatches, and accumulation continues across calls.

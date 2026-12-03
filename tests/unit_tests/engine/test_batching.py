@@ -205,6 +205,40 @@ def test_unshard_from_cp_keeps_trailing_dims():
     assert torch.equal(unshard_from_cp(mb, values, None), values)
 
 
+def test_pack_sequences_places_loss_inputs_with_trailing_dims_by_segment():
+    ids = torch.arange(1, 16, dtype=torch.int64).view(5, 3)
+    datums = [
+        _datum(5, loss_inputs={"topk_ids": ids, "topk": torch.ones(5, 3), "returns": torch.ones(5)}),
+        _datum(3, loss_inputs={"topk_ids": ids[:3] + 50, "topk": torch.full((3, 3), 2.0), "returns": torch.ones(3)}),
+    ]
+    mb = pack_sequences(datums, [0, 1], seq_length=64, pad_multiple=4, device=CPU)
+    assert mb.loss_inputs["topk"].shape == (1, 12, 3) and mb.loss_inputs["returns"].shape == (1, 12)
+    assert mb.loss_inputs["topk"][0, :, 0].tolist() == [1.0] * 5 + [0.0] * 3 + [2.0] * 3 + [0.0]
+    # The dtype is the caller's, and padding is 0.
+    assert mb.loss_inputs["topk_ids"].dtype == torch.int64
+    assert torch.equal(mb.loss_inputs["topk_ids"][0, :5], ids)
+    assert torch.equal(mb.loss_inputs["topk_ids"][0, 8:11], ids[:3] + 50)
+    assert (mb.loss_inputs["topk_ids"][0, 5:8] == 0).all() and (mb.loss_inputs["topk_ids"][0, 11] == 0).all()
+    # The CP shard keeps the token axis in sync with every other field (identity split on one rank).
+    sharded = shard_for_cp(mb, None)
+    assert torch.equal(sharded.loss_inputs["topk_ids"], mb.loss_inputs["topk_ids"])
+    # Fillers copy the schema, trailing dims included.
+    filler = filler_microbatch(pad_multiple=4, device=CPU, layout="thd", schema_from=datums[0])
+    assert filler.loss_inputs["topk_ids"].shape == (1, 4, 3) and filler.loss_inputs["topk_ids"].dtype == torch.int64
+    assert filler.loss_inputs["topk"].shape == (1, 4, 3) and filler.loss_inputs["returns"].shape == (1, 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the strict check runs on CUDA tensors")
+def test_check_microbatches_allows_trailing_dims_on_loss_inputs_only_after_the_token_shape():
+    cuda = torch.device("cuda")
+    datum = _datum(3, loss_inputs={"topk": torch.ones(3, 3)})
+    mb = pack_sequences([datum], [0], seq_length=8, pad_multiple=4, device=cuda)
+    check_microbatches([mb], layout="thd", vocab_size=100, dp_group=None)
+    mb.loss_inputs["topk"] = mb.loss_inputs["topk"][:, :3].contiguous()
+    with pytest.raises(ValueError, match="topk has shape"):
+        check_microbatches([mb], layout="thd", vocab_size=100, dp_group=None)
+
+
 def test_bshd_layout_is_an_explicit_placeholder():
     with pytest.raises(NotImplementedError, match="bshd"):
         default_preprocess(

@@ -299,16 +299,46 @@ def test_loss_dispatch_resolves_predefined_and_subclass_methods():
     assert engine.resolve_loss_method("my_loss")(None, None).item() == 0.0
 
 
-def test_loss_dispatch_rejects_requires_logits_placeholder():
-    class MyEngine(TrainingEngine):
-        def logits_loss(self, batch, output):
-            return torch.zeros(())
+class _LogitsEngine(TrainingEngine):
+    def logits_loss(self, batch, output, scale=1.0):
+        return torch.zeros(())
 
-        logits_loss.requires_logits = True
 
-    engine = MyEngine.__new__(MyEngine)
-    with pytest.raises(NotImplementedError, match="requires_logits"):
-        engine.resolve_loss_method("logits_loss")
+def test_forward_backward_passes_return_logits_to_the_schedule(monkeypatch):
+    engine = _unbuilt_engine()
+    engine.__class__ = _LogitsEngine
+    engine._recipe = SimpleNamespace(
+        model=SimpleNamespace(mtp_num_layers=0),
+        ddp=SimpleNamespace(overlap_grad_reduce=False),
+        mtp_target_scope="primary",
+    )
+    engine._runtime.pg_collection = SimpleNamespace(dp_cp=None, dp=None)
+    engine._model = []
+    engine._window = AccumulationWindow()
+    engine.preprocess = lambda data, training: [_prepared(mapping=object())]
+    engine.check_microbatches = lambda microbatches: None
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: None)
+    seen = []
+    monkeypatch.setattr(
+        "megatron.bridge.engine.engine.run_forward_backward",
+        lambda model, mbs, loss_method, **kwargs: (
+            seen.append(kwargs["return_logits"]) or (torch.tensor(6.0), torch.tensor(3), {})
+        ),
+    )
+    engine.forward_backward(_datums())
+    engine.forward_backward(_datums(), loss_fn="logits_loss")
+    engine.forward_backward(_datums(), loss_fn="logits_loss", loss_kwargs={"scale": 2.0}, return_logits=True)
+    assert seen == [False, False, True]
+
+    engine._output_head = "value"
+    with pytest.raises(ValueError, match="value-head engine has no logits"):
+        engine.forward_backward(_datums(), loss_fn="logits_loss", return_logits=True)
+    engine._output_head = "lm"
+    engine._recipe.model.vision_config = object()
+    with pytest.raises(NotImplementedError, match="multimodal"):
+        engine.forward_backward(_datums(), loss_fn="logits_loss", return_logits=True)
+    with pytest.raises(NotImplementedError, match="return_logits"):
+        engine.forward_only(_datums(), return_logits=True)
 
 
 @pytest.mark.parametrize(

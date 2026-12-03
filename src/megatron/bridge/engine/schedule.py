@@ -16,6 +16,10 @@
 The model is always called with ``labels=target_ids``, so the recipe's configured cross-entropy kernel
 returns per-token ``-log p(target)`` with the TP reductions done inside; scoring and training share
 this call. The call uses the keyword contract shared by Megatron's GPT and hybrid language models.
+
+``forward_backward(return_logits=True)`` takes a separate path: the model is given an
+``output_processor`` that replaces its logits and loss step and returns this rank's logits, which
+the loss receives as ``ModelOutput.logits``.
 """
 
 from __future__ import annotations
@@ -29,8 +33,9 @@ import torch
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.utils import VocabUtility
 from megatron.core.transformer import MegatronModule
-from megatron.core.transformer.module import is_first_microbatch_tracked
+from megatron.core.transformer.module import Float16Module, is_first_microbatch_tracked
 from megatron.core.utils import get_model_config
 
 from megatron.bridge.data.iterator_utils import make_data_iterator_list
@@ -64,6 +69,25 @@ def uses_mrope(model_config: object) -> bool:
     return getattr(model_config, "position_embedding_type", None) == "mrope"
 
 
+def output_logits(
+    *,
+    hidden_states: torch.Tensor,
+    output_layer: Callable,
+    output_weight: torch.Tensor | None,
+    runtime_gather_output: bool | None,
+    scale_logits: Callable[[torch.Tensor], torch.Tensor],
+    **_: Any,
+) -> torch.Tensor:
+    """Megatron ``output_processor`` that returns this rank's logits ``[B, T_local, V / tp]``.
+
+    The model calls it in place of its own logits and loss step, on the stage that holds the output
+    layer, after its MTP loss. The result is a view of the output layer's ``[T_local, B, V / tp]``.
+    """
+    logits, _ = output_layer(hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output)
+    # Megatron works sequence-first, [T, B, ...], and the engine's microbatch tensors are batch-first, [B, T]
+    return scale_logits(logits).transpose(0, 1)
+
+
 def call_model(
     model: MegatronModule,
     microbatch: PreparedMicrobatch,
@@ -72,9 +96,11 @@ def call_model(
     mtp_target_scope: str,
     mrope: bool,
     output_head: str = "lm",
+    return_logits: bool = False,
 ) -> torch.Tensor:
     """Run one microbatch through the model: per-token NLL ``[B, T_local]`` on the labels path
-    (``output_head="lm"``), or FP32 per-token values ``[B, T_local]`` from the value head. ``mrope``
+    (``output_head="lm"``), this rank's logits ``[B, T_local, V / tp]`` in the model's dtype with
+    ``return_logits``, or FP32 per-token values ``[B, T_local]`` from the value head. ``mrope``
     (``uses_mrope`` of the recipe's model config) hands the model ``[3, B, T_local]`` position ids."""
     config = get_model_config(model)
     padding_mask = _prepare_packed_padding_mask(
@@ -92,6 +118,17 @@ def call_model(
         packed_seq_params=microbatch.packed_seq_params,
         padding_mask=padding_mask,
     )
+    if output_head == "lm" and return_logits:
+        # The labels still feed the MTP loss; the recipe's cross entropy does not run. Megatron's
+        # half-precision wrapper would return an FP32 copy of the logits: keep the model's dtype.
+        keep_dtype = {"fp32_output": False} if isinstance(getattr(model, "module", None), Float16Module) else {}
+        return model(
+            labels=microbatch.target_ids,
+            loss_mask=model_loss_mask(microbatch, mtp_target_scope),
+            output_processor=output_logits,
+            **keep_dtype,
+            **common,
+        )
     if output_head == "lm":
         return model(labels=microbatch.target_ids, loss_mask=model_loss_mask(microbatch, mtp_target_scope), **common)
     if output_head == "value":
@@ -104,8 +141,21 @@ def call_model(
     raise ValueError(f"Unknown output_head {output_head!r}.")
 
 
-def to_model_output(raw: torch.Tensor, output_head: str = "lm") -> ModelOutput:
-    """Adapt the raw model return into the ``ModelOutput`` contract: NLL -> logprobs, or values."""
+def to_model_output(
+    raw: torch.Tensor,
+    output_head: str = "lm",
+    *,
+    return_logits: bool = False,
+    tp_group: torch.distributed.ProcessGroup | None = None,
+) -> ModelOutput:
+    """Adapt the raw model return into the ``ModelOutput`` contract: NLL -> logprobs, or values.
+    With ``return_logits``, ``raw`` is this rank's logits and ``tp_group`` the group the vocabulary
+    is split over: the output carries the logits and the vocabulary range they cover, and no logprobs."""
+    if output_head == "lm" and return_logits:
+        start, end = VocabUtility.vocab_range_from_per_partition_vocab_size(
+            raw.shape[-1], tp_group.rank(), tp_group.size()
+        )
+        return ModelOutput(logprobs=None, logits=raw, vocab_start_index=start, vocab_end_index=end)
     if output_head == "lm":
         return ModelOutput(logprobs=-raw)
     if output_head == "value":
@@ -207,8 +257,12 @@ def run_forward_backward(
     output_head: str = "lm",
     router_replay: RouterReplayState | None = None,
     first_call_of_update: bool = True,
+    return_logits: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     """Forward/backward over the microbatches, accumulating raw FP32 gradient sums in the DDP buffers.
+
+    With ``return_logits`` the loss method receives this rank's logits (``ModelOutput.logits``) and no
+    logprobs: the model's own cross entropy does not run.
 
     ``first_call_of_update`` is False when earlier calls already accumulated gradients for the same
     optimizer step. Quantized layers (FP8, MXFP8, FP4) need to know: on the first microbatch since the
@@ -258,13 +312,22 @@ def run_forward_backward(
         if router_replay is not None:
             router_replay.arm_forward(microbatch, chunk)
         raw = call_model(
-            chunk, microbatch, pg_collection, mtp_target_scope=mtp_target_scope, mrope=mrope, output_head=output_head
+            chunk,
+            microbatch,
+            pg_collection,
+            mtp_target_scope=mtp_target_scope,
+            mrope=mrope,
+            output_head=output_head,
+            return_logits=return_logits,
         )
         if router_replay is not None:
             router_replay.arm_backward(microbatch, chunk)
 
         def loss_func(output_tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, dict]:
-            loss, extra = split_loss_return(loss_method(microbatch, to_model_output(output_tensor, output_head)))
+            output = to_model_output(
+                output_tensor, output_head, return_logits=return_logits, tp_group=pg_collection.tp
+            )
+            loss, extra = split_loss_return(loss_method(microbatch, output))
             tokens = microbatch.active_mask.sum()
             loss_sum.add_(loss.detach().float())
             num_loss_tokens.add_(tokens)

@@ -170,6 +170,43 @@ class TestPackBatchSequences:
                 pad_to_max_length=True,
             )
 
+    def test_direct_rows_pack_additional_tensors_with_trailing_dims(self):
+        """Additional sequence tensors may carry dims after the token dim; padding gets the pad value."""
+        rows = [
+            {
+                "input_ids": torch.tensor([1, 2, 3]),
+                "position_ids": torch.arange(3),
+                "choices": torch.tensor([[1, 2], [3, 4], [5, 6]]),
+                "weights": torch.tensor([0.5, 1.5, 2.5]),
+            },
+            {
+                "input_ids": torch.tensor([4, 5]),
+                "position_ids": torch.arange(2),
+                "choices": torch.tensor([[7, 8], [9, 10]]),
+                "weights": torch.tensor([3.5, 4.5]),
+            },
+        ]
+
+        packed = build_mcore_thd_sequence_batch_from_rows(
+            rows,
+            pad_to_multiple_of=4,
+            sequence_tensor_pad_values={"choices": -1, "weights": 0.0},
+        )
+
+        assert packed["choices"].shape == (1, 8, 2)
+        assert packed["choices"].dtype == torch.int64
+        assert packed["choices"][0].tolist() == [[1, 2], [3, 4], [5, 6], [-1, -1], [7, 8], [9, 10], [-1, -1], [-1, -1]]
+        assert packed["weights"].tolist() == [[0.5, 1.5, 2.5, 0.0, 3.5, 4.5, 0.0, 0.0]]
+
+    def test_direct_rows_reject_tensors_without_one_entry_per_token(self):
+        """A sequence tensor must have one entry per token along its first dim."""
+        row = {"input_ids": torch.tensor([1, 2, 3]), "position_ids": torch.arange(3)}
+
+        with pytest.raises(ValueError, match="'choices' must be a tensor matching its token row"):
+            build_mcore_thd_sequence_batch_from_rows(
+                [{**row, "choices": torch.zeros(2, 2)}], sequence_tensor_pad_values={"choices": 0}
+            )
+
     def test_packing_with_pad_to_multiple_of(self):
         """Test packing with padding to a multiple (for CP compatibility)."""
         batch_size = 2

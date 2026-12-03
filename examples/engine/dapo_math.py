@@ -98,7 +98,7 @@ def to_datum(sample: Sample, **per_token: torch.Tensor | None) -> Datum:
     """Prompt + response as one Datum: targets are the response tokens, every prompt position is masked out.
 
     Per-token fields (``advantages`` broadcast from the scalar, ``rollout_logprobs`` from the sampler, and
-    any ``per_token`` override) are ``[L]`` with ``L = len(prompt) + len(response) - 1``; the sampler's
+    any ``per_token`` override) are ``[T]`` with ``T = len(prompt) + len(response) - 1``; the sampler's
     ``routed_experts`` rows map one-to-one onto the same input positions.
     """
     full = torch.tensor(sample.prompt.prompt_ids + sample.response_ids, dtype=torch.int64)
@@ -132,7 +132,7 @@ def without_routing(datums: list[Datum]) -> list[Datum]:
 
 
 def response_slice(datum: Datum, values: torch.Tensor) -> torch.Tensor:
-    """The response positions of a ``[L]`` per-target tensor returned by ``forward_only`` for ``datum``."""
+    """The response positions of a ``[T]`` per-target tensor returned by ``forward_only`` for ``datum``."""
     return values[datum.loss_mask.bool()]
 
 

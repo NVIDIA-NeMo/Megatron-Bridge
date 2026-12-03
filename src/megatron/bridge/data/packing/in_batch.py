@@ -81,8 +81,9 @@ def _validate_sequence_row_tensor(row: Mapping[str, Any], key: str, *, length: i
     tensor = row.get(key)
     if tensor is None:
         return None
-    if not isinstance(tensor, torch.Tensor) or tensor.dim() != 1 or tensor.numel() != length:
-        raise ValueError(f"'{key}' must be a 1D tensor matching its token row for direct sequence packing.")
+    # One entry per token along the first dim; any dims after it are carried through.
+    if not isinstance(tensor, torch.Tensor) or tensor.dim() < 1 or tensor.shape[0] != length:
+        raise ValueError(f"'{key}' must be a tensor matching its token row for direct sequence packing.")
     return tensor
 
 
@@ -101,7 +102,8 @@ def build_mcore_thd_sequence_batch_from_rows(
     """Build an MCore THD batch directly from unpadded sequence rows.
 
     Args:
-        rows: Per-example mappings containing 1D sequence tensors.
+        rows: Per-example mappings containing sequence tensors: 1D tokens, and
+            other tensors with one entry per token (trailing dims are kept).
         token_key: Token tensor key present in each row.
         sequence_length: Optional maximum length for each unpadded input row.
         pad_token_id: Token value for per-sequence alignment padding.
@@ -201,7 +203,9 @@ def build_mcore_thd_sequence_batch_from_rows(
     for key, pad_value in output_pad_values.items():
         if key in first_row:
             tensor = first_row[key]
-            packed[key] = torch.full((1, total_length), pad_value, dtype=tensor.dtype, device=tensor.device)
+            packed[key] = torch.full(
+                (1, total_length, *tensor.shape[1:]), pad_value, dtype=tensor.dtype, device=tensor.device
+            )
 
     offset = 0
     for row, length, padded_length in zip(normalized_rows, unpadded_lengths, padded_lengths):

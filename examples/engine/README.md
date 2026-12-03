@@ -121,6 +121,20 @@ NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... router_replay_gate.py --parquet /data/dap
     --rounds 1 --prompts-per-round 8 --group-size 2 --max-tokens 2048
 ```
 
+### `logits_loss_gate.py` (losses on the raw logits)
+
+Losses run with `forward_backward(return_logits=True)` receive `ModelOutput.logits` and score token
+ids themselves (here with `VocabParallelLogProbs`, defined in the script). On one engine whose weights never change, the loss sum and the gradient
+buffers of the plain cross entropy must be reproduced by a cross entropy computed from the logits and
+by one written across the target and candidate ids, which the Datums carry as a `[T, K]`
+`loss_inputs` tensor; a loss on another id must give a different gradient. Prints
+`LOGITS LOSS GATE PASSED`.
+
+```bash
+NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... logits_loss_gate.py --parquet /data/packed/validation.parquet \
+    --num-packs 4 --num-candidates 16
+```
+
 ### `grpo_vllm.py` (GRPO + truncated importance sampling, vllm colocated)
 
 Per round: refresh vllm's weights from the policy's streaming export, offload the policy, sample

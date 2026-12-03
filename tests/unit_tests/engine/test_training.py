@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.transformer.module import Float16Module
 
 from megatron.bridge.engine import AdamParams, ModelOutput, NormalizationPolicy, PreparedMicrobatch
 from megatron.bridge.engine.accumulation import AccumulationWindow
@@ -19,6 +20,7 @@ from megatron.bridge.engine.optim import apply_adam_params, scale_gradient_group
 from megatron.bridge.engine.schedule import (
     call_model,
     model_loss_mask,
+    output_logits,
     scored_tensor,
     split_loss_return,
     to_model_output,
@@ -315,6 +317,56 @@ def test_to_model_output_by_head():
     assert value.logprobs is None and value.values is raw and scored_tensor(value) is raw
     with pytest.raises(ValueError, match="output_head"):
         to_model_output(raw, "reward")
+
+
+def test_to_model_output_hands_a_logits_loss_the_logits_and_their_vocabulary_range():
+    raw = torch.zeros(1, 2, 5)  # [B, T, V / tp] on TP rank 1 of 2
+    output = to_model_output(raw, return_logits=True, tp_group=SimpleNamespace(rank=lambda: 1, size=lambda: 2))
+    assert output.logits is raw and output.logprobs is None and output.values is None
+    assert (output.vocab_start_index, output.vocab_end_index) == (5, 10)
+
+
+def test_call_model_asks_for_logits_through_the_output_processor():
+    batch = _rl_batch()
+    model = _RecordingModel()
+    call_model(model, batch, None, mtp_target_scope="primary", mrope=False)
+    assert "output_processor" not in model.kwargs  # a logprobs loss: the labels call, as before
+
+    call_model(model, batch, None, mtp_target_scope="primary", mrope=False, return_logits=True)
+    assert model.kwargs["output_processor"] is output_logits
+    assert model.kwargs["labels"] is batch.target_ids  # the MTP loss still gets its labels
+    assert "fp32_output" not in model.kwargs  # no half-precision wrapper to tell
+
+    # A half-precision wrapper would return an FP32 copy of the logits: it is told to keep their dtype.
+    model.module = Float16Module.__new__(Float16Module)
+    call_model(model, batch, None, mtp_target_scope="primary", mrope=False, return_logits=True)
+    assert model.kwargs["fp32_output"] is False
+    call_model(model, batch, None, mtp_target_scope="primary", mrope=False)
+    assert "fp32_output" not in model.kwargs
+
+
+def test_output_logits_returns_a_batch_first_view_of_the_output_layer_logits():
+    torch.manual_seed(0)
+    hidden = torch.randn(4, 1, 6, requires_grad=True)  # [T, B, H]
+    weight = torch.randn(10, 6)
+    calls = {}
+
+    def output_layer(hidden_states, weight, runtime_gather_output):
+        calls["runtime_gather_output"] = runtime_gather_output
+        return hidden_states @ weight.t(), None
+
+    got = output_logits(
+        hidden_states=hidden,
+        output_layer=output_layer,
+        output_weight=weight,
+        runtime_gather_output=None,
+        scale_logits=lambda logits: 2.0 * logits,
+        labels=None,  # the model passes more keywords than the processor reads
+    )
+    assert got.shape == (1, 4, 10) and calls == {"runtime_gather_output": None}
+    assert got.is_contiguous()  # one row per pack: the transpose copies nothing
+    torch.testing.assert_close(got, (2.0 * hidden @ weight.t()).transpose(0, 1))
+    assert got.requires_grad
 
 
 def test_split_loss_return_accepts_scalar_or_scalar_with_metrics():

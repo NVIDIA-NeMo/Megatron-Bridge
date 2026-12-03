@@ -6,7 +6,7 @@ name or from a recipe, THD packing with CP sharding, `forward_only` logprobs and
 `forward_backward` with the predefined losses (cross entropy, importance sampling, PPO clip, value
 loss) and custom losses, gradient accumulation across calls, `optim_step`, synchronous and asynchronous
 checkpoints, HF export (directory and streaming), `cpu()`/`cuda()`, rollout routing replay for MoE
-models, LoRA on the policy (adapter-only checkpoints, merged or adapter-only export), several engines
+models, losses on the raw logits, LoRA on the policy (adapter-only checkpoints, merged or adapter-only export), several engines
 sharing one runtime.
 
 ## Construction and recipes
@@ -69,11 +69,20 @@ sharing one runtime.
   heads) trains only with TP times CP of at most 8: at TP 2, CP 8 the backward raises (scoring works).
   Not run at TP 2: gradient accumulation, checkpoints, export, LoRA, `cpu()`/`cuda()`, the value head
   and pipeline parallelism.
-- **Full-logits path** (`TODO(logits)`): losses that declare `requires_logits`,
-  `forward_only(return_entropy=True)`, `target_entropy` and `chunked_vocab_apply` raise;
-  `ModelOutput.logits` and `ForwardOutput.entropy` are always `None`. Needs the model called without
-  labels, TP-sharded logits in `ModelOutput`, a chunked TP-aware entropy, and an input-aligned MTP mask.
-  This is also what on-policy distillation with a teacher top-k distribution needs.
+- **Losses on the raw logits** (`forward_backward(return_logits=True)`) are supported: the loss
+  receives this rank's TP-sharded logits in `ModelOutput.logits` and no target logprobs. The model returns them through Megatron's `output_processor` argument, so the
+  recipe's cross entropy does not run for such a call, and its options (for example an MXFP8 logits
+  gradient) do not apply. The TP reduction of the normalizer and the memory of full-vocabulary
+  operations are the loss's responsibility. The engine ships no scoring kernel;
+  `examples/engine/logits_loss_gate.py` carries one, adapted from Megatron RL's selective log-softmax
+  and extended to K ids per position. Not supported: a value-head
+  engine (raises) and the vision-language recipe (`TODO(multimodal)`). Not run with a logits loss:
+  LoRA, pipeline parallelism, router replay and gradient accumulation over several calls.
+- **Logits from `forward_only`** (`TODO(scoring-logits)`): `forward_only(return_logits=True)` raises. It
+  is meant to return this rank's logits per microbatch (TP-sharded, on the device, with the packed
+  microbatch that maps slots to Datums), so the caller computes entropy or scores at other token ids
+  itself. They cannot be gathered per Datum across ranks, and the caller has to size the call: every
+  microbatch's logits stay alive until it returns. It also needs an input-aligned MTP mask.
 - **Detached MTP heads** (`model.mtp_detach_heads`, the default of the Qwen3.5 recipes) are divided at
   `optim_step` by the number of positions `mtp_target_scope` hands to the head, whatever the main
   gradients are divided by. That count is one target per sequence and MTP depth above the head's real
@@ -239,7 +248,6 @@ the text recipe. Missing:
 
 - **Rank contract.** Every rank passes the same global list of Datums. Submission from designated ranks
   (`None` elsewhere) and a bounded-memory streaming provider are reserved and rejected.
-- **Entropy and logits** in the outputs depend on the full-logits path above.
 
 ## Examples
 

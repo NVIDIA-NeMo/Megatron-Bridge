@@ -147,6 +147,8 @@ def _rows(datums: list[Datum], indices: list[int], extra_keys: list[str]) -> lis
                 row[name] = getattr(datum, name).to(torch.float32)
             else:
                 row[name] = datum.loss_inputs[name]
+        if datum.routed_experts is not None:
+            row["routed_experts"] = datum.routed_experts.to(torch.int64)
         rows.append(row)
     return rows
 
@@ -167,7 +169,8 @@ def pack_sequences(
     device: torch.device,
     pad_to_max_length: bool = False,
 ) -> PreparedMicrobatch:
-    """Concatenate the selected Datums into one THD row (``[1, T]``, not yet CP-sharded).
+    """Concatenate the selected Datums into one THD row (``[1, T]``, not yet CP-sharded), indices are
+    selected batches from full list datums
 
     Each sequence is padded to ``pad_multiple``; padding carries ``PAD_TOKEN_ID`` inputs and targets,
     ``loss_mask`` 0, ``padding_mask`` True, 0 in every optional field and -1 in ``routed_experts`` (the
@@ -176,7 +179,13 @@ def pack_sequences(
     kernel shapes, no per-shape autotuning; what the offline-packed SFT recipes do). The mapping records
     each Datum's offset and length.
     """
+    # Step 1: Bridge's row builder lays the selected Datums end to end, pads each to ``pad_multiple`` and
+    # returns the packed [1, total_tokens, ...] tensors: the standard fields, the optional common fields
+    # and custom loss inputs (``extra_keys``, 0 at padding) and the routing record (-1 at padding).
     extra_keys = _extra_keys(datums, indices)
+    pad_values: dict[str, int | float] = {key: 0.0 for key in extra_keys}
+    if datums[indices[0]].routed_experts is not None:
+        pad_values["routed_experts"] = -1
     packed = build_mcore_thd_sequence_batch_from_rows(
         _rows(datums, indices, extra_keys),
         sequence_length=seq_length,
@@ -184,29 +193,27 @@ def pack_sequences(
         pad_to_max_length=pad_to_max_length,
         pad_token_id=PAD_TOKEN_ID,
         ignore_index=PAD_TOKEN_ID,
-        sequence_tensor_pad_values={key: 0.0 for key in extra_keys},
+        sequence_tensor_pad_values=pad_values,
         emit_padding_mask=True,
     )
-    total_tokens = int(packed["total_tokens"])
+    total_tokens = int(packed["total_tokens"])  # the pack's width, padding included
+
+    # Step 2: remember where each Datum sits in the pack, so results can be cut back per Datum later.
+    # ``cu_padded`` holds the start position of every sequence in the pack, in the order of ``indices``.
+    # For each Datum we keep three numbers: its index in ``datums``, its start position in the pack, and
+    # its number of tokens (without padding).
     cu_padded = packed.get("cu_seqlens_q_padded", packed["cu_seqlens_q"])
     segments = [
         SequenceMapping(index, int(cu_padded[slot].item()), datums[index].num_tokens)
         for slot, index in enumerate(indices)
     ]
+    # Sequence boundaries and lengths the model needs for packed attention (PackedSeqParams).
     metadata = {key: packed[key] for key in _PACKED_METADATA_KEYS if key in packed}
     for key, value in metadata.items():
         if isinstance(value, torch.Tensor) and value.dim() > 0:
             metadata[key] = value.to(device)
-    routed = None
-    if datums[indices[0]].routed_experts is not None:
-        # [1, T, num_moe_layers, topk] int64; the row builder only packs [L] fields, so routing is placed by segment.
-        trailing = tuple(datums[indices[0]].routed_experts.shape[1:])
-        routed = torch.full((1, total_tokens, *trailing), -1, dtype=torch.int64)
-        for segment in segments:
-            end = segment.offset + segment.length
-            routed[0, segment.offset : end] = datums[segment.index].routed_experts.to(torch.int64)
-        routed = routed.to(device)
 
+    # Step 3: assemble the microbatch on the device, with the mapping the postprocessor reads.
     def _dev(key: str) -> torch.Tensor:
         return packed[key].to(device)
 
@@ -218,7 +225,7 @@ def pack_sequences(
         padding_mask=_dev("padding_mask"),
         packed_seq_params=get_packed_seq_params(metadata),
         **{name: _dev(name) for name in COMMON_FIELDS if name in extra_keys},
-        routed_experts=routed,
+        routed_experts=_dev("routed_experts") if "routed_experts" in pad_values else None,
         loss_inputs={key: _dev(key) for key in extra_keys if key not in COMMON_FIELDS},
         sample_inputs=[datums[index].sample_inputs for index in indices],
         mapping=MicrobatchMapping(
@@ -233,7 +240,7 @@ def pad_sequence(datum: Datum, index: int, *, pad_multiple: int, device: torch.d
     """One Datum as a padded ``[1, S]`` row for the dense (bshd) layout, not yet CP-sharded.
 
     TODO(bshd): pad to ``pad_multiple`` with ``PAD_TOKEN_ID`` / padding_mask True, no PackedSeqParams,
-    mapping with a single ``SequenceMapping(index, 0, L)``; ``shard_for_cp`` then applies unchanged.
+    mapping with a single ``SequenceMapping(index, 0, T)``; ``shard_for_cp`` then applies unchanged.
     """
     raise NotImplementedError("batch_layout='bshd' is not implemented yet; use 'thd'.")
 
@@ -268,7 +275,8 @@ def filler_microbatch(
             trailing = tuple(schema_from.routed_experts.shape[1:])
             datum.routed_experts = torch.full((width, *trailing), -1, dtype=torch.int64)
         datum.loss_inputs = {
-            key: torch.zeros(width, dtype=value.dtype) for key, value in schema_from.loss_inputs.items()
+            key: torch.zeros((width, *value.shape[1:]), dtype=value.dtype)
+            for key, value in schema_from.loss_inputs.items()
         }
     if layout == "thd":
         microbatch = pack_sequences([datum], [0], seq_length=width, pad_multiple=pad_multiple, device=device)
@@ -363,7 +371,9 @@ def check_microbatches(
                 raise ValueError(f"{where}.{name} must be a tensor.")
             if tensor.device.type != "cuda":
                 raise ValueError(f"{where}.{name} must be on CUDA, got {tensor.device}.")
-            if tuple(tensor.shape) != shape:
+            # A custom loss input may carry trailing dims after the token shape; every other field may not.
+            token_shape = tuple(tensor.shape[:2]) if name in mb.loss_inputs else tuple(tensor.shape)
+            if token_shape != shape:
                 raise ValueError(f"{where}.{name} has shape {tuple(tensor.shape)}, expected {shape}.")
             if not tensor.is_contiguous():
                 raise ValueError(f"{where}.{name} must be contiguous.")

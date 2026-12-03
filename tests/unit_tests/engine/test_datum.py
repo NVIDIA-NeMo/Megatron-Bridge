@@ -48,7 +48,7 @@ def test_common_fields_all_or_none_and_token_aligned():
 
 
 def test_routed_experts_all_or_none_integer_and_layer_aligned():
-    routed = torch.zeros(3, 4, 2, dtype=torch.uint8)  # any integer dtype; [L, num_moe_layers, topk]
+    routed = torch.zeros(3, 4, 2, dtype=torch.uint8)  # any integer dtype; [T, num_moe_layers, topk]
     check_datums([_datum(3, routed_experts=routed), _datum(2, routed_experts=routed[:2])])
     with pytest.raises(ValueError, match="routed_experts must be set for every Datum"):
         check_datums([_datum(3, routed_experts=routed), _datum(2)])
@@ -70,3 +70,15 @@ def test_custom_loss_inputs_must_be_token_aligned_tensors():
         check_datums([_datum(3, loss_inputs={"teacher": [0.0, 0.0, 0.0]})])
     with pytest.raises(ValueError, match="loss_inputs keys must match"):
         check_datums([_datum(3, loss_inputs={"teacher": torch.zeros(3)}), _datum(2)])
+
+
+def test_custom_loss_inputs_may_carry_the_same_trailing_dims_on_every_datum():
+    check_datums(
+        [_datum(3, loss_inputs={"topk": torch.zeros(3, 4)}), _datum(2, loss_inputs={"topk": torch.zeros(2, 4)})]
+    )
+    with pytest.raises(ValueError, match="loss_inputs\\['topk'\\] must have shape \\[2, 4\\]"):
+        check_datums(
+            [_datum(3, loss_inputs={"topk": torch.zeros(3, 4)}), _datum(2, loss_inputs={"topk": torch.zeros(2, 5)})]
+        )
+    with pytest.raises(ValueError, match="loss_inputs\\['topk'\\]"):
+        check_datums([_datum(3, loss_inputs={"topk": torch.zeros(4, 4)})])
