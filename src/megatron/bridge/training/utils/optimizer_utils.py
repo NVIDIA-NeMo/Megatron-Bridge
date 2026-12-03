@@ -23,6 +23,13 @@ def uses_layer_wise_optimizer(config: OptimizerConfig) -> bool:
     return config.use_layer_wise_distributed_optimizer or config.optimizer.startswith("dist_")
 
 
+def uses_padded_layer_wise_layout(config: OptimizerConfig) -> bool:
+    """Resolve Bridge's boolean option or a native Core configuration's layout."""
+    if hasattr(config, "use_layer_wise_param_layout"):
+        return config.use_layer_wise_param_layout
+    return config.layer_wise_param_layout == "padded"
+
+
 def uses_distributed_optimizer(config: OptimizerConfig) -> bool:
     """Return whether either distributed optimizer implementation is requested."""
     return config.use_distributed_optimizer or uses_layer_wise_optimizer(config)
@@ -52,6 +59,8 @@ def normalize_optimizer_config(config: OptimizerConfig, *, ddp_use_distributed_o
     if config.use_distributed_optimizer or ddp_use_distributed_optimizer:
         config.use_layer_wise_distributed_optimizer = True
     if config.use_layer_wise_distributed_optimizer:
+        if hasattr(config, "layer_wise_param_layout") and hasattr(config, "use_layer_wise_param_layout"):
+            config.layer_wise_param_layout = "padded" if config.use_layer_wise_param_layout else "compact"
         config.use_distributed_optimizer = False
         if config.overlap_param_gather_with_optimizer_step:
             raise ValueError("Layer-wise optimizers do not support overlap_param_gather_with_optimizer_step.")

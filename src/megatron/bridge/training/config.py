@@ -153,6 +153,8 @@ class OptimizerConfig(MCoreOptimizerConfig):
     The default retains compact DDP buffers, LayerWise's variable-size parameter
     synchronization, and the optimizer representation used by existing checkpoints.
     Shard-aligned buffers are opt-in and require compatible parameter routing.
+    This boolean is Bridge's authoritative option even when Core also declares
+    ``layer_wise_param_layout``; finalization translates it to Core's spelling.
     This setting has no effect unless ``use_layer_wise_distributed_optimizer`` is enabled.
     """
 

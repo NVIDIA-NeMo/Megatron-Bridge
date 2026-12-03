@@ -20,3 +20,12 @@ from megatron.training.models.dist_utils import (
     to_empty_if_meta_device,  # noqa: F401
     unimodal_build_distributed_models,  # noqa: F401
 )
+
+
+def layer_wise_layout_kwargs(use_layer_wise_param_layout: bool) -> dict[str, str | bool]:
+    """Translate Bridge's layout option to the installed Core builder/DDP API."""
+    from megatron.core.optimizer import OptimizerConfig
+
+    if "layer_wise_param_layout" in OptimizerConfig.__dataclass_fields__:
+        return {"layer_wise_param_layout": "padded" if use_layer_wise_param_layout else "compact"}
+    return {"use_layer_wise_param_layout": use_layer_wise_param_layout}

@@ -176,7 +176,13 @@ def test_model_setup_forwards_layerwise_layout(builder, name, layerwise, param_l
             _build_distributed_model(cfg, Mock())
             kwargs = model.provide_distributed_model.call_args.kwargs
     assert kwargs["use_layer_wise_distributed_optimizer"] is (name not in ("adam", "sgd"))
-    assert kwargs["use_layer_wise_param_layout"] is optimizer.use_layer_wise_param_layout
+    modern_core = "layer_wise_param_layout" in MCoreOptimizerConfig.__dataclass_fields__
+    expected = True if param_layout is None else param_layout
+    if builder and modern_core:
+        assert kwargs["layer_wise_param_layout"] == ("padded" if expected else "compact")
+        assert "use_layer_wise_param_layout" not in kwargs
+    else:
+        assert kwargs["use_layer_wise_param_layout"] is expected
 
 
 @pytest.mark.parametrize("name,layerwise", [("adam", False), ("muon", True)])
@@ -213,7 +219,9 @@ def test_mimo_setup_preserves_layout_override_with_core_optimizer_config(
     ):
         setup_megatron_mimo(SimpleNamespace(cfg=cfg), use_layer_wise_param_layout=layout_override)
 
-    expected_layout = layout_override if layout_override is not None else optimizer.use_layer_wise_param_layout
+    default_layout = True  # Both supported Core revisions default to padded; Bridge defaults to compact.
+    configured_layout = default_layout if param_layout is None else param_layout
+    expected_layout = layout_override if layout_override is not None else configured_layout
     assert build.call_args.kwargs["use_layer_wise_param_layout"] is expected_layout
     assert build.call_args.kwargs["use_layer_wise_distributed_optimizer"] is layerwise
 
@@ -243,6 +251,8 @@ def test_layerwise_layout_defaults_to_compact_after_normalization(name: str) -> 
     cfg.optimizer.finalize()
     assert cfg.optimizer.use_layer_wise_distributed_optimizer
     assert not cfg.optimizer.use_layer_wise_param_layout
+    if hasattr(cfg.optimizer, "layer_wise_param_layout"):
+        assert cfg.optimizer.layer_wise_param_layout == "compact"
     assert not cfg.ddp.use_distributed_optimizer
 
 
@@ -398,3 +408,14 @@ def test_gradient_overlap_preserves_layerwise_defaults(name, source, dp_size, cp
     overlap.setup(model, optimizer, ddp)
     expected = dp_size > 1 if name in ("adam", "sgd") else ddp_overlap
     assert ddp.overlap_grad_reduce is (expected if overlap_override is None else overlap_override)
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_bridge_layout_is_preserved_through_optimizer_finalization(padded):
+    config = OptimizerConfig(
+        optimizer="muon", use_layer_wise_distributed_optimizer=True, use_layer_wise_param_layout=padded
+    )
+    config.finalize()
+    assert config.use_layer_wise_param_layout is padded
+    if hasattr(config, "layer_wise_param_layout"):
+        assert config.layer_wise_param_layout == ("padded" if padded else "compact")

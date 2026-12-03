@@ -1402,7 +1402,11 @@ def save_checkpoint(
     # For torch_dist/fsdp_dtensor formats, optimizer state is already included in the
     # distributed checkpoint via optimizer.sharded_state_dict(), so writing separate
     # per-rank files is unnecessary and the files would never be loaded on resume.
-    if isinstance(optimizer, LayerWiseDistributedOptimizer) and ckpt_format == "torch":
+    if (
+        isinstance(optimizer, LayerWiseDistributedOptimizer)
+        and hasattr(optimizer, "save_state_dict_to_file")
+        and ckpt_format == "torch"
+    ):
         dp_rank = get_data_distribution_group(pg_collection, cfg.model).rank()
         optim_checkpoint_name = os.path.join(save_dir, f"layer_wise_optimizer_{dp_rank}.pt")
         ensure_directory_exists(optim_checkpoint_name)
@@ -3393,7 +3397,11 @@ def _load_checkpoint_from_path(
                 and optimizer is not None
                 and not getattr(optimizer, "is_stub_optimizer", False)
             ):
-                if isinstance(optimizer, LayerWiseDistributedOptimizer) and ckpt_type == CheckpointType.LOCAL:
+                if (
+                    isinstance(optimizer, LayerWiseDistributedOptimizer)
+                    and hasattr(optimizer, "load_state_dict_from_file")
+                    and ckpt_type == CheckpointType.LOCAL
+                ):
                     # Local checkpoints save LayerWiseDistributedOptimizer state to a
                     # separate per-rank file at the base local checkpoint directory rather
                     # than embedding it in the sharded distributed checkpoint.
