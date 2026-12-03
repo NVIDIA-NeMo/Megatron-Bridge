@@ -204,21 +204,22 @@ def test_nemotron_3_super_vrnvl72_tunes_the_nccl_ep_stack(recipe: Callable[[], C
 
 
 @pytest.mark.parametrize(
-    ("recipe", "expected_tp", "expected_ep", "paged_stash"),
+    ("recipe", "expected_tp", "expected_ep", "paged_stash", "fp4_params"),
     [
-        (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, True),
-        (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, True),
-        (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16, False),
+        (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, True, False),
+        (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, True, False),
+        (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16, False, True),
     ],
 )
 def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
-    recipe: Callable[[], ConfigContainer], expected_tp: int, expected_ep: int, paged_stash: bool
+    recipe: Callable[[], ConfigContainer], expected_tp: int, expected_ep: int, paged_stash: bool, fp4_params: bool
 ) -> None:
     cfg = recipe()
 
     _assert_full_iteration_hybridep(cfg, paged_stash=paged_stash)
     assert cfg.mixed_precision.fp4 == "e2m1"
-    assert cfg.mixed_precision.fp4_param_gather is False
+    assert cfg.mixed_precision.fp4_param_gather is fp4_params
+    assert cfg.mixed_precision.fp4_param is fp4_params
     assert cfg.mixed_precision.fp8_dot_product_attention is False
     assert cfg.model.quant_recipe is not None
     assert cfg.model.moe_router_padding_for_quantization is True

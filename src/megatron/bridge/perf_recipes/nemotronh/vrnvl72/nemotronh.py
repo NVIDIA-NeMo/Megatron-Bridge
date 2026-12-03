@@ -210,6 +210,9 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
     cfg.model.moe_paged_stash = False
     # Expert dispatch/combine is exposed at 32 SMs on VRNVL72; 64 SMs shortens the step.
     cfg.model.moe_flex_dispatcher_num_sms = 64
+    # FP4 primary weights, so the experts stop re-quantizing their weights every microbatch. The shared Super
+    # helper turns them off for Megatron-FSDP, which this recipe doesn't use.
+    cfg.mixed_precision.fp4_param_gather = True
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
