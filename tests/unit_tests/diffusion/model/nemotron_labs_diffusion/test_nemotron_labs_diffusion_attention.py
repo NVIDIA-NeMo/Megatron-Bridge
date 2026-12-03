@@ -25,6 +25,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 
 from megatron.bridge.diffusion.models.common.nemotron_labs_diffusion_attention import (
     Ministral3RotaryEmbedding,
+    PaddedBlockMaskCache,
     _get_llama_4_attn_scale,
     apply_rotary_pos_emb,
     repeat_kv,
@@ -92,6 +93,7 @@ def _make_attention(
     layer_number: int = 1,
     apply_llama4: bool = True,
     apply_qk_scaling: bool = False,
+    block_mask_cache: PaddedBlockMaskCache | None = None,
 ):
     """Instantiate NemotronLabsDiffusionAttention with compute_block_mask mocked."""
     cfg = _make_config(
@@ -117,6 +119,7 @@ def _make_attention(
             AttnMaskType.causal,
             "self",
             pg_collection=_make_pg_collection(),
+            block_mask_cache=block_mask_cache,
         )
 
 

@@ -20,6 +20,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import create_mask
+from torch.utils.checkpoint import checkpoint
 
 from megatron.bridge.diffusion.common.dllm import compute_block_mask
 from megatron.bridge.diffusion.models.common import nemotron_labs_diffusion_attention as attention_module
@@ -115,3 +116,87 @@ def test_output_and_gradients_match_logical_position_oracle(device):
     else:
         altered = layer(*changed, attention_mask=padding[:, None, None])
     torch.testing.assert_close(altered[~padding.T], actual[~padding.T], atol=2e-5, rtol=2e-5)
+
+
+def test_cache_reuses_detached_views_and_invalidates_changed_masks() -> None:
+    cache = attention_module.PaddedBlockMaskCache()
+    padding = torch.zeros(2, 1, 1, 40, dtype=torch.bool)
+
+    def get(mask: torch.Tensor, block_size: int = 4):
+        return cache.get(block_size=block_size, half_seq_len=20, padding_mask=mask)
+
+    with patch.object(attention_module, "compute_block_mask", side_effect=lambda *a, **kw: object()) as build:
+        original = get(padding[:, 0, 0])
+        assert get(padding.detach()[:, 0, 0]) is original
+        assert build.call_count == 1
+        padding[0, 0, 0, 0] = True
+        mutated = get(padding[:, 0, 0])
+        assert mutated is not original
+        replacement = get(padding.clone()[:, 0, 0])
+        assert replacement is not mutated
+        assert get(padding[:, 0, 0], block_size=8) is not replacement
+        assert build.call_count == 4
+        backing = torch.zeros(2, 80, dtype=torch.bool)
+        first_view = get(backing[:, :40])
+        assert get(backing[:, 40:]) is not first_view
+        strided = get(backing[:, ::2])
+        assert strided is not get(backing[:, :40])
+
+
+def test_inference_tensor_mutation_does_not_reuse_a_stale_mask() -> None:
+    cache = attention_module.PaddedBlockMaskCache()
+    with (
+        torch.inference_mode(),
+        patch.object(attention_module, "compute_block_mask", side_effect=lambda *a, **kw: object()) as build,
+    ):
+        padding = torch.zeros(1, 40, dtype=torch.bool)
+        first = cache.get(block_size=4, half_seq_len=20, padding_mask=padding)
+        padding[:, :3] = True
+        second = cache.get(block_size=4, half_seq_len=20, padding_mask=padding)
+        assert first is not second
+        assert build.call_count == 2
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_shared_cache_survives_checkpoint_recomputation(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required for compiled FlexAttention")
+    cache = attention_module.PaddedBlockMaskCache()
+    layers = [
+        _make_attention(num_heads=4, num_kv_heads=2, head_dim=16, block_size=4, block_mask_cache=cache).to(device)
+        for _ in range(2)
+    ]
+    for layer in layers:
+        layer.config.sequence_parallel = True
+    padding, _, _ = layout(device)
+    torch.manual_seed(321)
+    inputs = [torch.randn(40, 3, heads, 16, device=device, requires_grad=True) for heads in (4, 2, 2)]
+    reference = [tensor.detach().clone().requires_grad_() for tensor in inputs]
+
+    def dense_kernel(query, key, value, *, block_mask):
+        mask = create_mask(block_mask.mask_mod, 3, 1, 40, 40, device=device)
+        return F.scaled_dot_product_attention(
+            query, key.repeat_interleave(2, 1), value.repeat_interleave(2, 1), attn_mask=mask
+        )
+
+    kernel = dense_kernel if device == "cpu" else attention_module.fused_flex_attention
+    with (
+        patch.object(attention_module, "fused_flex_attention", kernel),
+        patch.object(attention_module, "compute_block_mask", wraps=compute_block_mask) as build,
+    ):
+        query, key, value = inputs
+        for layer in layers:
+            query = checkpoint(layer, query, key, value, padding[:, None, None], use_reentrant=True).view_as(query)
+        actual = query
+        cotangent = torch.randn_like(actual)
+        actual.backward(cotangent)
+        assert build.call_count == 1
+
+        query, key, value = reference
+        for layer in layers:
+            layer._block_mask_cache = attention_module.PaddedBlockMaskCache()
+            query = layer(query, key, value, padding[:, None, None]).view_as(query)
+        query.backward(cotangent)
+        torch.testing.assert_close(actual, query, atol=2e-5, rtol=2e-5)
+        for tensor, expected in zip(inputs, reference):
+            torch.testing.assert_close(tensor.grad, expected.grad, atol=5e-5, rtol=5e-5)

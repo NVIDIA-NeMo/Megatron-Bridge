@@ -15,6 +15,7 @@ from megatron.bridge.diffusion.conversion.nemotron_labs_diffusion.nemotron_labs_
 from megatron.bridge.diffusion.models.common.nemotron_labs_diffusion_attention import (
     Ministral3RotaryEmbedding,
     NemotronLabsDiffusionAttention,
+    PaddedBlockMaskCache,
 )
 
 
@@ -187,6 +188,12 @@ def test_provide_preserves_layer_spec_checkpoint_config(use_factory, build_fails
         core_attention = runtime_spec.submodules.self_attention.submodules.core_attention
         assert core_attention.func is NemotronLabsDiffusionAttention
         assert isinstance(core_attention.keywords["rope_module"], Ministral3RotaryEmbedding)
+        cache = core_attention.keywords["block_mask_cache"]
+        assert isinstance(cache, PaddedBlockMaskCache)
+        pg = MagicMock()
+        pg.tp.size.return_value = 1
+        layers = [core_attention(config, i, AttnMaskType.causal, "self", pg_collection=pg) for i in (1, 2)]
+        assert all(layer._block_mask_cache is cache for layer in layers)
         if build_fails:
             raise RuntimeError("model construction failed")
         return model

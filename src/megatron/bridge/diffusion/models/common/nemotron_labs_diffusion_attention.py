@@ -16,6 +16,7 @@
 
 import inspect
 import math
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -30,7 +31,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import divide
 from torch import Tensor
-from torch.nn.attention.flex_attention import flex_attention
+from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers import ROPE_INIT_FUNCTIONS, PretrainedConfig
 
 from megatron.bridge.diffusion.common.dllm import compute_block_mask
@@ -191,6 +192,49 @@ class Ministral3RotaryEmbedding(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _PaddedBlockMaskEntry:
+    padding_mask: Tensor
+    version: int
+    block_size: int
+    half_seq_len: int
+    block_mask: BlockMask
+
+
+class PaddedBlockMaskCache:
+    """Reuse the latest padding mask across layers and activation recomputation.
+
+    Holding the padding view keeps its storage alive. Detached checkpoint inputs
+    can reuse the entry, while new views or in-place mutations invalidate it.
+    """
+
+    def __init__(self) -> None:
+        self._entry: _PaddedBlockMaskEntry | None = None
+
+    def get(self, *, block_size: int, half_seq_len: int, padding_mask: Tensor) -> BlockMask:
+        """Build a mask only when the padding view or its contents have changed."""
+        # Inference tensors have no mutation counter, so they cannot be cached safely.
+        version = None if torch.is_inference(padding_mask) else padding_mask._version
+        entry = self._entry
+        if (
+            entry is not None
+            and version == entry.version
+            and block_size == entry.block_size
+            and half_seq_len == entry.half_seq_len
+            and padding_mask.is_set_to(entry.padding_mask)
+        ):
+            return entry.block_mask
+        block_mask = compute_block_mask(
+            block_size, half_seq_len, device=padding_mask.device, padding_mask=padding_mask
+        )
+        self._entry = (
+            _PaddedBlockMaskEntry(padding_mask, version, block_size, half_seq_len, block_mask)
+            if version is not None
+            else None
+        )
+        return block_mask
+
+
 class NemotronLabsDiffusionAttention(MegatronModule):
     """NemotronLabsDiffusionAttention for semi-block-diffusion (sbd_block_diff) training.
 
@@ -210,6 +254,7 @@ class NemotronLabsDiffusionAttention(MegatronModule):
         cp_comm_type: str = None,
         pg_collection: ProcessGroupCollection = None,
         rope_module: Ministral3RotaryEmbedding | None = None,
+        block_mask_cache: PaddedBlockMaskCache | None = None,
     ):
         super().__init__(config=config)
         self.config = config
@@ -277,6 +322,7 @@ class NemotronLabsDiffusionAttention(MegatronModule):
         # Build it only when the diffusion forward path is first used.
         self.mask = None
         self._mask_seq_length = None
+        self._block_mask_cache = block_mask_cache if block_mask_cache is not None else PaddedBlockMaskCache()
 
         import torch._dynamo.config as dcfg
 
@@ -368,8 +414,8 @@ class NemotronLabsDiffusionAttention(MegatronModule):
             query = query * scale.to(query.dtype).unsqueeze(1)
 
         if padding_mask is not None:
-            block_mask = compute_block_mask(
-                self.block_size, half_seq_len, device=query.device, padding_mask=padding_mask
+            block_mask = self._block_mask_cache.get(
+                block_size=self.block_size, half_seq_len=half_seq_len, padding_mask=padding_mask
             )
         else:
             if self.mask is None or self._mask_seq_length != half_seq_len:

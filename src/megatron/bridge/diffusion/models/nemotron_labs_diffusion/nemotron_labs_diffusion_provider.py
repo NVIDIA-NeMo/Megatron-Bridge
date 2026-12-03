@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from megatron.bridge.diffusion.models.common.nemotron_labs_diffusion_attention import (
     Ministral3RotaryEmbedding,
     NemotronLabsDiffusionAttention,
+    PaddedBlockMaskCache,
 )
 from megatron.bridge.models.gpt_provider import ModuleSpec
 from megatron.bridge.models.mistral.mistral_provider import MistralModelProvider
@@ -71,7 +72,7 @@ class NemotronLabsDiffusionModelProvider(MistralModelProvider):
         if hasattr(transformer_layer_spec, "submodules"):
             rope_module = Ministral3RotaryEmbedding.from_megatron_config(self)
             transformer_layer_spec.submodules.self_attention.submodules.core_attention = functools.partial(
-                NemotronLabsDiffusionAttention, rope_module=rope_module
+                NemotronLabsDiffusionAttention, rope_module=rope_module, block_mask_cache=PaddedBlockMaskCache()
             )
 
         original_spec = self.transformer_layer_spec
