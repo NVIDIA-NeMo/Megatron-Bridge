@@ -30,6 +30,7 @@ from megatron.core.utils import get_pg_rank, unwrap_model
 from megatron.bridge.models.conversion.gtp import _gather_gtp_weight
 from megatron.bridge.models.conversion.param_mapping import (
     ColumnParallelMapping,
+    FusedGatedExpertMapping,
     MambaInProjMapping,
     ReplicatedMapping,
     RowParallelMapping,
@@ -1599,6 +1600,17 @@ class MegatronPeftBridge:
             expert_idx,
             num_moe_experts,
         )
+        if (
+            isinstance(task.mapping, FusedGatedExpertMapping)
+            and linear_in_weight.ndim == linear_out_weight.ndim
+            and _expert_tp_size() > 1
+        ):
+            # The fused base holds the expert's gate rows, then its up rows, while B gathered over
+            # expert TP holds one [gate shard; up shard] block per rank. (A shared-outer adapter,
+            # one side 2D, builds its per-expert B at full width, already in gate/up order.)
+            current_linear_out_weight = torch.cat(
+                self._split_fused_fc1_linear_out_weight(current_linear_out_weight, is_expert=True), dim=0
+            )
 
         for hf_name, base_weight in list(converted_weights_dict.items()):
             converted_weights_dict[hf_name] = self._merge_single_adapter_weight(

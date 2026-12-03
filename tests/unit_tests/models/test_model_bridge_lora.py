@@ -36,6 +36,7 @@ from megatron.bridge.models.conversion.model_bridge import (
 from megatron.bridge.models.conversion.param_mapping import (
     AutoMapping,
     ColumnParallelMapping,
+    FusedGatedExpertMapping,
     MambaInProjMapping,
     MegatronParamMapping,
     RowParallelMapping,
@@ -2700,6 +2701,43 @@ def test_merge_grouped_export_adapter_weights_uses_global_expert_idx(monkeypatch
     )
 
     torch.testing.assert_close(updated["hf.experts.down_proj"], torch.tensor([[1.0]]))
+
+
+@pytest.mark.parametrize("expert_tp", [1, 2])
+def test_merge_grouped_export_adapter_weights_fused_gate_up_at_expert_tp(monkeypatch, expert_tp):
+    """A fused gate_up_proj expert is gate rows then up rows; B gathered over expert TP is not."""
+    bridge = DummyBridge()
+    task = WeightConversionTask(
+        param_name="decoder.layers.0.mlp.experts.linear_fc1.to_wrap.weight1",
+        global_param_name="decoder.layers.0.mlp.experts.linear_fc1.to_wrap.weight1",
+        mapping=FusedGatedExpertMapping(
+            megatron_param="decoder.layers.0.mlp.experts.linear_fc1.weight1",
+            hf_param="model.layers.0.mlp.experts.gate_up_proj",
+        ),
+    )
+    converted = {"model.layers.0.mlp.experts.gate_up_proj": torch.zeros(4, 3)}
+    linear_in = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    gate = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    up = torch.tensor([[5.0, 6.0], [7.0, 8.0]])
+    # One [gate shard; up shard] block per expert-TP rank, as gathered.
+    linear_out = torch.cat([torch.cat(pair) for pair in zip(gate.chunk(expert_tp), up.chunk(expert_tp))])
+    adapter_weight = AdapterWeight(
+        global_base_prefix="decoder.layers.0.mlp.experts.linear_fc1",
+        adapter_key=None,
+        alpha=2,
+        dim=2,
+        linear_in_weight=MegatronWeightTuple("in", torch.stack([torch.zeros(2, 3), linear_in]), vp_stage=0),
+        linear_out_weight=MegatronWeightTuple("out", torch.stack([torch.zeros(4, 2), linear_out]), vp_stage=0),
+    )
+    _set_expert_tp(monkeypatch, expert_tp)
+    monkeypatch.setattr(
+        "megatron.bridge.models.conversion.peft_bridge.parallel_state.get_expert_model_parallel_world_size",
+        lambda: 1,
+    )
+
+    updated = bridge._merge_grouped_export_adapter_weights(task, converted, [adapter_weight], num_moe_experts=2)
+
+    torch.testing.assert_close(updated["model.layers.0.mlp.experts.gate_up_proj"], torch.cat([gate, up]) @ linear_in)
 
 
 def test_merge_grouped_export_adapter_weights_raises_for_canonical_adapters():
