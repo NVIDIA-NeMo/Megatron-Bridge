@@ -21,9 +21,12 @@ import pytest
 from megatron.bridge.perf_recipes.deepseek import (
     deepseek_v3_pretrain_4gpu_vrnvl72_fp8mx_proxy_config,
     deepseek_v3_pretrain_4gpu_vrnvl72_nvfp4_proxy_config,
+    deepseek_v3_pretrain_64gpu_gb300_fp8mx_mfsdpv2_config,
     deepseek_v3_pretrain_256gpu_vrnvl72_nvfp4_config,
 )
 from megatron.bridge.perf_recipes.nemotronh import (
+    nemotron_3_nano_pretrain_8gpu_vrnvl72_bf16_config,
+    nemotron_3_nano_pretrain_8gpu_vrnvl72_fp8mx_config,
     nemotron_3_super_pretrain_64gpu_gb200_fp8mx_config,
     nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config,
     nemotron_3_super_pretrain_64gpu_gb300_fp8mx_config,
@@ -142,6 +145,14 @@ def test_deepseek_v3_4gpu_vrnvl72_proxies_use_full_iteration_stack(recipe: Calla
     ) == (1, 1, None, 4)
 
 
+def test_deepseek_v3_64gpu_gb300_fp8mx_mfsdpv2_uses_full_iteration_stack() -> None:
+    cfg = deepseek_v3_pretrain_64gpu_gb300_fp8mx_mfsdpv2_config()
+
+    _assert_full_iteration_hybridep(cfg)
+    assert cfg.ddp.megatron_fsdp_version == 2
+    assert cfg.model.moe_flex_dispatcher_backend == "ncclep"
+
+
 @pytest.mark.parametrize(
     ("recipe", "expected_tp", "expected_ep"),
     [
@@ -217,3 +228,35 @@ def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
         cfg.model.virtual_pipeline_model_parallel_size,
         cfg.model.expert_model_parallel_size,
     ) == (expected_tp, 1, None, expected_ep)
+
+
+@pytest.mark.parametrize(
+    ("recipe", "combine_sms"),
+    [
+        (nemotron_3_nano_pretrain_8gpu_vrnvl72_bf16_config, None),
+        (nemotron_3_nano_pretrain_8gpu_vrnvl72_fp8mx_config, 128),
+    ],
+)
+def test_nemotron_3_nano_vrnvl72_uses_ncclep_full_iteration_stack(
+    recipe: Callable[[], ConfigContainer], combine_sms: int | None
+) -> None:
+    cfg = recipe()
+
+    assert cfg.model.moe_token_dispatcher_type == "flex"
+    assert cfg.model.moe_flex_dispatcher_backend == "ncclep"
+    assert cfg.model.moe_use_grouped_tensor is True
+    assert cfg.model.cuda_graph_impl == "full_iteration"
+    assert cfg.model.cuda_graph_modules == []
+    assert cfg.model.use_te_rng_tracker is True
+    assert cfg.rng.te_rng_tracker is True
+    assert cfg.model.moe_paged_stash is False
+    assert cfg.model.moe_expert_rank_capacity_factor == 1.2
+    assert cfg.model.moe_flex_dispatcher_num_sms == 64
+    assert cfg.model.moe_router_fusion is True
+    assert cfg.model.use_transformer_engine_op_fuser is True
+    assert cfg.dataset.create_attention_mask is False
+
+    assert cfg.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
+    assert cfg.env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] == 0
+    assert "graph_capture_record_stream_reuse:True" in cfg.env_vars["PYTORCH_CUDA_ALLOC_CONF"]
+    assert cfg.env_vars.get("NCCL_EP_COMBINE_SMS") == combine_sms
