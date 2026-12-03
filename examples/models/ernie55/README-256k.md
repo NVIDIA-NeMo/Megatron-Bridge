@@ -2,6 +2,8 @@
 
 This experiment trains the public ERNIE-5.5-Flash-Base checkpoint with both its main LM head and MTP head. It compares natural MoK routing with the same routing under MoonEP expert replication. Use one 64-GPU NVLink domain (16 nodes × 4 GB300s). TP1, PP1 and CP16 give four dense data replicas. EP64 spans all ranks. Each replica sees one packed 262,144-position row per microbatch and accumulates eight microbatches. An optimizer update therefore contains 32 rows. The recipe runs eagerly with full uniform recomputation, two hybrid symbols per group, BF16 weights and expert math, FP32 router scores, and a CUDA token-chunked head (4,096 rows) on both outputs.
 
+For the 256K comparison between the previous MoK + MoonEP performance recipe and the experimental cuTeMoK, attention and dense-gradient optimizations, use the [paired YAMLs and launch commands](#256k-cp16-before-and-after-yamls).
+
 **Accuracy status.** The native throughput recipe exceeds the original Swift head error limits on eight equal documents. Reference arithmetic passes both heads on the first microbatch for all three packings. On eight equal documents, using the original BF16 weight-gradient accumulation also passes the sampled shared LM/MTP weight update. When each trainer performs its own updates, the embedding and last shared-expert FC2 updates and the subsequent predictions still exceed the fixed thresholds. Independent Swift restarts also exceed the post-update head thresholds. [Throughput by packing](#packing-zigzag-and-moonep) · [Optimizer and post-update checks](OPTIMIZER-PARITY.md#capture-both-heads-after-the-first-nonzero-weight-update)
 
 On the first microbatch after that nonzero update, five original Swift runs had a median MTP raw-logit distance of 3.061%. Four independent runs of the same Bridge recipe had a median of 7.165%. Across the twenty Swift–Bridge pairs the median was 6.191%. The main-head medians were 1.570%, 1.640% and 1.634%, respectively. These comparisons use symmetric relative L2 and count each run once per pair. [All 36 comparisons, per-token loss and reproduction](benchmarks/post-update-repeats.md)
@@ -145,6 +147,68 @@ run_arm moon true
 ```
 
 The `false` and `true` arms use identical MoK macrobatches (16,384), expert routes, shapes, full recomputation and optimizer settings. The second arm enables expert replication. MTP is enabled by the model configuration and has loss scale 0.1. Confirm both `ERNIE55_CUDA_HEAD dispatch=main` and `dispatch=mtp` appear. Optional W&B logging uses `logger.wandb_project` and `logger.wandb_exp_name` overrides passed to `run_arm`, with local credentials. Give each arm a distinct name. Disable experiment logging hooks that add profiling to timing runs.
+
+### 256K CP16 before and after YAMLs
+
+Both runs use 64 GB300s in one NVLink domain, BF16, TP1/PP1, CP16/EP64, four dense data replicas, microbatch 1 and global batch 32 (GA8). The default fixture is one 262,144-token document. Both use natural routing, packed zigzag CP for attention and the D indexer, full uniform recomputation in groups of two, and the chunked CUDA main and MTP heads.
+
+| Configuration | Expert backend | D attention | Dense gradients |
+| --- | --- | --- | --- |
+| [before.yaml](256k-cp16/before.yaml) | Standalone MoK + MoonEP | Select top-k again during recompute, synchronous latent KV gather | Original dense-gradient path with compact Muon layout |
+| [after.yaml](256k-cp16/after.yaml) | cuTeMoK + MoonEP | Reuse the same layer's top-k during recompute and overlap latent KV all-gather | Accumulate on the existing Muon/Adam owners and coalesce small Reduce calls to each owner over a window of 64 ready buckets |
+
+The historical single-document baseline measured **3,760 physical tokens/s/GPU**. Both YAMLs have passed Bridge configuration dry-runs with the experimental MCore revision below. End-to-end throughput, peak memory and numerical agreement for the combined 256K candidate have yet to be measured. [Historical run](https://wandb.ai/megatron-core-moe-dev/ernie55-perf/runs/wzsc7c2x) · [Throughput by packing](#packing-zigzag-and-moonep)
+
+**1. Get both checkouts.** Use the Linux SM103 training dependencies in [step 1](#1-check-out-the-source-and-prepare-the-training-environment). The following commands use fresh shared directories. Keep this Bridge checkout for both runs. The companion MCore fork includes the BF16 cuTeMoK replica adapter and both dense-gradient options. [Pinned MCore source](https://github.com/jingqiny-99/Megatron-LM/tree/0a235b2198cef668ff353558c4551321bce7f61f)
+
+```bash
+export WORK="$PWD"
+export BRIDGE="$WORK/Bridge-256k-pair" MCORE="$WORK/MCore-256k-pair"
+git clone --no-checkout https://github.com/NVIDIA-NeMo/Megatron-Bridge.git "$BRIDGE"
+git -C "$BRIDGE" fetch origin refs/pull/7000/head
+git -C "$BRIDGE" checkout --detach FETCH_HEAD
+git clone --single-branch --branch codex/ernie55-small-owner-reduces \
+  https://github.com/jingqiny-99/Megatron-LM.git "$MCORE"
+git -C "$MCORE" checkout --detach 0a235b2198cef668ff353558c4551321bce7f61f
+export EX="$BRIDGE/examples/models/ernie55" PAIR="$BRIDGE/examples/models/ernie55/256k-cp16"
+export PYTHONPATH="$MCORE:$BRIDGE/src:${PYTHONPATH:-}"
+```
+
+**2. Prepare the workers and input.** Build the pinned standalone MoK wheel for the baseline and the CUDA head for both runs. Install the [cuDNN frontend wheel](#compare-cutemok-and-standalone-mok-at-1m) from that section's installation block and export its `PYTHONPATH` on every node. The tested cuDNN frontend is `1.34.0.dev86552867` with CUTLASS DSL `4.8.1` on CUDA 13 / Python 3.12 / aarch64. Use the same environment for both arms.
+
+```bash
+export UV_PROJECT_ENVIRONMENT=$(python -c 'import sys; print(sys.prefix)')
+MOK_ARCH=SM103 MOK_REVISION=b436379403215c61679c2d164dcbe8ac891b5e0f \
+  bash "$EX/install_mok_workspace.sh" "$WORK/mok-256k-wheels"
+export ERNIE55_CUDA_HEAD_LIBRARY="$WORK/libernie55_multimax_sm103.so"
+python "$BRIDGE/src/megatron/bridge/models/ernie/modeling_ernie55/cuda_head.py" \
+  --arch sm_103 --output "$ERNIE55_CUDA_HEAD_LIBRARY"
+python -c 'from cudnn.moe_ep import cutemok; from mok import functional; print(cutemok.__file__, functional.__file__)'
+```
+
+Use [step 2](#2-download-and-convert-the-weights) to set `ERNIE55_HF_PATH` and `CKPT`, and [step 3](#3-prepare-one-fixed-packed-row) to create `$DATA/single.jsonl`. Both arms read the same converted checkpoint and the same tokenized input with its original labels. Set `WANDB_PROJECT` and, if needed, `WANDB_ENTITY` to your W&B destination. For a run without W&B, append `logger.wandb_project=null` to the training command.
+
+**3. Check the configuration, then launch each arm.** Run the [YAML launcher](256k-cp16/run_256k.py) once per config in dry-run mode. It resolves the 64-rank topology in a single process. For training, export the same paths and dependencies on all workers. Launch the loop on each of the 16 nodes with the node's own `NODE_RANK` and a shared `MASTER_ADDR`. Use a fresh log directory for each comparison.
+
+```bash
+export INPUT="$DATA/single.jsonl" LOGS="$WORK/ernie-256k-pair-logs"
+export NVTE_MOE_OVERLAP=0 NVTE_ENABLE_CUTEDSL_BACKEND=0
+mkdir -p "$LOGS"
+for arm in before after; do
+  WORLD_SIZE=64 RANK=0 LOCAL_RANK=0 python "$PAIR/run_256k.py" "$PAIR/$arm.yaml" --dry-run \
+    "logger.save_config_filepath=$LOGS/$arm.resolved.yaml"
+done
+
+# Run on each worker node, NODE_RANK=0..15.
+set -eo pipefail
+for arm in before after; do
+  python -m torch.distributed.run --nnodes=16 --nproc-per-node=4 \
+    --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="${MASTER_PORT:-29500}" \
+    "$PAIR/run_256k.py" "$PAIR/$arm.yaml" 2>&1 | tee "$LOGS/$arm-node$NODE_RANK.log"
+done
+```
+
+After all nodes finish, run `python "$EX/benchmark_256k.py" summarize "$LOGS"/before-node*.log` and repeat with `after-node*.log`. This compares updates 4–12 and the maximum allocator watermark over all 64 ranks. To compare eight equal documents or twelve unequal documents, set `INPUT` to the corresponding `uniform.jsonl` or `skew.jsonl` and pass `model.thd_max_packed_sequences=8` or `=12` to both arms. For a third run isolating attention and expert-backend changes, use the after YAML with `ddp.shard_dense_gradients_to_optimizer_owners=false ddp.dense_owner_reduce_coalesce_window=0` and a separate log directory.
 
 #### Variable packed lengths with a fixed MoK workspace
 
