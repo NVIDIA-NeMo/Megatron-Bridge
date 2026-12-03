@@ -544,15 +544,21 @@ class MegatronPeftBridge:
         linear_out_weight: torch.Tensor,
         *,
         is_expert: bool,
+        expert_tp_gathered: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Split fused FC1 LoRA linear_out into gate/up with TP-aware ordering.
 
         ``linear_out_weight`` is gathered across the tensor-parallel group of its layer (the
         expert-TP group for routed experts), so it holds one ``[gate shard; up shard]`` block per
-        rank, as a gated linear_fc1 is sharded.
+        rank, as a gated linear_fc1 is sharded. A shared-outer expert adapter's per-expert B is
+        built at full width on every expert-TP rank instead, so it is already ``[gate; up]``; pass
+        ``expert_tp_gathered=False`` for it.
         """
 
-        tp_size = _expert_tp_size() if is_expert else parallel_state.get_tensor_model_parallel_world_size()
+        if is_expert:
+            tp_size = _expert_tp_size() if expert_tp_gathered else 1
+        else:
+            tp_size = parallel_state.get_tensor_model_parallel_world_size()
         if tp_size <= 1:
             return torch.chunk(linear_out_weight, 2, dim=0)
 
@@ -1232,8 +1238,9 @@ class MegatronPeftBridge:
 
                 per_base = None
                 if side_suffix == ".linear_out.weight" and adapter_task.adapter_key is None:
+                    # The per-expert B is built at full width on every expert-TP rank.
                     per_base = self._get_fused_adapter_linear_out_slices(
-                        megatron_model, base_hf_weight_names, current, is_expert=is_expert
+                        megatron_model, base_hf_weight_names, current, is_expert=is_expert, expert_tp_gathered=False
                     )
                 if per_base is None:
                     yield emit(side_hf_names[0], current)
@@ -1273,9 +1280,8 @@ class MegatronPeftBridge:
 
         Each adapter task is either FC1 (gate_up → ``base_layer``) or FC2 (down →
         bare), distinguished by the HF base weight names it resolves to. A fused FC1
-        ``linear_out`` carries gate+up on its output dim, matching vLLM's
-        ``2*moe_intermediate`` w13 fused stack; with expert TP > 1 its rows come gathered
-        rank by rank and are put back in ``[gate; up]`` order.
+        ``linear_out`` carries gate+up on its output dim already, matching vLLM's
+        ``2*moe_intermediate`` w13 fused stack, so no gate/up re-split is needed.
         """
         in_name, out_name = source_names if source_names is not None else (None, None)
 
@@ -1331,11 +1337,6 @@ class MegatronPeftBridge:
                 ],
                 dim=0,
             )
-        if is_gate_up and _expert_tp_size() > 1:
-            # vLLM's w13 stack is [gate; up]; expert-TP gathering interleaves them by rank.
-            linear_out_all = torch.stack(
-                [torch.cat(self._split_fused_fc1_linear_out_weight(b, is_expert=True), dim=0) for b in linear_out_all]
-            )
         lora_b_3d = linear_out_all.permute(1, 2, 0).contiguous()
         if cpu:
             lora_b_3d = lora_b_3d.cpu()
@@ -1350,12 +1351,15 @@ class MegatronPeftBridge:
         base_hf_weight_names: List[str],
         linear_out_tensor: torch.Tensor,
         is_expert: bool = False,
+        expert_tp_gathered: bool = True,
     ) -> Optional[Dict[str, torch.Tensor]]:
         """Return per-base-name linear_out slices for fused adapters, else None.
 
         This supports fused QKV adapters (split into q/k/v) and fused FC1 adapters
         (split into gate/up along dim=0). The returned dict is keyed by the HF
         base weight name (e.g. `...q_proj.weight` or `...gate_proj.weight`).
+        ``expert_tp_gathered`` is False for a shared-outer expert adapter's B, which
+        is not split over expert TP (see :meth:`_split_fused_fc1_linear_out_weight`).
         """
 
         if self._is_fused_qkv(base_hf_weight_names):
@@ -1380,6 +1384,7 @@ class MegatronPeftBridge:
 
         if (
             is_expert
+            and expert_tp_gathered
             and len(base_hf_weight_names) == 1
             and _FUSED_EXPERT_GATE_UP.search(base_hf_weight_names[0])
             and linear_out_tensor.ndim == 2
@@ -1395,6 +1400,7 @@ class MegatronPeftBridge:
             gate_weight, up_weight = self._split_fused_fc1_linear_out_weight(
                 linear_out_tensor,
                 is_expert=is_expert,
+                expert_tp_gathered=expert_tp_gathered,
             )
             per_base = {}
             for base_name in base_hf_weight_names:
@@ -1432,6 +1438,8 @@ class MegatronPeftBridge:
         num_moe_experts = megatron_model[0].config.num_moe_experts
         is_expert = is_expert_linear(adapter_weight.global_base_prefix)
         is_grouped_expert = is_expert and ".local_experts." not in adapter_weight.global_base_prefix
+        # A shared-outer adapter shares one side across experts; its per-expert B is not split over expert TP.
+        is_shared_outer = is_grouped_expert and linear_in_weight.ndim != linear_out_weight.ndim
         expert_linear_in_gathered = None
         expert_linear_out_gathered = None
         if is_grouped_expert:
@@ -1516,6 +1524,7 @@ class MegatronPeftBridge:
                     fc1_gate_weight, fc1_up_weight = self._split_fused_fc1_linear_out_weight(
                         current_linear_out_weight,
                         is_expert=is_expert,
+                        expert_tp_gathered=not is_shared_outer,
                     )
                 if self._is_fused_fc1_gate_proj(hf_name):
                     current_linear_out_weight = fc1_gate_weight
