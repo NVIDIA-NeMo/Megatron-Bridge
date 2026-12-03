@@ -518,6 +518,34 @@ class TestMaybeModifyLoadedHFWeight:
         result = bridge.maybe_modify_loaded_hf_weight(hf_param, sd)
         assert result is not None
 
+    def test_missing_k_norm_on_kv_shared_layer_loads_as_ones(self, bridge, mock_hf_config_dense):
+        bridge.hf_config = mock_hf_config_dense
+        q_norm = torch.randn(256)
+        sd = {"model.layers.61.self_attn.q_norm.weight": q_norm}
+
+        result = bridge.maybe_modify_loaded_hf_weight("model.layers.61.self_attn.k_norm.weight", sd)
+
+        torch.testing.assert_close(result, torch.ones_like(q_norm), rtol=0, atol=0)
+
+    def test_missing_k_norm_on_regular_layer_still_raises(self, bridge, mock_hf_config_dense):
+        bridge.hf_config = mock_hf_config_dense
+        sd = {"model.layers.0.self_attn.q_norm.weight": torch.randn(256)}
+
+        with pytest.raises(KeyError):
+            bridge.maybe_modify_loaded_hf_weight("model.layers.0.self_attn.k_norm.weight", sd)
+
+    def test_present_k_norm_on_kv_shared_layer_is_loaded(self, bridge, mock_hf_config_dense):
+        bridge.hf_config = mock_hf_config_dense
+        k_norm = torch.randn(256)
+        sd = {
+            "model.layers.61.self_attn.q_norm.weight": torch.randn(256),
+            "model.layers.61.self_attn.k_norm.weight": k_norm,
+        }
+
+        result = bridge.maybe_modify_loaded_hf_weight("model.layers.61.self_attn.k_norm.weight", sd)
+
+        torch.testing.assert_close(result, k_norm, rtol=0, atol=0)
+
     def test_router_weight_passthrough(self, bridge):
         sd = self._make_sd(hidden=8)
         hf_param = "model.layers.0.router.proj.weight"
@@ -722,6 +750,18 @@ class TestGemma4BridgeMappingRegistry:
 
         assert "per_layer_embedding.weight" in names
         assert "decoder.layers.*.mlp.router.weight" not in names
+
+    def test_dense_k_norm_mapping_tolerates_missing_hf_weight(self, bridge, mock_hf_config_dense):
+        bridge.hf_config = mock_hf_config_dense
+
+        k_norm_mappings = [
+            m
+            for m in bridge.mapping_registry().mappings
+            if str(getattr(m, "megatron_param", "")).endswith("self_attention.k_layernorm.weight")
+        ]
+
+        assert len(k_norm_mappings) == 1
+        assert k_norm_mappings[0].allow_hf_name_mismatch
 
     def test_selects_dense_registry_when_enable_moe_block_missing(self, bridge):
         bridge.hf_config = Mock(spec=[])
