@@ -422,22 +422,31 @@ _PACKED_EXPERT_PARAM_RE = re.compile(r"\.(" + "|".join(PACKED_EXPERT_PARAM_PREFI
 
 
 def _adapter_tasks_for_base(
-    adapter_tasks_by_base: Mapping[str, Any], global_base_prefix: str, local_param_name: str
+    adapter_tasks_by_base: Mapping[str, Any],
+    global_base_prefix: str,
+    models: MegatronModule | List[MegatronModule],
+    config: TransformerConfig,
 ) -> Any:
     """The adapter tasks of a base weight, or None.
 
     A sequential expert's base weight has a global name (``local_experts.<global index>``), while
     adapter names keep the local expert index (see :func:`_megatron_local_name_to_global`), so an
-    expert on another expert-parallel rank is looked up by the local index of its own parameter.
+    expert on another expert-parallel rank is looked up by its global index modulo the number of
+    experts per rank. The index comes from the global name because only the pipeline stage that
+    owns the layer has the local parameter name, and every stage has to find the same adapters:
+    stages that find one enter its pipeline broadcast, and alone they hang.
     """
     adapter_tasks = adapter_tasks_by_base.get(global_base_prefix)
-    if adapter_tasks is None and ".local_experts." in global_base_prefix:
-        local_match = re.search(r"\.local_experts\.(\d+)\.", local_param_name)
-        if local_match is not None:
-            local_prefix = re.sub(
-                r"\.local_experts\.\d+\.", f".local_experts.{local_match.group(1)}.", global_base_prefix, count=1
-            )
-            adapter_tasks = adapter_tasks_by_base.get(local_prefix)
+    if adapter_tasks is None and ".local_experts." in global_base_prefix and config.num_moe_experts:
+        ep_group = _get_ep_group(models)
+        num_experts_per_rank = config.num_moe_experts // (get_pg_size(ep_group) if ep_group is not None else 1)
+        local_prefix = re.sub(
+            r"\.local_experts\.(\d+)\.",
+            lambda match: f".local_experts.{int(match.group(1)) % num_experts_per_rank}.",
+            global_base_prefix,
+            count=1,
+        )
+        adapter_tasks = adapter_tasks_by_base.get(local_prefix)
     return adapter_tasks
 
 
@@ -2164,7 +2173,7 @@ class MegatronModelBridge(
             if merge_adapter_weights and "to_wrap.weight" in task.global_param_name:
                 task_global_base_prefix, _, _ = task.global_param_name.partition(".to_wrap.weight")
                 adapter_tasks = _adapter_tasks_for_base(
-                    adapter_tasks_by_base, task_global_base_prefix, task.param_name
+                    adapter_tasks_by_base, task_global_base_prefix, unwrapped_model_list, model_config
                 )
 
             # --- Grouped export path: accumulate per-expert weights, yield when complete ---

@@ -782,22 +782,21 @@ def test_stream_adapter_weights_sequential_expert_emits_every_ep_ranks_adapter(m
     )
 
 
-def test_adapter_tasks_for_base_finds_a_sequential_expert_by_its_local_index():
+@pytest.mark.parametrize("ep_size, found", [(2, True), (1, False)])
+def test_adapter_tasks_for_base_finds_a_sequential_expert_by_its_local_index(monkeypatch, ep_size, found):
     tasks = {"decoder.layers.0.mlp.experts.local_experts.1.linear_fc1": ["fc1 adapter"]}
-    find = model_bridge_module._adapter_tasks_for_base
+    monkeypatch.setattr(model_bridge_module, "_get_ep_group", lambda _models: "ep group")
+    monkeypatch.setattr(model_bridge_module, "get_pg_size", lambda _group: ep_size)
+    config = SimpleNamespace(num_moe_experts=4)
 
-    # Expert-parallel rank 1 of 2 with 2 experts each: its local expert 1 is global expert 3.
-    assert find(
-        tasks,
-        "decoder.layers.0.mlp.experts.local_experts.3.linear_fc1",
-        "decoder.layers.0.mlp.experts.local_experts.1.linear_fc1.to_wrap.weight",
-    ) == ["fc1 adapter"]
-    assert find(
-        tasks,
-        "decoder.layers.0.mlp.experts.local_experts.1.linear_fc1",
-        "decoder.layers.0.mlp.experts.local_experts.1.linear_fc1.to_wrap.weight",
-    ) == ["fc1 adapter"]
-    assert find(tasks, "decoder.layers.0.mlp.linear_fc1", "decoder.layers.0.mlp.linear_fc1.to_wrap.weight") is None
+    def find(prefix):
+        return model_bridge_module._adapter_tasks_for_base(tasks, prefix, [Mock()], config)
+
+    # With 2 experts per rank, global expert 3 is local expert 1 of expert-parallel rank 1. The index comes from
+    # the global name alone, the only one a pipeline stage that does not own the layer has.
+    assert find("decoder.layers.0.mlp.experts.local_experts.3.linear_fc1") == (["fc1 adapter"] if found else None)
+    assert find("decoder.layers.0.mlp.experts.local_experts.1.linear_fc1") == ["fc1 adapter"]
+    assert find("decoder.layers.0.mlp.linear_fc1") is None
 
 
 def test_merge_canonical_adapter_from_weights(monkeypatch):
