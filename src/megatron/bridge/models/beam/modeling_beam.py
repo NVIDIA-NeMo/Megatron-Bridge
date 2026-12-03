@@ -51,6 +51,7 @@ from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.moe import moe_utils
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -65,6 +66,8 @@ from megatron.core.utils import divide, get_tensor_model_parallel_group_if_none
 
 if TYPE_CHECKING:
     from megatron.bridge.models.beam.beam_config import BeamTransformerConfig
+
+from megatron.bridge.models.common.nvfp4_grouped_linear import nvfp4_grouped_mlp_submodules
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +108,61 @@ BEAM_FEATURE_FIELDS = (
     "depth_scaled_residual",
     "ssmax",
     "moe_router_fp32_params",
+    "expert_weight_format",
 )
+
+EXPERT_WEIGHT_FORMATS = ("bf16", "nvfp4")
+
+
+def validate_expert_weight_format(config) -> None:
+    """Reject configurations the packed NVFP4 expert storage does not implement.
+
+    The packed experts replace Transformer Engine's grouped linears inside ``TEGroupedMLP``: they run bf16 grouped
+    GEMMs on dequantized operands (no TE recipe, no grouped tensor, no op fuser), keep no bias and no virtual expert
+    slots, and shard across expert parallelism only.
+    """
+    expert_weight_format = getattr(config, "expert_weight_format", "bf16")
+    if expert_weight_format not in EXPERT_WEIGHT_FORMATS:
+        raise ValueError(f"expert_weight_format must be one of {EXPERT_WEIGHT_FORMATS}, got {expert_weight_format!r}.")
+    if expert_weight_format != "nvfp4":
+        return
+    if not config.num_moe_experts:
+        raise ValueError("expert_weight_format='nvfp4' needs routed experts (num_moe_experts).")
+    if not config.moe_grouped_gemm:
+        raise ValueError(
+            "expert_weight_format='nvfp4' requires moe_grouped_gemm=True (the packed experts replace TEGroupedMLP's linears)."
+        )
+    if (config.expert_tensor_parallel_size or 1) != 1:
+        raise ValueError("expert_weight_format='nvfp4' requires expert_tensor_parallel_size=1 in this version.")
+    if config.fp8 or config.fp4:
+        raise ValueError(
+            "expert_weight_format='nvfp4' runs bf16 grouped GEMMs on dequantized experts; disable the fp8/fp4 recipe."
+        )
+    if config.moe_use_grouped_tensor:
+        raise ValueError("expert_weight_format='nvfp4' does not support moe_use_grouped_tensor=True.")
+    if config.use_transformer_engine_op_fuser:
+        raise ValueError("expert_weight_format='nvfp4' does not support use_transformer_engine_op_fuser=True.")
+    if config.add_bias_linear:
+        raise ValueError("expert_weight_format='nvfp4' experts carry no bias (add_bias_linear must be False).")
+    if getattr(config, "moe_virtual_expert_load_balance", False):
+        raise ValueError("expert_weight_format='nvfp4' does not support moe_virtual_expert_load_balance.")
+    if getattr(config, "moe_paged_stash", False):
+        raise ValueError("expert_weight_format='nvfp4' does not support moe_paged_stash.")
+    if getattr(config, "moe_latent_size", None) is not None:
+        raise ValueError("expert_weight_format='nvfp4' does not support moe_latent_size.")
+    if getattr(config, "moe_single_grouped_weight", False):
+        raise ValueError("expert_weight_format='nvfp4' does not support moe_single_grouped_weight.")
+    if getattr(config, "moe_mlp_glu_interleave_size", None) is not None:
+        # The importer stores all gate rows before all up rows; Megatron-Core would reorder an interleaved
+        # fc1 output, which the packed codes, block scales and per-row scales do not follow.
+        raise ValueError("expert_weight_format='nvfp4' does not support moe_mlp_glu_interleave_size.")
+    offload_modules = getattr(config, "offload_modules", None) or ()
+    if getattr(config, "fine_grained_activation_offloading", False) and (
+        "expert_fc1" in offload_modules or "fused_group_mlp" in offload_modules
+    ):
+        raise ValueError("expert_weight_format='nvfp4' does not support offloading the expert fc1 input.")
+    if config.hidden_size % 16 or (config.moe_ffn_hidden_size or 0) % 16:
+        raise ValueError("expert_weight_format='nvfp4' needs hidden_size and moe_ffn_hidden_size divisible by 16.")
 
 
 def validate_beam_config(config) -> None:
@@ -122,6 +179,8 @@ def validate_beam_config(config) -> None:
             "moe_router_fp32_params requires moe_router_dtype='fp32': fp32 router parameters "
             "are only meaningful when the routing GEMM itself runs in fp32."
         )
+
+    validate_expert_weight_format(config)
 
     if config.ssmax:
         if not config.no_rope_freq:
@@ -722,17 +781,34 @@ def _beam_attention_spec(attention: ModuleSpec) -> ModuleSpec:
     )
 
 
-def _beam_moe_spec(mlp):
-    """Swap ``BeamTopKRouter`` into Megatron-Core's MoE spec."""
+def _nvfp4_experts_spec(experts):
+    """Rewrite a ``TEGroupedMLP`` experts builder so its linears read packed NVFP4 weights."""
+    if not (isinstance(experts, functools.partial) and experts.func is TEGroupedMLP):
+        raise TypeError(
+            f"expert_weight_format='nvfp4' expects TEGroupedMLP experts (moe_grouped_gemm=True), got {experts!r}."
+        )
+    grouped_submodules = experts.keywords["submodules"]
+    return functools.partial(
+        experts.func,
+        *experts.args,
+        **{**experts.keywords, "submodules": nvfp4_grouped_mlp_submodules(grouped_submodules)},
+    )
+
+
+def _beam_moe_spec(mlp, expert_weight_format: str = "bf16"):
+    """Swap ``BeamTopKRouter`` (and, for packed experts, the NVFP4 expert linears) into Megatron-Core's MoE spec."""
     if not (isinstance(mlp, functools.partial) and isinstance(mlp.func, type) and issubclass(mlp.func, MoELayer)):
         raise TypeError(f"Beam expects an MoELayer in the MoE layer spec, got {mlp!r}.")
     moe_submodules = mlp.keywords["submodules"]
     if moe_submodules.router is not TopKRouter:
         raise TypeError(f"Beam expects TopKRouter in the MoE spec, got {moe_submodules.router!r}.")
+    replacements = {"router": BeamTopKRouter}
+    if expert_weight_format == "nvfp4":
+        replacements["experts"] = _nvfp4_experts_spec(moe_submodules.experts)
     return functools.partial(
         mlp.func,
         *mlp.args,
-        **{**mlp.keywords, "submodules": dataclasses.replace(moe_submodules, router=BeamTopKRouter)},
+        **{**mlp.keywords, "submodules": dataclasses.replace(moe_submodules, **replacements)},
     )
 
 
@@ -788,7 +864,7 @@ def beam_hybrid_stack_spec(config) -> ModuleSpec:
             module=BeamMoETransformerLayer,
             submodules=BeamTransformerLayerSubmodules(
                 pre_mlp_layernorm=moe.pre_mlp_layernorm,
-                mlp=_beam_moe_spec(moe.mlp),
+                mlp=_beam_moe_spec(moe.mlp, getattr(transformer_config, "expert_weight_format", "bf16")),
                 mlp_bda=moe.mlp_bda,
                 post_mlp_layernorm=TENorm,
             ),
