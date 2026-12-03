@@ -269,6 +269,62 @@ class Gemma4VLModel(MegatronModule):
             )
         return inputs_embeds.masked_scatter(mask, features.to(inputs_embeds.device, inputs_embeds.dtype))
 
+    def _embed_inputs(
+        self,
+        input_ids: torch.LongTensor | None,
+        *,
+        inputs_embeds: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_position_ids: torch.LongTensor | None = None,
+        input_features: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.LongTensor | None]:
+        """Return ``[S, B, H]`` input embeddings with image/audio features scattered in.
+
+        Also returns the token ids used for the text lookup, in which modality placeholders are the pad id.
+        """
+        lm_input_ids = input_ids
+        if input_ids is not None:
+            multimodal_mask = input_ids == self.config.image_token_id
+            audio_token_id = getattr(self.config, "audio_token_id", None)
+            if audio_token_id is not None:
+                multimodal_mask = torch.logical_or(
+                    multimodal_mask,
+                    input_ids == audio_token_id,
+                )
+            if multimodal_mask.any():
+                lm_input_ids = input_ids.clone()
+                lm_input_ids[multimodal_mask] = self.config.text_config.pad_token_id
+
+        if inputs_embeds is None:
+            inputs_embeds = self.language_model.embedding(input_ids=lm_input_ids, position_ids=None)
+            inputs_embeds = inputs_embeds.transpose(1, 0).contiguous()  # [B, S, H]
+            if getattr(self.language_model.config, "scale_embeddings_by_hidden_size", False):
+                inputs_embeds = inputs_embeds * (self.language_model.config.hidden_size**0.5)
+
+        # Vision: scatter image features at image_token_id positions
+        if pixel_values is not None:
+            image_features = self.get_image_features(pixel_values, image_position_ids=image_position_ids)
+            inputs_embeds = self._scatter_modality_features(
+                inputs_embeds,
+                input_ids,
+                image_features,
+                self.config.image_token_id,
+                "image",
+            )
+
+        # Audio: scatter audio features at audio_token_id positions
+        if input_features is not None and hasattr(self, "audio_tower"):
+            audio_features = self.get_audio_features(input_features)
+            inputs_embeds = self._scatter_modality_features(
+                inputs_embeds,
+                input_ids,
+                audio_features,
+                self.config.audio_token_id,
+                "audio",
+            )
+
+        return inputs_embeds.transpose(1, 0).contiguous(), lm_input_ids  # [S, B, H]
+
     def forward(
         self,
         input_ids: torch.LongTensor = None,
@@ -288,47 +344,13 @@ class Gemma4VLModel(MegatronModule):
         """Forward pass combining HF vision/audio encoders with Megatron language model."""
         lm_input_ids = input_ids
         if self.pre_process:
-            if input_ids is not None:
-                multimodal_mask = input_ids == self.config.image_token_id
-                audio_token_id = getattr(self.config, "audio_token_id", None)
-                if audio_token_id is not None:
-                    multimodal_mask = torch.logical_or(
-                        multimodal_mask,
-                        input_ids == audio_token_id,
-                    )
-                if multimodal_mask.any():
-                    lm_input_ids = input_ids.clone()
-                    lm_input_ids[multimodal_mask] = self.config.text_config.pad_token_id
-
-            if inputs_embeds is None:
-                inputs_embeds = self.language_model.embedding(input_ids=lm_input_ids, position_ids=None)
-                inputs_embeds = inputs_embeds.transpose(1, 0).contiguous()  # [B, S, H]
-                if getattr(self.language_model.config, "scale_embeddings_by_hidden_size", False):
-                    inputs_embeds = inputs_embeds * (self.language_model.config.hidden_size**0.5)
-
-            # Vision: scatter image features at image_token_id positions
-            if pixel_values is not None:
-                image_features = self.get_image_features(pixel_values, image_position_ids=image_position_ids)
-                inputs_embeds = self._scatter_modality_features(
-                    inputs_embeds,
-                    input_ids,
-                    image_features,
-                    self.config.image_token_id,
-                    "image",
-                )
-
-            # Audio: scatter audio features at audio_token_id positions
-            if input_features is not None and hasattr(self, "audio_tower"):
-                audio_features = self.get_audio_features(input_features)
-                inputs_embeds = self._scatter_modality_features(
-                    inputs_embeds,
-                    input_ids,
-                    audio_features,
-                    self.config.audio_token_id,
-                    "audio",
-                )
-
-            inputs_embeds = inputs_embeds.transpose(1, 0).contiguous()  # [S, B, H]
+            inputs_embeds, lm_input_ids = self._embed_inputs(
+                input_ids,
+                inputs_embeds=inputs_embeds,
+                pixel_values=pixel_values,
+                image_position_ids=image_position_ids,
+                input_features=input_features,
+            )
 
         attention_mask = (
             self._compute_attention_mask(input_ids, mm_token_type_ids=mm_token_type_ids)

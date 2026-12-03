@@ -1961,6 +1961,8 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
             config.window_size = None
             if self._image_bidirectional_attention:
                 attn_mask_type = AttnMaskType.arbitrary
+        self._is_local_layer = is_local
+        self._te_applies_window = config.window_size is not None
 
         super().__init__(
             config=config,
@@ -1980,7 +1982,17 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
         attn_mask_type: AttnMaskType,
         **kwargs,
     ) -> Tensor:
-        """Honor the image mask in sliding layers while keeping global layers causal."""
+        """Honor the image mask in sliding layers while keeping global layers causal.
+
+        A ``[B, 2, Sq, Sk]`` mask holds one complete mask per layer type (channel 0 for sliding-window layers,
+        channel 1 for full-attention layers). It is applied as given: no causal or window term is added.
+        """
+        if attention_mask is not None and attention_mask.dim() == 4 and attention_mask.size(1) == 2:
+            if self._te_applies_window:
+                raise ValueError("A per-layer-type mask needs a layer built without a TE sliding window")
+            channel = 0 if self._is_local_layer else 1
+            mask = attention_mask[:, channel : channel + 1]
+            return super().forward(query, key, value, mask, AttnMaskType.arbitrary, **kwargs)
         if self._image_bidirectional_attention:
             # TE ignores explicit masks in causal mode. Global Gemma 4 attention
             # remains causal, including image tokens, as in the HF implementation.
