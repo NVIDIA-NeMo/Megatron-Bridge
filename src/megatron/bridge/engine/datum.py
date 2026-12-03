@@ -49,29 +49,30 @@ class Datum:
 
     ``input_ids[i]`` is the model input at position ``i`` and ``target_ids[i]`` the token it must predict
     (the sequence shifted by one; never shift across a packed boundary). ``loss_mask`` is a binary 0/1
-    selection of the positions that enter the primary objective.
+    selection of the positions that enter the primary objective. ``T`` is this Datum's token count.
 
     Attributes:
-        input_ids: strict. ``[L]`` int64 model inputs.
-        target_ids: strict. ``[L]`` int64 targets aligned with ``input_ids``.
-        loss_mask: strict. ``[L]`` float32 binary selection of the primary-objective positions; also the
+        input_ids: strict. ``[T]`` int64 model inputs.
+        target_ids: strict. ``[T]`` int64 targets aligned with ``input_ids``.
+        loss_mask: strict. ``[T]`` float32 binary selection of the primary-objective positions; also the
             token count used for normalization.
-        advantages: strict when present. ``[L]`` float32 per-target advantage, read by ``ppo_clip`` and
+        advantages: strict when present. ``[T]`` float32 per-target advantage, read by ``ppo_clip`` and
             ``importance_sampling``. Optional; set for every Datum of a call or for none.
-        old_logprobs: strict when present. ``[L]`` float32 target logprobs under the policy that
+        old_logprobs: strict when present. ``[T]`` float32 target logprobs under the policy that
             produced the samples (the ratio denominator). Optional, all-or-none.
-        reference_logprobs: strict when present. ``[L]`` float32 target logprobs under a reference model
+        reference_logprobs: strict when present. ``[T]`` float32 target logprobs under a reference model
             (KL penalty). Optional, all-or-none.
-        rollout_logprobs: strict when present. ``[L]`` float32 target logprobs recorded by the generation
+        rollout_logprobs: strict when present. ``[T]`` float32 target logprobs recorded by the generation
             backend (truncated importance sampling). Optional, all-or-none.
-        routed_experts: strict when present. ``[L, num_moe_layers, topk]`` integer expert ids the
+        routed_experts: strict when present. ``[T, num_moe_layers, topk]`` integer expert ids the
             generation backend routed each input position to, MoE layers in model order (rollout routing
             replay); any integer dtype, every entry a valid id (no sentinel: a Datum has no padding).
             Optional, all-or-none; the engine replays it when the recipe has ``router_replay`` set and
             rejects it otherwise.
-        loss_inputs: loose values, strict transport. Custom token-aligned ``[L]`` tensors for the loss
-            (for example ``returns`` and ``old_values`` for ``value_loss``); every Datum in a call carries
-            the same keys. The engine only packs, pads with 0 and CP-slices them, keeping the dtype.
+        loss_inputs: loose values, strict transport. Custom token-aligned ``[T, ...]`` tensors for the
+            loss (for example ``returns`` and ``old_values`` for ``value_loss``, or ``[T, K]`` token ids a
+            logits loss scores); every Datum in a call carries the same keys with the same trailing dims.
+            The engine only packs, pads with 0 and CP-slices them, keeping the dtype.
         sample_inputs: loose. Custom per-sample values passed through untouched (never sliced); the
             default pipeline collects them per microbatch in ``PreparedMicrobatch.sample_inputs``.
     """
@@ -99,32 +100,36 @@ class Datum:
 class PreparedMicrobatch:
     """Execution input for one microbatch, CP-partitioned, on the executing rank's device.
 
-    Every token-aligned tensor has the same shape: ``[1, T_local]`` for the packed (THD) layout and
-    ``[B, S_local]`` for the padded layout. ``check_microbatches`` enforces the strict attributes for
-    default and custom pipelines alike.
+    Every token-aligned tensor has the same token shape ``[B, T_local]``: ``B`` rows (1 for the packed
+    THD layout, where one row holds several Datums end to end) and ``T_local`` tokens per row, this
+    rank's share of the row after the CP split. ``routed_experts`` and ``loss_inputs`` carry trailing
+    dims after it. All tensors are on CUDA and contiguous. ``check_microbatches`` enforces the strict
+    attributes for default and custom pipelines alike.
 
     Attributes:
-        input_ids: strict. int64 CUDA model inputs, valid vocabulary ids.
-        target_ids: strict. int64 targets aligned with ``input_ids`` (fed as ``labels``).
-        position_ids: strict. int64 positions; the default pipeline uses ``0..L-1`` per sequence.
-        loss_mask: strict. float32 binary primary-objective selection; with ``padding_mask`` it forms
-            ``active_mask``, which every predefined loss and the token count use.
-        padding_mask: strict. bool, True at artificial padding; passed to the model and excluded
-            from every objective.
+        input_ids: strict. ``[B, T_local]`` int64 model inputs, valid vocabulary ids.
+        target_ids: strict. ``[B, T_local]`` int64 targets aligned with ``input_ids`` (fed as ``labels``).
+        position_ids: strict. ``[B, T_local]`` int64 positions; the default pipeline uses ``0..T-1``
+            per sequence of ``T`` tokens.
+        loss_mask: strict. ``[B, T_local]`` float32 binary primary-objective selection; with
+            ``padding_mask`` it forms ``active_mask``, which every predefined loss and the token count use.
+        padding_mask: strict. ``[B, T_local]`` bool, True at artificial padding; passed to the model and
+            excluded from every objective.
         packed_seq_params: strict. Megatron ``PackedSeqParams`` (``qkv_format="thd"``, int32 CUDA
             ``cu_seqlens``) exactly for the packed layout, ``None`` for the padded layout.
-        advantages: strict when present. float32, aligned with the targets; see ``Datum``.
-        old_logprobs: strict when present. float32; see ``Datum``.
-        reference_logprobs: strict when present. float32; see ``Datum``.
-        rollout_logprobs: strict when present. float32; see ``Datum``.
-        routed_experts: strict when present. int64 ``[B, S_local, num_moe_layers, topk]`` /
-            ``[1, T_local, num_moe_layers, topk]`` expert ids per token in the model's MoE-layer order,
+        advantages: strict when present. ``[B, T_local]`` float32, aligned with the targets; see ``Datum``.
+        old_logprobs: strict when present. ``[B, T_local]`` float32; see ``Datum``.
+        reference_logprobs: strict when present. ``[B, T_local]`` float32; see ``Datum``.
+        rollout_logprobs: strict when present. ``[B, T_local]`` float32; see ``Datum``.
+        routed_experts: strict when present. ``[B, T_local, num_moe_layers, topk]`` int64
+            expert ids per token in the model's MoE-layer order,
             ``-1`` only at padded positions (``padding_mask`` True; the engine substitutes a valid routing
             there), a valid id everywhere else. When set, the engine replays these choices in every MoE
             router instead of the router's own top-k (rollout routing replay); it requires
             ``recipe.router_replay`` and must be set for every microbatch of a call or for none.
-        loss_inputs: loose values, strict transport. The Datums' custom tensors after the same packing,
-            padding (value 0) and CP split as the targets; shape is checked, dtype is the caller's.
+        loss_inputs: loose values, strict transport. ``[B, T_local, ...]`` each: the Datums' custom
+            tensors after the same packing, padding (value 0) and CP split as the targets; the token
+            shape is checked, trailing dims and dtype are the caller's.
         sample_inputs: loose. One dict per Datum in this microbatch, in the microbatch's segment order,
             copied from ``Datum.sample_inputs``; the default pipeline fills it, custom ones may not.
         mapping: loose. Bookkeeping a preprocessor leaves for its matching postprocessor; the engine
@@ -155,7 +160,8 @@ class PreparedMicrobatch:
     def token_tensors(self) -> dict[str, torch.Tensor]:
         """Every token-aligned tensor by name (standard, common optional, routing, and custom fields).
 
-        All share the token shape in their leading dims; ``routed_experts`` carries two trailing dims.
+        All share the token shape in their leading dims; ``routed_experts`` carries two trailing dims and
+        custom fields may carry their own.
         """
         tensors = {
             "input_ids": self.input_ids,
@@ -186,14 +192,22 @@ class ModelOutput:
     Built by the engine's model adapter and handed to the loss method together with the
     ``PreparedMicrobatch``; every tensor has the microbatch's token shape and carries autograd.
 
+    A loss method gets either ``logprobs`` or, with ``forward_backward(return_logits=True)``, ``logits``.
+
     Attributes:
         logprobs: strict. Target logprobs (``-nll`` of ``target_ids`` from the configured kernel,
-            TP-reduced) on a language-model engine; ``None`` on a value-head engine.
-        logits: strict, reserved. This rank's TP-sharded vocabulary slice, only when the selected loss
-            declares ``requires_logits``. That path is not implemented yet: the engine rejects such
-            losses and the field is always ``None``.
-        vocab_start_index: strict, reserved. First vocabulary id of this rank's ``logits`` slice.
-        vocab_end_index: strict, reserved. One past the last vocabulary id of this rank's slice.
+            TP-reduced) on a language-model engine; ``None`` on a value-head engine and with
+            ``return_logits=True`` (the configured kernel does not run for that call).
+        logits: strict. Only with ``return_logits=True``: this rank's logits, the token
+            shape plus ``[V / tp]``, in the model's dtype (BF16 for a BF16 recipe) and unnormalized.
+            With tensor parallelism each TP rank holds every position of its CP slice and one
+            contiguous slice of the vocabulary, so a normalizer over the whole vocabulary needs a
+            reduction over ``engine.process_groups.tp``. The loss is their only reader: it may let its
+            backward overwrite them.
+        vocab_start_index: strict. First vocabulary id of this rank's ``logits`` slice; ``None``
+            without ``logits``.
+        vocab_end_index: strict. One past the last vocabulary id of this rank's slice; ``None``
+            without ``logits``.
         values: strict. FP32 per-token values on a value-head engine (``output_head="value"``);
             ``None`` on a language-model engine.
     """
@@ -217,8 +231,6 @@ class ForwardOutput:
     Attributes:
         logprobs: strict. Per-Datum target logprobs on a language-model engine, ``None`` on a
             value-head engine.
-        entropy: strict, reserved. Per-Datum token entropies when ``return_entropy=True``; needs the
-            full-logits path, which is not implemented yet, so always ``None``.
         sample_indices: strict. Local mode only: each entry's position in the caller's Datum list.
         token_positions: strict. Local mode only: each entry's target positions within its Datum, in
             ascending order (CP shards hold non-contiguous positions).
@@ -226,7 +238,6 @@ class ForwardOutput:
     """
 
     logprobs: list[torch.Tensor] | None
-    entropy: list[torch.Tensor] | None = None
     sample_indices: list[int] | None = None
     token_positions: list[torch.Tensor] | None = None
     values: list[torch.Tensor] | None = None
@@ -409,15 +420,20 @@ def check_datums(datums: list[Datum]) -> list[Datum]:
                 f"datums[0] has {sorted(loss_input_keys)}."
             )
         for name, value in datum.loss_inputs.items():
-            _check_tensor(f"datums[{index}].loss_inputs[{name!r}]", value, n, None)
+            # Trailing dims are the caller's, and the same on every Datum: datums[0] sets them.
+            first = datums[0].loss_inputs[name]
+            trailing = tuple(first.shape[1:]) if isinstance(first, torch.Tensor) else ()
+            _check_tensor(f"datums[{index}].loss_inputs[{name!r}]", value, n, None, trailing)
     return datums
 
 
-def _check_tensor(label: str, value: Any, length: int, dtype: torch.dtype | None) -> None:
+def _check_tensor(
+    label: str, value: Any, length: int, dtype: torch.dtype | None, trailing: tuple[int, ...] = ()
+) -> None:
     if not isinstance(value, torch.Tensor):
         raise TypeError(f"{label} must be a tensor.")
-    if value.ndim != 1 or value.shape[0] != length:
-        raise ValueError(f"{label} must have shape [{length}], got {tuple(value.shape)}.")
+    if tuple(value.shape) != (length, *trailing):
+        raise ValueError(f"{label} must have shape {[length, *trailing]}, got {tuple(value.shape)}.")
     if dtype is not None and value.dtype != dtype:
         raise ValueError(f"{label} must be {dtype}, got {value.dtype}.")
 

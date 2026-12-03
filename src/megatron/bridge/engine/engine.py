@@ -117,7 +117,6 @@ _RESERVED_METHODS = frozenset(
         "check_microbatches",
         "resolve_loss_method",
         "target_logprobs",
-        "target_entropy",
         "save_state",
         "load_state",
         "wait_for_save",
@@ -492,7 +491,7 @@ class TrainingEngine:
         disable_adapters: bool = False,
         gather_output: bool = True,
         broadcast_output: bool = True,
-        return_entropy: bool = False,
+        return_logits: bool = False,
     ) -> ForwardOutput | None:
         """Score a batch and return per-token target logprobs (or values, on a value-head engine) per sample.
 
@@ -510,9 +509,9 @@ class TrainingEngine:
         self._require_open()
         self._require_resident("forward_only")
         self._activate()
-        if return_entropy:
-            # TODO(logits): entropy needs the model called without labels and a chunked TP-aware reduction.
-            raise NotImplementedError("return_entropy needs the full-logits path, which is not implemented yet.")
+        if return_logits:
+            # TODO(scoring-logits): return this rank's logits per microbatch, as forward_backward hands them to a loss.
+            raise NotImplementedError("forward_only(return_logits=True) is not implemented yet.")
         if disable_adapters and self._peft is None:
             raise ValueError("disable_adapters=True needs an engine built with lora=...; this engine has no adapters.")
         microbatches = self.preprocess(data, training=False)
@@ -546,6 +545,7 @@ class TrainingEngine:
         loss_fn: str | None = None,
         loss_kwargs: dict[str, Any] | None = None,
         broadcast_output: bool = True,
+        return_logits: bool = False,
     ) -> ForwardBackwardOutput | None:
         """Run forward/backward with the named loss and accumulate FP32 gradients.
 
@@ -557,6 +557,9 @@ class TrainingEngine:
         on a language-model engine and ``value_loss`` on a value-head engine; ``loss_kwargs`` are bound
         to the loss method as keyword arguments (for example ``ppo_clip``'s clip bounds). Microbatches
         carrying ``routed_experts`` train with those expert choices replayed (recipe ``router_replay``).
+        With ``return_logits=True`` the loss method receives this rank's differentiable logits in
+        ``ModelOutput.logits`` instead of target logprobs; the recipe's cross entropy does not run for
+        that call.
         """
         self._require_open()
         self._require_resident("forward_backward")
@@ -565,6 +568,11 @@ class TrainingEngine:
         if loss_fn is None:
             loss_fn = "value_loss" if self._output_head == "value" else "cross_entropy"
         loss_method = self.resolve_loss_method(loss_fn)
+        if return_logits and self._output_head == "value":
+            raise ValueError("return_logits=True needs a language-model engine; a value-head engine has no logits.")
+        if return_logits and is_multimodal(self._recipe):
+            # TODO(multimodal): pass the output processor through the vision-language model's forward.
+            raise NotImplementedError("return_logits=True is not supported for multimodal models yet.")
         if loss_kwargs:
             loss_method = functools.partial(loss_method, **loss_kwargs)
         if getattr(self._recipe.ddp, "overlap_grad_reduce", False):
@@ -582,6 +590,7 @@ class TrainingEngine:
             output_head=self._output_head,
             router_replay=self._router_replay,
             first_call_of_update=not self._window.is_open,
+            return_logits=return_logits,
         )
         if self._runtime.topology.pp == 1:
             fwd_bwd_output = self.postprocess_forward_backward(microbatches, loss_sum, num_loss_tokens, metrics)
@@ -875,19 +884,12 @@ class TrainingEngine:
 
         Raises:
             ValueError: If ``name`` is reserved, private, or not a callable attribute.
-            NotImplementedError: If the method declares ``requires_logits`` (the full-logits path is not
-                implemented yet).
         """
         if not isinstance(name, str) or not name or name.startswith("_") or name in _RESERVED_METHODS:
             raise ValueError(f"loss_fn={name!r} is not a loss method name.")
         attribute = getattr(type(self), name, None)
         if attribute is None or not callable(attribute):
             raise ValueError(f"{type(self).__name__} has no loss method {name!r}.")
-        if getattr(attribute, "requires_logits", False):
-            # TODO(logits): call the model with labels=None and hand the loss the TP-sharded logits in ModelOutput.
-            raise NotImplementedError(
-                f"loss method {name!r} declares requires_logits; the full-logits path is not implemented yet."
-            )
         return getattr(self, name)
 
     def cross_entropy(self, batch: PreparedMicrobatch, output: ModelOutput) -> torch.Tensor:
@@ -924,11 +926,6 @@ class TrainingEngine:
     def target_logprobs(self, batch: PreparedMicrobatch, output: ModelOutput) -> list[torch.Tensor]:
         """This rank's target logprobs per Datum of the microbatch, autograd intact (for custom losses)."""
         return losses.target_logprobs(batch, output)
-
-    def target_entropy(self, batch: PreparedMicrobatch, output: ModelOutput) -> list[torch.Tensor]:
-        """Per-sample token entropies from the sharded logits (needs the full-logits path)."""
-        # TODO(logits): chunked TP-aware entropy over ModelOutput.logits.
-        raise NotImplementedError("target_entropy needs the full-logits path, which is not implemented yet.")
 
     # ---- state --------------------------------------------------------------------------------
 

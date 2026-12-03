@@ -25,7 +25,6 @@ active positions). The engine reduces them over DP x CP alongside the loss and r
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 
 import torch
 
@@ -214,11 +213,3 @@ def target_logprobs(batch: PreparedMicrobatch, output: ModelOutput) -> list[torc
         order = torch.argsort(where[mask])
         slices.append(values[mask][order])
     return slices
-
-
-def chunked_vocab_apply(
-    logits: torch.Tensor, fn: Callable[[torch.Tensor], torch.Tensor], *, chunk_tokens: int
-) -> torch.Tensor:
-    """Apply a full-vocabulary op per token chunk, preserving gradient flow, to bound peak memory."""
-    # TODO(logits): copy megatron/rl vocab_parallel_selective_log_softmax (TP-aware, chunked) with attribution.
-    raise NotImplementedError("chunked_vocab_apply is not implemented yet (full-logits path).")
