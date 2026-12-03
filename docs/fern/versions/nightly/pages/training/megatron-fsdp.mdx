@@ -97,11 +97,8 @@ When reusing an initialized standard Core grid, pass the retained collection as
 `pg_collection` to `initialize_megatron`. AG handles have no MPU accessor;
 requesting them without the retained collection raises an error.
 
-This option requires the Core API introduced in
-[Core #9482](https://github.com/NVIDIA/Megatron-LM/pull/9482). Separate AG groups
-are not supported with HSDP or HFSDP; Core rejects these combinations. Creating
-communicators alone does not enable overlap: the FSDP configuration must also
-enable parameter-gather overlap.
+Separate AG groups are unsupported with HSDP or HFSDP. To enable overlap,
+also set `cfg.ddp.overlap_param_gather = True`.
 
 ## Compatibility and Caveats
 
