@@ -718,6 +718,62 @@ def test_merge_canonical_adapter_sequential_expert_takes_each_ep_ranks_adapter(m
     torch.testing.assert_close(updated["model.layers.0.mlp.experts.2.gate_proj.weight"], 4 * torch.ones(2, 2))
 
 
+# ERNIE 4.5 VL's vision pool: Megatron vision expert j is HF expert j + num_moe_experts.
+_ERNIE_VISION_EXPERTS = "language_model.decoder.layers.1.mlp.vision_moe_layer.experts.local_experts"
+
+
+def test_merge_lora_adapter_weights_offset_expert_pool_takes_each_ep_ranks_adapter(monkeypatch):
+    bridge = DummyBridge()
+    # Vision local expert 1 of 2 per rank: vision experts 1 (EP rank 0) and 3 (EP rank 1), HF experts 5 and 7.
+    converted = {
+        "model.layers.1.mlp.experts.5.down_proj.weight": torch.zeros(2, 2),
+        "model.layers.1.mlp.experts.7.down_proj.weight": torch.zeros(2, 2),
+    }
+    adapter_weight = AdapterWeight(
+        global_base_prefix=f"{_ERNIE_VISION_EXPERTS}.1.linear_fc2",
+        adapter_key=None,
+        alpha=2,
+        dim=2,
+        linear_in_weight=MegatronWeightTuple("in", torch.eye(2), vp_stage=0),
+        linear_out_weight=MegatronWeightTuple("out", torch.eye(2), vp_stage=0),
+    )
+    _set_expert_parallel(monkeypatch, 2)
+    monkeypatch.setattr(bridge, "_gather_expert_adapter_weight", lambda weight: [weight, 3 * weight])
+
+    updated = bridge._merge_lora_adapter_weights(
+        [SimpleNamespace(config=SimpleNamespace(num_moe_experts=4))], converted, [adapter_weight]
+    )
+
+    torch.testing.assert_close(updated["model.layers.1.mlp.experts.5.down_proj.weight"], torch.eye(2))
+    torch.testing.assert_close(updated["model.layers.1.mlp.experts.7.down_proj.weight"], 9 * torch.eye(2))
+
+
+def test_merge_canonical_adapter_offset_expert_pool_takes_each_ep_ranks_adapter(monkeypatch):
+    bridge = DummyBridge()
+    # Vision local expert 0 of 2 per rank: vision experts 0 and 2, HF experts 4 and 6.
+    converted = {
+        "model.layers.1.mlp.experts.4.gate_proj.weight": torch.zeros(2, 2),
+        "model.layers.1.mlp.experts.6.gate_proj.weight": torch.zeros(2, 2),
+    }
+    adapter_gate = AdapterWeight(
+        global_base_prefix=f"{_ERNIE_VISION_EXPERTS}.0.linear_fc1",
+        adapter_key="adapter_gate",
+        alpha=1,
+        dim=1,
+        linear_in_weight=MegatronWeightTuple("in_gate", torch.eye(2), vp_stage=0),
+        linear_out_weight=MegatronWeightTuple("out_gate", torch.ones(2, 2), vp_stage=0),
+    )
+    _set_expert_parallel(monkeypatch, 2)
+    monkeypatch.setattr(bridge, "_gather_expert_adapter_weight", lambda weight: [weight, 2 * weight])
+
+    updated = bridge._merge_canonical_adapter_from_weights(
+        [SimpleNamespace(config=SimpleNamespace(num_moe_experts=4))], converted, [adapter_gate]
+    )
+
+    torch.testing.assert_close(updated["model.layers.1.mlp.experts.4.gate_proj.weight"], torch.ones(2, 2))
+    torch.testing.assert_close(updated["model.layers.1.mlp.experts.6.gate_proj.weight"], 4 * torch.ones(2, 2))
+
+
 def test_stream_adapter_weights_sequential_expert_emits_every_ep_ranks_adapter(monkeypatch):
     bridge = DummyBridge()
     prefix = "decoder.layers.0.mlp.experts.local_experts.1.linear_fc2"

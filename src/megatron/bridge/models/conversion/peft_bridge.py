@@ -382,6 +382,17 @@ class MegatronPeftBridge:
         except ValueError:
             return None
 
+    def _infer_megatron_expert_idx(self, hf_name: str, num_moe_experts: int) -> Optional[int]:
+        """Return the Megatron expert index of an HF MoE weight name.
+
+        A model with more than one expert pool of ``num_moe_experts`` experts numbers the later
+        pools on from the first in HF: ERNIE 4.5 VL names vision expert ``j``
+        ``experts.{j + num_moe_experts}``.
+        """
+
+        expert_idx = self._infer_hf_expert_idx(hf_name)
+        return None if expert_idx is None else expert_idx % num_moe_experts
+
     def _strip_hf_expert_index(self, hf_name: str) -> str:
         """Drop the ``experts.<idx>`` index from an HF MoE weight name.
 
@@ -1498,7 +1509,7 @@ class MegatronPeftBridge:
             current_linear_in_weight = linear_in_weight
             current_linear_out_weight = linear_out_weight
             if is_expert:
-                expert_idx = self._infer_hf_expert_idx(hf_name)
+                expert_idx = self._infer_megatron_expert_idx(hf_name, num_moe_experts)
                 if expert_idx is not None:
                     current_linear_in_weight = self._select_expert_adapter_weight(
                         linear_in_weight,
@@ -1674,7 +1685,7 @@ class MegatronPeftBridge:
             linear_in_weight = target_adapter.linear_in_weight.weight
             linear_out_weight = target_adapter.linear_out_weight.weight
             if is_expert:
-                expert_idx = self._infer_hf_expert_idx(hf_name)
+                expert_idx = self._infer_megatron_expert_idx(hf_name, num_moe_experts)
                 if expert_idx is not None:
                     linear_in_weight = self._select_expert_adapter_weight(
                         linear_in_weight,
