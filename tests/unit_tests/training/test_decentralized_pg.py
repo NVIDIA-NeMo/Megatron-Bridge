@@ -22,6 +22,7 @@ megatron.core.parallel_state module.
 """
 
 import inspect
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -47,15 +48,12 @@ class TestDistributedInitConfigDecentralizedPg:
         config = DistributedInitConfig(use_decentralized_pg=False)
         assert config.use_decentralized_pg is False
 
-    def test_create_separate_param_all_gather_groups_defaults_to_false(self):
-        """Separate parameter all-gather communicators are opt-in."""
-        config = DistributedInitConfig()
-        assert config.create_separate_param_all_gather_groups is False
-
-    def test_create_separate_param_all_gather_groups_can_be_enabled(self):
-        """The overlap communicator option is exposed through Bridge config."""
-        config = DistributedInitConfig(create_separate_param_all_gather_groups=True)
-        assert config.create_separate_param_all_gather_groups is True
+    @pytest.mark.parametrize(
+        "kwargs, expected", [({}, False), ({"create_separate_param_all_gather_groups": True}, True)]
+    )
+    def test_create_separate_param_all_gather_groups_config(self, kwargs, expected):
+        """Bridge inherits the opt-in Core communicator setting."""
+        assert DistributedInitConfig(**kwargs).create_separate_param_all_gather_groups is expected
 
 
 class TestCreatePgCollectionFunction:
@@ -324,7 +322,6 @@ class TestCreateDistTrainPgsFunction:
 
         vision_pgc = MagicMock()
         language_pgc = MagicMock()
-        create_all_gather_flags = []
 
         def create_pg_side_effect(
             _mc,
@@ -336,7 +333,6 @@ class TestCreateDistTrainPgsFunction:
             save_grid=False,
             create_separate_param_all_gather_groups=False,
         ):
-            create_all_gather_flags.append(create_separate_param_all_gather_groups)
             if rank_offset == 0:
                 return vision_pgc
             return language_pgc
@@ -358,7 +354,7 @@ class TestCreateDistTrainPgsFunction:
         assert mock_dist_train_model_config.add_decoder is False
         assert mock_dist_train_model_config.dist_train.has_language_module is False
         assert mock_create_pg.call_count == 2
-        assert create_all_gather_flags == [True, True]
+        assert all(call.kwargs["create_separate_param_all_gather_groups"] for call in mock_create_pg.call_args_list)
         mock_mm_comm.assert_called_once()
         assert mock_dist_train_model_config._p2p_communicator is not None
 
@@ -510,8 +506,6 @@ class TestTorchDistInitReturnValue:
     @pytest.mark.parametrize("lazy", [False, True])
     def test_torch_dist_init_retains_collection(self, lazy):
         """Immediate and deferred initialization preserve caller-owned AG handles."""
-        from types import SimpleNamespace
-
         from megatron.bridge.training.initialize import torch_dist_init
 
         retained_collection = MagicMock()
@@ -707,105 +701,78 @@ class TestInitializeDistributedBranching:
         assert mock_parallel_state.initialize_model_parallel.call_args.kwargs["gtp_remat_size"] == 2
         assert mock_parallel_state.initialize_model_parallel.call_args.kwargs["expert_gtp_remat_size"] == 3
 
-    @patch("megatron.bridge.training.initialize.ProcessGroupCollection")
-    @patch("megatron.bridge.training.initialize.parallel_state")
-    @patch("megatron.bridge.training.initialize.is_gtp_remat_active", return_value=False)
-    @patch("torch.cuda.device_count", return_value=1)
-    @patch("torch.distributed.is_initialized", return_value=True)
-    @patch("megatron.bridge.training.initialize.get_rank_safe", return_value=0)
-    @pytest.mark.parametrize("already_initialized", [False, True])
-    @pytest.mark.parametrize("missing_ag", [None, "dense", "expert"])
-    @pytest.mark.parametrize("expert_parallel_size", [1, 2])
-    def test_mpu_path_uses_core_all_gather_groups(
-        self,
-        mock_get_rank,
-        mock_is_init,
-        mock_device_count,
-        mock_is_gtp_remat_active,
-        mock_parallel_state,
-        mock_pg_collection_class,
-        already_initialized,
-        missing_ag,
-        expert_parallel_size,
-    ):
-        """Bridge retains the complete Core collection and validates a supplied reused collection."""
-        from megatron.bridge.training.initialize import _initialize_distributed
-
-        mock_model_config = MagicMock()
-        mock_model_config.tensor_model_parallel_size = 1
-        mock_model_config.expert_tensor_parallel_size = None
-        mock_model_config.expert_model_parallel_size = expert_parallel_size
-        mock_model_config.gtp_weight_remat_size = 1
-        mock_model_config.expert_gtp_weight_remat_size = 1
-
-        mock_dist_config = MagicMock()
-        mock_dist_config.use_decentralized_pg = False
-        mock_dist_config.create_separate_param_all_gather_groups = True
-        mock_dist_config.distributed_timeout_minutes = 30
-
-        dense_ag = MagicMock()
-        expert_ag = MagicMock()
-        mock_parallel_state.model_parallel_is_initialized.return_value = already_initialized
-        pg_collection = MagicMock()
-        pg_collection.dp_cp_ag = None if missing_ag == "dense" else dense_ag
-        pg_collection.expt_dp_ag = None if missing_ag == "expert" else expert_ag
-        mock_pg_collection_class.use_mpu_process_groups.return_value = pg_collection
-        mock_parallel_state.initialize_model_parallel.return_value = pg_collection
-
-        def initialize():
-            return _initialize_distributed(
-                model_config=mock_model_config,
-                dist_config=mock_dist_config,
-                num_distributed_optimizer_instances=1,
-                get_embedding_ranks=None,
-                get_position_embedding_ranks=None,
-                pg_collection=pg_collection if already_initialized else None,
-            )
-
-        if missing_ag == "dense" or (missing_ag == "expert" and expert_parallel_size > 1):
-            with pytest.raises(RuntimeError, match="Pass the retained caller-owned pg_collection"):
-                initialize()
-        else:
-            result = initialize()
-            assert result is pg_collection
-            assert result.dp_cp_ag is dense_ag
-            assert result.expt_dp_ag is (None if missing_ag == "expert" else expert_ag)
-        mock_parallel_state.create_all_gather_groups.assert_not_called()
-        mock_pg_collection_class.use_mpu_process_groups.assert_not_called()
-        if already_initialized:
-            mock_parallel_state.initialize_model_parallel.assert_not_called()
-        else:
-            kwargs = mock_parallel_state.initialize_model_parallel.call_args.kwargs
-            assert kwargs["create_separate_param_all_gather_groups"] is True
-            assert "pg_collection" not in kwargs
-
-    @pytest.mark.parametrize("request_ag", [False, True])
-    def test_reusing_mpu_without_retained_collection(self, request_ag):
-        """Ordinary MPU reuse works; AG handles cannot be recovered from globals."""
-        from types import SimpleNamespace
-
-        from megatron.bridge.training.initialize import _initialize_distributed
-
+    @pytest.fixture
+    def mpu_ag_setup(self):
+        """Isolate standard-grid bootstrap without CUDA or collective creation."""
         with (
-            patch("megatron.bridge.training.initialize.parallel_state") as parallel_state,
+            patch("megatron.bridge.training.initialize.parallel_state") as state,
             patch("megatron.bridge.training.initialize.ProcessGroupCollection") as collection_type,
             patch("megatron.bridge.training.initialize.is_gtp_remat_active", return_value=False),
             patch("torch.cuda.device_count", return_value=1),
             patch("torch.distributed.is_initialized", return_value=True),
             patch("megatron.bridge.training.initialize.get_rank_safe", return_value=0),
         ):
-            parallel_state.model_parallel_is_initialized.return_value = True
-            ordinary = SimpleNamespace(dp_cp_ag=None, expt_dp_ag=None)
-            collection_type.use_mpu_process_groups.return_value = ordinary
-            model = SimpleNamespace(expert_tensor_parallel_size=1, expert_model_parallel_size=1)
-            dist = SimpleNamespace(use_decentralized_pg=False, create_separate_param_all_gather_groups=request_ag)
-            if request_ag:
-                with pytest.raises(RuntimeError, match="Pass the retained caller-owned pg_collection"):
-                    _initialize_distributed(model, dist, 1, None, None)
-            else:
-                assert _initialize_distributed(model, dist, 1, None, None) is ordinary
-            parallel_state.initialize_model_parallel.assert_not_called()
-            parallel_state.create_all_gather_groups.assert_not_called()
+            model = MagicMock(expert_tensor_parallel_size=1, expert_model_parallel_size=1)
+            dist = MagicMock(use_decentralized_pg=False, create_separate_param_all_gather_groups=True)
+            dist.distributed_timeout_minutes = 30
+            yield model, dist, state, collection_type
+
+    @pytest.mark.parametrize("already_initialized", [False, True])
+    @pytest.mark.parametrize("missing_ag", [None, "dense", "expert"])
+    @pytest.mark.parametrize("expert_parallel_size", [1, 2])
+    def test_mpu_path_uses_core_all_gather_groups(
+        self, mpu_ag_setup, already_initialized, missing_ag, expert_parallel_size
+    ):
+        """Fresh/reused collections retain AG handles and reject missing required ones."""
+        from megatron.bridge.training.initialize import _initialize_distributed
+
+        model, dist, state, collection_type = mpu_ag_setup
+        model.expert_model_parallel_size = expert_parallel_size
+        state.model_parallel_is_initialized.return_value = already_initialized
+        dense_ag, expert_ag = object(), object()
+        collection = SimpleNamespace(
+            dp_cp_ag=None if missing_ag == "dense" else dense_ag,
+            expt_dp_ag=None if missing_ag == "expert" else expert_ag,
+        )
+        state.initialize_model_parallel.return_value = collection
+
+        def initialize():
+            return _initialize_distributed(
+                model, dist, 1, None, None, pg_collection=collection if already_initialized else None
+            )
+
+        if missing_ag == "dense" or (missing_ag == "expert" and expert_parallel_size > 1):
+            with pytest.raises(RuntimeError, match="Pass the retained caller-owned pg_collection"):
+                initialize()
+        else:
+            assert initialize() is collection
+            assert collection.dp_cp_ag is dense_ag
+            assert collection.expt_dp_ag is (None if missing_ag == "expert" else expert_ag)
+        collection_type.use_mpu_process_groups.assert_not_called()
+        state.create_all_gather_groups.assert_not_called()
+        assert state.initialize_model_parallel.call_count == (0 if already_initialized else 1)
+        if not already_initialized:
+            kwargs = state.initialize_model_parallel.call_args.kwargs
+            assert kwargs["create_separate_param_all_gather_groups"] is True
+            assert "pg_collection" not in kwargs
+
+    @pytest.mark.parametrize("request_ag", [False, True])
+    def test_reusing_mpu_without_retained_collection(self, mpu_ag_setup, request_ag):
+        """Ordinary MPU reuse works; AG handles cannot be recovered from globals."""
+        from megatron.bridge.training.initialize import _initialize_distributed
+
+        model, dist, state, collection_type = mpu_ag_setup
+        state.model_parallel_is_initialized.return_value = True
+        ordinary = SimpleNamespace(dp_cp_ag=None, expt_dp_ag=None)
+        collection_type.use_mpu_process_groups.return_value = ordinary
+        dist.create_separate_param_all_gather_groups = request_ag
+        if request_ag:
+            with pytest.raises(RuntimeError, match="Pass the retained caller-owned pg_collection"):
+                _initialize_distributed(model, dist, 1, None, None)
+        else:
+            assert _initialize_distributed(model, dist, 1, None, None) is ordinary
+        state.initialize_model_parallel.assert_not_called()
+        state.create_all_gather_groups.assert_not_called()
 
     @patch("megatron.bridge.training.initialize._create_pg_collection")
     @patch("megatron.bridge.training.initialize.parallel_state")
