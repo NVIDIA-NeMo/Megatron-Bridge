@@ -209,9 +209,8 @@ def torch_dist_init(
     set_default_log_ranks({0})
 
     def finish_mpu_init() -> ProcessGroupCollection:
-        nonlocal pg_collection
         # Pytorch distributed.
-        pg_collection = _initialize_distributed(
+        initialized_pg_collection = _initialize_distributed(
             model_config=model_config.transformer
             if isinstance(model_config, (GPTModelConfig, HybridModelConfig))
             else model_config,
@@ -234,12 +233,12 @@ def torch_dist_init(
             rng_config.te_rng_tracker,
             rng_config.inference_rng_tracker,
             use_cudagraphable_rng=(model_config.cuda_graph_impl != "none"),
-            pg_collection=pg_collection,
+            pg_collection=initialized_pg_collection,
         )
 
         if model_config.num_moe_experts is not None:
             MoEAuxLossAutoScaler.set_loss_scale(torch.ones(1, device=torch.cuda.current_device()))
-        return pg_collection
+        return initialized_pg_collection
 
     if skip_mpu_initialization:
         return None

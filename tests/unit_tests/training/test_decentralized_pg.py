@@ -514,6 +514,7 @@ class TestTorchDistInitReturnValue:
 
         from megatron.bridge.training.initialize import torch_dist_init
 
+        retained_collection = MagicMock()
         collection = MagicMock()
         model = SimpleNamespace(
             num_moe_experts=None, cuda_graph_impl="none", tp_comm_overlap=False, tensor_model_parallel_size=1
@@ -536,13 +537,13 @@ class TestTorchDistInitReturnValue:
                 None,
                 None,
                 False,
-                pg_collection=collection,
+                pg_collection=retained_collection,
             )
             if lazy:
                 initialize.assert_not_called()
                 result = result()
             assert result is collection
-            assert initialize.call_args.kwargs["pg_collection"] is collection
+            assert initialize.call_args.kwargs["pg_collection"] is retained_collection
             assert seed.call_args.kwargs["pg_collection"] is collection
 
 
