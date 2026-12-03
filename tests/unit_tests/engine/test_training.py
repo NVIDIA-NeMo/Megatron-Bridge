@@ -359,11 +359,11 @@ def test_output_logits_returns_a_batch_first_view_of_the_output_layer_logits():
         hidden_states=hidden,
         output_layer=output_layer,
         output_weight=weight,
-        runtime_gather_output=None,
+        runtime_gather_output=True,  # ignored: the logits stay split over TP
         scale_logits=lambda logits: 2.0 * logits,
         labels=None,  # the model passes more keywords than the processor reads
     )
-    assert got.shape == (1, 4, 10) and calls == {"runtime_gather_output": None}
+    assert got.shape == (1, 4, 10) and calls == {"runtime_gather_output": False}
     assert got.is_contiguous()  # one row per pack: the transpose copies nothing
     torch.testing.assert_close(got, (2.0 * hidden @ weight.t()).transpose(0, 1))
     assert got.requires_grad

@@ -74,7 +74,6 @@ def output_logits(
     hidden_states: torch.Tensor,
     output_layer: Callable,
     output_weight: torch.Tensor | None,
-    runtime_gather_output: bool | None,
     scale_logits: Callable[[torch.Tensor], torch.Tensor],
     **_: Any,
 ) -> torch.Tensor:
@@ -83,7 +82,9 @@ def output_logits(
     The model calls it in place of its own logits and loss step, on the stage that holds the output
     layer, after its MTP loss. The result is a view of the output layer's ``[T_local, B, V / tp]``.
     """
-    logits, _ = output_layer(hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output)
+    # Never gather the vocabulary over TP, whatever the model was built with: ``ModelOutput.logits`` and
+    # its vocabulary range are this rank's slice.
+    logits, _ = output_layer(hidden_states, weight=output_weight, runtime_gather_output=False)
     # Megatron works sequence-first, [T, B, ...], and the engine's microbatch tensors are batch-first, [B, T]
     return scale_logits(logits).transpose(0, 1)
 
