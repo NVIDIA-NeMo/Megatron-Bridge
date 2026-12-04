@@ -1,0 +1,142 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: PR end-of-life policy
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, labeled, unlabeled]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  targets:
+    if: github.repository == 'NVIDIA-NeMo/Megatron-Bridge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      buckets: ${{ steps.targets.outputs.buckets }}
+    steps:
+      - name: Select pull requests
+        id: targets
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            // Never check out or execute code from a pull request in this workflow.
+            const buckets = numbers => [...new Set(numbers.map(number => number % 16))];
+            const event = context.payload;
+            if (context.eventName === 'pull_request_target') {
+              if (['labeled', 'unlabeled'].includes(event.action) && event.label?.name !== '26.12') {
+                core.setOutput('buckets', '[]');
+                return;
+              }
+              core.setOutput('buckets', JSON.stringify(buckets([event.pull_request.number])));
+              return;
+            }
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...context.repo,
+              state: 'open',
+              per_page: 100,
+            });
+            // Bounded buckets avoid GitHub's 256-job matrix limit during a sweep.
+            core.setOutput('buckets', JSON.stringify(buckets(prs.map(pr => pr.number))));
+
+  draft-and-notify:
+    needs: targets
+    if: needs.targets.outputs.buckets != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        bucket: ${{ fromJSON(needs.targets.outputs.buckets) }}
+    # A PR always maps to the same bucket, including during manual sweeps.
+    concurrency:
+      group: mbridge-eol-bucket-${{ matrix.bucket }}
+      cancel-in-progress: false
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Apply maintenance policy
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PR_BUCKET: ${{ matrix.bucket }}
+        with:
+          script: |
+            async function applyPolicy(number) {
+              const { data: pr } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: number,
+              });
+              // Use current state, not a queued event's draft flag or labels.
+              if (pr.state !== 'open' || pr.labels.some(label => label.name === '26.12')) {
+                core.info(`Leaving PR #${number} unchanged: closed or approved for NeMo 26.12.`);
+                return;
+              }
+              if (!pr.draft) {
+                await github.graphql(`mutation($id: ID!) {
+                  convertPullRequestToDraft(input: {pullRequestId: $id}) {
+                    pullRequest { isDraft }
+                  }
+                }`, { id: pr.node_id });
+              }
+
+              const marker = '<!-- megatron-bridge-eol-policy -->';
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo,
+                issue_number: number,
+                per_page: 100,
+              });
+              // A contributor cannot suppress the notice by copying its marker.
+              if (comments.some(comment => comment.user?.login === 'github-actions[bot]'
+                  && comment.user?.type === 'Bot' && comment.body?.includes(marker))) {
+                return;
+              }
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: number,
+                body: [
+                  marker,
+                  'Thank you for your contribution. Megatron Bridge is in maintenance mode ahead of its end of life and consolidation into Megatron-LM.',
+                  '',
+                  'Please submit this change to [NVIDIA/Megatron-LM](https://github.com/NVIDIA/Megatron-LM) unless it is explicitly required in Megatron-Bridge for the **NeMo 26.12 release**. For a 26.12 exception, explain why the change must land here and ask a maintainer to apply the `26.12` label. PRs without that exception are kept in draft.',
+                  '',
+                  'See the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) and [consolidation announcement](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) for details.',
+                ].join('\n'),
+              });
+            }
+            // Pending concurrency jobs may be replaced. Reconcile the entire bucket
+            // so a later event also handles PRs from any replaced event or sweep.
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...context.repo,
+              state: 'open',
+              per_page: 100,
+            });
+            const failures = [];
+            for (const pr of prs.filter(pr => pr.number % 16 === Number(process.env.PR_BUCKET))) {
+              try {
+                await applyPolicy(pr.number);
+              } catch (error) {
+                core.error(`PR #${pr.number}: ${error.message}`);
+                failures.push(pr.number);
+              }
+            }
+            if (failures.length) {
+              core.setFailed(`EOL policy failed for PRs: ${failures.join(', ')}`);
+            }

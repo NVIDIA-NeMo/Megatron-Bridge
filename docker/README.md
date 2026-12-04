@@ -7,7 +7,7 @@ container and the NeMo Framework (NeMo-FW) image stack.
 |---|---|---|
 | megatron-bridge | `Dockerfile.ci` | Megatron-Bridge development and CI container |
 | fw-base | `Dockerfile.fw_base` | CUDA / TRT-LLM / vLLM / DeepEP base layer |
-| fw-final | `Dockerfile.fw_final` | NeMo, Export-Deploy, Evaluator, NeMo-Run on top of megatron-bridge |
+| fw-final | `Dockerfile.fw_final` | NeMo and NeMo-Run on top of megatron-bridge |
 
 The full NeMo-FW stack is built in order: **fw-base → megatron-bridge → fw-final**.
 
@@ -208,7 +208,7 @@ docker build \
 
 ### Step 3 — fw-final (`Dockerfile.fw_final`)
 
-Installs NeMo, Export-Deploy, Evaluator, and NeMo-Run on top of the megatron-bridge image.
+Installs NeMo and NeMo-Run on top of the megatron-bridge image.
 
 ```bash
 docker build \
@@ -216,8 +216,6 @@ docker build \
   --target nemo_fw_final \
   --build-arg NEMO_FW_FINAL_BASE_IMAGE=megatron-bridge:latest \
   --build-arg NEMO_COMMIT=<commit-sha> \
-  --build-arg NEMO_EXPORT_DEPLOY_COMMIT=<commit-sha> \
-  --build-arg NEMO_EVALUATOR_COMMIT=<commit-sha> \
   --build-arg NEMO_RUN_COMMIT=<commit-sha> \
   -t fw-final:latest \
   .
@@ -277,13 +275,18 @@ docker build \
 |---|---|
 | `NEMO_FW_FINAL_BASE_IMAGE` | Base image; must be a megatron-bridge image |
 | `NEMO_COMMIT` | NeMo git commit SHA |
-| `NEMO_EXPORT_DEPLOY_COMMIT` | NeMo Export-Deploy git commit SHA |
-| `NEMO_EVALUATOR_COMMIT` | NeMo Evaluator git commit SHA |
 | `NEMO_RUN_COMMIT` | NeMo Run git commit SHA |
 
 ---
 
 ## Supporting files
+
+FW-final uninstalls PyNvVideoCodec from the system interpreter.
+
+FW-final removes only Ray's optional `jars/ray_dist.jar` archive and clears the uv
+cache. Other files in `jars/` remain. Python Ray workloads remain supported; Java
+workers and Python-to-Java cross-language calls are unsupported in this image.
+A later Ray reinstall restores the archive and requires rerunning the removal.
 
 | File | Description |
 |---|---|
