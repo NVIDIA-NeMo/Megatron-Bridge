@@ -22,7 +22,7 @@ from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
 from megatron.bridge.models.deepseek.deepseek_v4_data import FixedTHDMockDatasetConfig
 from megatron.bridge.models.deepseek.deepseek_v4_hybrid_provider import DeepSeekV4HybridModelProvider
 from megatron.bridge.models.hybrid.hybrid_provider import transformer_engine_hybrid_stack_spec
-from megatron.bridge.perf_recipes._common import _benchmark_common, _perf_precision
+from megatron.bridge.perf_recipes._common import _benchmark_common, _enable_ncclep, _perf_precision
 from megatron.bridge.perf_recipes.deepseek.gb200.deepseek_v4 import (
     _build_deepseek_v4_flash_gb200_fp8mx,
     _enable_deepseek_v4_flash_mok,
@@ -75,7 +75,25 @@ def _build_deepseek_v4_flash_gb300_fp8mx() -> ConfigContainer:
 def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
     """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8, full-iteration CUDA graph, MoK experts."""
     cfg = _build_deepseek_v4_flash_gb300_fp8mx()
+    _enable_ncclep(cfg)
     _enable_deepseek_v4_flash_mok(cfg)
+
+    # The shared base declares the HybridEP launch environment; this recipe uses NCCL EP.
+    cfg.env_vars = {
+        **COMMON_PERF_ENV_VARS,
+        "CUDA_DEVICE_MAX_CONNECTIONS": 32,
+        "NCCL_GRAPH_REGISTER": 0,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 0,
+        "NCCL_NVLS_ENABLE": 0,
+        "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_NORM_BWD_USE_CUDNN": 1,
+        "NVTE_NORM_FWD_USE_CUDNN": 1,
+        "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 0,
+    }
     return cfg
 
 

@@ -156,14 +156,16 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     assert cfg.train.global_batch_size == 2048
     assert cfg.train.micro_batch_size == 2
     assert cfg.model.recompute_modules == ["mla_up_proj"]
-    # GB300 builds on the shared HybridEP base, not on the NCCL EP GB200 recipe.
-    assert cfg.model.moe_flex_dispatcher_backend == "hybridep"
+    # GB300 builds on the shared HybridEP base and switches it to NCCL EP, as GB200 and VRNVL72 do.
+    assert cfg.model.moe_token_dispatcher_type == "flex"
+    assert cfg.model.moe_flex_dispatcher_backend == "ncclep"
     assert cfg.model.moe_flex_dispatcher_num_sms == 32
     assert cfg.model.moe_hybridep_num_sms is None
     _assert_mok_experts(cfg, _FLASH_MOK_BACKEND_CONFIG)
     # The GB200 entry point's manual GC interval is not part of the shared builder.
     assert cfg.train.manual_gc_interval == 10
-    assert cfg.env_vars["NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN"] == 32
+    assert cfg.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
+    assert cfg.env_vars.keys().isdisjoint(HYBRID_EP_ENV_NAMES)
 
 
 def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_uses_mok_with_rubin_comm_sms() -> None:
@@ -177,23 +179,17 @@ def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_uses_mok_with_rubin_comm_sms() -
     assert vrnvl72_cfg.model.activation_func_clamp_value == gb300_cfg.model.activation_func_clamp_value
     assert vrnvl72_cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
     assert vrnvl72_cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 1
-    # MoK owns dispatch on both; the inert flex backend selection still differs.
+    # Both use NCCL EP.
     assert vrnvl72_cfg.model.moe_flex_dispatcher_backend == "ncclep"
     assert vrnvl72_cfg.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
     assert vrnvl72_cfg.env_vars.keys().isdisjoint(HYBRID_EP_ENV_NAMES)
-    assert gb300_cfg.model.moe_flex_dispatcher_backend == "hybridep"
+    assert gb300_cfg.model.moe_flex_dispatcher_backend == "ncclep"
 
     gb300_cfg.model.moe_megakernel_backend_config = rubin_backend_config
-    gb300_cfg.model.moe_flex_dispatcher_backend = "ncclep"
     assert vars(vrnvl72_cfg.model) == vars(gb300_cfg.model)
-    # The environments differ in dispatcher settings and Rubin's kernel policy.
-    expected_env = {name: value for name, value in gb300_cfg.env_vars.items() if name not in HYBRID_EP_ENV_NAMES}
+    # The environments differ only in Rubin's kernel policy.
     assert gb300_cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 0
-    assert vrnvl72_cfg.env_vars == {
-        **expected_env,
-        "NCCL_EP_HT_EM_PULL_PUSH": 1,
-        "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
-    }
+    assert vrnvl72_cfg.env_vars == {**gb300_cfg.env_vars, "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1}
     for field in fields(vrnvl72_cfg):
         if field.name not in ("model", "env_vars"):
             assert getattr(vrnvl72_cfg, field.name) == getattr(gb300_cfg, field.name), field.name
