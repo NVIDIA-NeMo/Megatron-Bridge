@@ -20,16 +20,13 @@ Every HF tensor takes one of two routes, fixed when the two sides connect:
   shard-to-shard from the trainer's TP/ETP layout to the rollout's, with no gather and no copy.
 * **collective**: everything else (fused QKV, offset norms, vocab-padded embeddings, GDN projections,
   LoRA-merged weights). Bridge's export gathers it on the trainer (TP/EP/PP), and the full tensor goes
-  from the trainer ranks to every rollout rank.
+  from the trainer ranks to every rollout rank as a flat wire tensor.
 
-Both routes are ``nccl.m2n`` reshard calls on one NCCL communicator spanning trainer ranks ``[0, M)`` and
-rollout ranks ``[M, M + N)``. Calls are recorded in groups of about ``bucket_bytes``, which the library
-packs into few transfers, on a side stream: ``send`` and ``receive`` return once everything is enqueued.
-The trainer builds the plan (entry order, buckets, meshes) once and hands it to the rollout through the
-rendezvous store, so both sides issue identical atoms (``RefitPlan.atoms``) with no per-refit metadata exchange.
-
-This module imports only torch (and nccl4py when connecting), so a rollout process without Megatron can
-load this file by path (``importlib.util.spec_from_file_location``); the plan crosses as plain JSON.
+Trainer-side planning (``build_tensor_reshard_specs``, ``collapse_2d_dst_specs``,
+``group_tensor_reshard_specs``, and ``validate_nccl_version``) is delegated lazily to
+``megatron.core.resharding``. This module imports only stdlib and ``torch`` (plus ``nccl4py`` when
+connecting) at top level, so a rollout process without Megatron can load this file by path
+(``importlib.util.spec_from_file_location``); the plan crosses as plain JSON.
 """
 
 from __future__ import annotations
@@ -41,9 +38,10 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
+from math import prod
 from typing import Any
 
 import torch
@@ -56,7 +54,7 @@ _EXPERT_INDEX = re.compile(r"\.experts\.(\d+)\.")
 _VOCAB_PARAMS = ("word_embeddings.weight", "output_layer.weight")
 _RESHARD_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
-Mesh = tuple[tuple[int, ...], ...]
+RankGrid = tuple[tuple[int, ...], ...]
 
 
 @dataclass(frozen=True)
@@ -80,119 +78,77 @@ class RolloutLayout:
 
 
 @dataclass(frozen=True)
-class RefitEntry:
-    """One HF tensor of the plan.
+class RefitSpec:
+    """Wire projection of MCore's ``TensorReshardSpec`` for JSON-serializable M2N streaming."""
 
-    Attributes:
-        name: HF name. Experts are per-expert tensors (``...experts.<e>.gate_proj.weight``).
-        shape: Global shape.
-        dtype: Wire dtype; the receiver gets exactly this.
-        sources: Trainer ranks holding it. Each row is a run of consecutive ranks that together hold the
-            whole tensor, split along ``split_dim`` when the row has several ranks; rows are replicas.
-        split_dim: Dim a source row splits; ``None`` when each source rank holds the tensor whole.
-        tp_dim: Dim a tensor-parallel rollout splits; ``None`` keeps it whole on every rollout rank.
-        expert: Global expert index, or ``None`` for a non-expert tensor.
-        reshard: Route; ``False`` is the collective route (full tensors from Bridge's export).
-        bucket: Submission group; the entries of a bucket go in one ``nccl.m2n`` group.
-    """
-
-    name: str
-    shape: tuple[int, ...]
+    resolved_name: str
+    src_ranks: tuple[int, ...]
+    dst_ranks: tuple[int, ...]
+    global_shape: tuple[int, ...]
+    src_local_shape: tuple[int, ...]
+    dst_local_shape: tuple[int, ...]
     dtype: torch.dtype
-    sources: Mesh
-    split_dim: int | None
-    tp_dim: int | None
-    expert: int | None
-    reshard: bool
-    bucket: int = 0
+    src_shard_dim: int | None
+    dst_shard_dim: int | None
+    dst_mesh: RankGrid | None = None
+    wire_flat: bool = False
+    part_index: int = 0
+    part_count: int = 1
 
-
-@dataclass(frozen=True)
-class RefitAtom:
-    """Representing one ``nccl.m2n`` reshard: ``entry`` from one source row to one block of rollout ranks.
-    One RefitEntry can be split into one or multiple RefitAtoms.
-
-    Attributes:
-        entry: The tensor.
-        src: The source row, as a one-row rank grid, split along ``src_dim`` (``None``: held whole).
-        src_dim: Split dim of the source row.
-        dst: The destination block; several rows when a tensor-parallel rollout splits along ``dst_dim``.
-        dst_dim: Split dim within each destination row (``None``: every rank receives it whole).
-    """
-
-    entry: RefitEntry
-    src: Mesh
-    src_dim: int | None
-    dst: Mesh
-    dst_dim: int | None
+    @property
+    def effective_dst_mesh(self) -> RankGrid:
+        """Destination rank grid (2-D when ``dst_mesh`` is set, otherwise 1-D ``(dst_ranks,)``)."""
+        return self.dst_mesh if self.dst_mesh is not None else (self.dst_ranks,)
 
 
 @dataclass(frozen=True)
 class RefitPlan:
-    """Every tensor a refit moves, in issue order, and the sizes of the two sides."""
+    """Batched sequence of ``RefitSpec``s shared between trainer and rollout over JSON."""
 
-    trainer_world_size: int
-    layout: RolloutLayout
-    num_experts: int
-    entries: tuple[RefitEntry, ...]
+    src_world_size: int
+    dst_world_size: int
+    batches: tuple[tuple[RefitSpec, ...], ...]
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def num_buckets(self) -> int:
-        """Number of submission groups."""
-        return self.entries[-1].bucket + 1 if self.entries else 0
+    def num_batches(self) -> int:
+        """Number of ``nccl.m2n.group()`` submission batches."""
+        return len(self.batches)
 
-    def atoms(self) -> list[list[RefitAtom]]:
-        """Per bucket, the atoms every rank issues, in order; both sides derive the same list.
-
-        One atom bucket corresponds to one nccl.m2n.group().
-        Each destination block reads from one source row; blocks rotate over the replicas to spread the load.
-        """
-        buckets: list[list[RefitAtom]] = [[] for _ in range(self.num_buckets)]
-        for entry in self.entries:
-            for i, (dst, dst_dim) in enumerate(self._targets(entry)):
-                src = entry.sources[i % len(entry.sources)]
-                buckets[entry.bucket].append(RefitAtom(entry, (src,), entry.split_dim, dst, dst_dim))
-        return buckets
-
-    def _targets(self, entry: RefitEntry) -> list[tuple[Mesh, int | None]]:
-        """Destination blocks of ``entry``: contiguous blocks of rollout ranks, each with its split dim.
-
-        Currently, only rollout with EP > 1 produces multiple atoms.
-        """
-        offset, layout = self.trainer_world_size, self.layout
-        ranks = tuple(range(offset, offset + layout.world_size))
-        if entry.expert is not None and layout.expert_parallel_size > 1:
-            owner = entry.expert // (self.num_experts // layout.expert_parallel_size)
-            return [
-                (((offset + r,),), None) for r in range(layout.world_size) if r % layout.expert_parallel_size == owner
-            ]
-        tp = layout.tensor_parallel_size
-        if entry.reshard and entry.tp_dim is not None and tp > 1:
-            return [(tuple(ranks[i : i + tp] for i in range(0, len(ranks), tp)), entry.tp_dim)]
-        return [((ranks,), None)]
+    @property
+    def specs(self) -> tuple[RefitSpec, ...]:
+        """All specs in issue order across batches."""
+        return tuple(spec for batch in self.batches for spec in batch)
 
     def encode(self) -> bytes:
-        """Serialize for the rollout; plain JSON rather than pickle, so no Megatron class is needed to read it."""
-        entries = [
+        """Serialize to plain JSON so rollout processes do not need Megatron classes to decode."""
+        encoded_batches = [
             [
-                e.name,
-                e.shape,
-                str(e.dtype).removeprefix("torch."),
-                e.sources,
-                e.split_dim,
-                e.tp_dim,
-                e.expert,
-                e.reshard,
-                e.bucket,
+                [
+                    s.resolved_name,
+                    s.src_ranks,
+                    s.dst_ranks,
+                    s.global_shape,
+                    s.src_local_shape,
+                    s.dst_local_shape,
+                    str(s.dtype).removeprefix("torch."),
+                    s.src_shard_dim,
+                    s.dst_shard_dim,
+                    s.dst_mesh,
+                    s.wire_flat,
+                    s.part_index,
+                    s.part_count,
+                ]
+                for s in batch
             ]
-            for e in self.entries
+            for batch in self.batches
         ]
         return json.dumps(
             {
-                "trainers": self.trainer_world_size,
-                "layout": asdict(self.layout),
-                "experts": self.num_experts,
-                "entries": entries,
+                "src_world": self.src_world_size,
+                "dst_world": self.dst_world_size,
+                "metadata": self.metadata,
+                "batches": encoded_batches,
             }
         ).encode()
 
@@ -200,32 +156,51 @@ class RefitPlan:
     def decode(cls, data: bytes) -> RefitPlan:
         """Inverse of ``encode``."""
         raw = json.loads(data)
-        entries = tuple(
-            RefitEntry(
-                name,
-                tuple(shape),
-                getattr(torch, dtype),
-                tuple(map(tuple, sources)),
-                split,
-                tp_dim,
-                expert,
-                reshard,
-                bucket,
+        batches = tuple(
+            tuple(
+                RefitSpec(
+                    resolved_name=name,
+                    src_ranks=tuple(src_ranks),
+                    dst_ranks=tuple(dst_ranks),
+                    global_shape=tuple(global_shape),
+                    src_local_shape=tuple(src_local_shape),
+                    dst_local_shape=tuple(dst_local_shape),
+                    dtype=getattr(torch, dtype),
+                    src_shard_dim=src_shard_dim,
+                    dst_shard_dim=dst_shard_dim,
+                    dst_mesh=tuple(map(tuple, dst_mesh)) if dst_mesh is not None else None,
+                    wire_flat=wire_flat,
+                    part_index=part_index,
+                    part_count=part_count,
+                )
+                for (
+                    name,
+                    src_ranks,
+                    dst_ranks,
+                    global_shape,
+                    src_local_shape,
+                    dst_local_shape,
+                    dtype,
+                    src_shard_dim,
+                    dst_shard_dim,
+                    dst_mesh,
+                    wire_flat,
+                    part_index,
+                    part_count,
+                ) in batch
             )
-            for name, shape, dtype, sources, split, tp_dim, expert, reshard, bucket in raw["entries"]
+            for batch in raw["batches"]
         )
-        return cls(raw["trainers"], RolloutLayout(**raw["layout"]), raw["experts"], entries)
+        return cls(
+            src_world_size=raw["src_world"],
+            dst_world_size=raw["dst_world"],
+            batches=batches,
+            metadata=raw.get("metadata", {}),
+        )
 
 
 class _Watchdog:
-    """Aborts the channel unless the refit it guards completes within ``timeout_s`` of starting.
-
-    It covers the host side too: when a peer is gone, recording an M2N group can block before any
-    event exists, and only an abort from another thread unblocks it. Some blocks are CUDA driver calls
-    an abort cannot interrupt (``cuMemMap`` of a dead peer's memory while the first group registers
-    its staging window), so if the refit is still stuck ``abort_grace_s`` after the abort, the process
-    exits, as torch's NCCL watchdog does.
-    """
+    """Aborts the channel unless the refit it guards completes within ``timeout_s`` of starting."""
 
     abort_grace_s = 30.0
 
@@ -244,7 +219,7 @@ class _Watchdog:
         self.fired = True
         threading.Thread(target=channel.abort, daemon=True).start()
         if not self._done.wait(self.abort_grace_s):
-            logger.critical(f"{self.error()} The refit stayed blocked after the abort; exiting the process.")
+            logger.critical("%s The refit stayed blocked after the abort; exiting the process.", self.error())
             os._exit(1)
 
     def stop(self) -> None:
@@ -256,13 +231,7 @@ class _Watchdog:
 
 @dataclass
 class RefitHandle:
-    """Completion of one ``send`` or ``receive``, recorded on the refit stream.
-
-    When the refit had a timeout and missed it (a peer died or never joined), the communicator is aborted
-    and ``synchronize`` raises ``TimeoutError``; both sides must then reconnect, since M2N is fail-stop.
-    If nothing raises within ``_Watchdog.abort_grace_s`` of the abort (the host is stuck in a driver
-    call, or nobody synchronizes), the process exits instead.
-    """
+    """Completion of one asynchronous M2N send or receive, recorded on the refit stream."""
 
     event: torch.cuda.Event
     watchdog: _Watchdog | None = None
@@ -283,55 +252,41 @@ class RefitHandle:
             raise self.watchdog.error()
 
 
-# ---- geometry: shapes and M2N descriptors of one rank -------------------------------
-
-
-def _local_shape(shape: tuple[int, ...], mesh: Mesh, dim: int | None) -> tuple[int, ...]:
-    if dim is None:
-        return shape
-    parts = len(mesh[0])
-    if shape[dim] % parts:
-        raise ValueError(f"dim {dim} of {shape} does not split evenly over {parts} ranks.")
-    return shape[:dim] + (shape[dim] // parts,) + shape[dim + 1 :]
-
-
 @dataclass(frozen=True)
-class _Side:
+class _CompiledSide:
     mesh: Any  # nccl.m2n.Mesh
     placements: tuple[Any, ...]
-    wire_shape: tuple[int, ...]  # what M2N moves; collective tensors travel flat
-    shape: tuple[int, ...]  # the local logical shape the caller sees
+    wire_shape: tuple[int, ...]
+    shape: tuple[int, ...]
     member: bool
 
 
 class _Channel:
-    """The communicator, the M2N handle, the refit stream and the compiled atoms of one rank."""
+    """Single-communicator NCCL M2N channel executing a batched ``RefitPlan`` on a side stream."""
 
-    def __init__(self, plan: RefitPlan, rank: int, comm, store: Any) -> None:
+    def __init__(self, plan: RefitPlan, rank: int, comm: Any, store: Any) -> None:
         from nccl import m2n
 
         self.plan = plan
         self.rank = rank
         self.comm = comm
-        self.store = store  # the master side must outlive the rendezvous
+        self.store = store  # master rank must keep the TCPStore alive across rendezvous
         self.handle = m2n.init()
         self.aborted = False
         self.stream = torch.cuda.Stream()
-        # One bucket corresponds to one nccl.m2n.group()
-        self.buckets = [[self._compile(atom) for atom in atoms] for atoms in plan.atoms()]
+        self.batches = [[self._compile(spec) for spec in batch] for batch in plan.batches]
 
     @classmethod
-    def connect(cls, address: str, port: int, rank: int, *, plan: RefitPlan | None, timeout_s: float) -> _Channel:
-        """Rendezvous through the trainer rank 0's TCP store and build the M+N communicator.
-
-        The trainer's rank 0 (``plan`` given and ``rank == 0``) hosts the store and publishes the plan and
-        the NCCL id; every other rank reads them. A rollout rank passes ``plan=None`` and its rollout index.
-
-        Both ends then run one full warm-up refit (``RefitSender`` / ``RefitReceiver`` constructors). The
-        first M2N group registers its NCCL windows, mapping every peer's memory with driver calls
-        (cuMemMap) an abort cannot interrupt; after the warm-up, a peer that dies during ``refit()`` leaves
-        only abortable work, so the caller gets ``TimeoutError``.
-        """
+    def connect(
+        cls,
+        address: str,
+        port: int,
+        rank: int,
+        *,
+        plan: RefitPlan | None,
+        timeout_s: float,
+    ) -> _Channel:
+        """Rendezvous through trainer rank 0's TCPStore and build the M+N NCCL communicator."""
         from nccl.core.communicator import Communicator
         from nccl.core.utils import UniqueId, get_unique_id
 
@@ -344,53 +299,57 @@ class _Channel:
             store.set("refit/nccl_id", get_unique_id().as_bytes)
         if plan is None:
             plan = RefitPlan.decode(store.get("refit/plan"))
-            rank += plan.trainer_world_size
+            rank += plan.src_world_size
+
         unique_id = UniqueId.from_bytes(store.get("refit/nccl_id"))
-        world_size = plan.trainer_world_size + plan.layout.world_size
+        world_size = plan.src_world_size + plan.dst_world_size
         comm = Communicator.init(nranks=world_size, rank=rank, unique_id=unique_id)
         return cls(plan, rank, comm, store)
 
-    def _compile(self, atom: RefitAtom) -> tuple[RefitEntry, _Side, _Side]:
+    def _compile(self, spec: RefitSpec) -> tuple[RefitSpec, _CompiledSide, _CompiledSide]:
         from nccl import m2n
 
-        entry = atom.entry
-
-        def side(mesh: Mesh, dim: int | None) -> _Side:
-            inner = m2n.Shard(dim) if dim is not None else m2n.Replicate()
-            two_d = len(mesh) > 1
-            shape = _local_shape(entry.shape, mesh, dim)
-            # M2N handles at most 3 dims; whole tensors can travel flat.
-            wire = shape if entry.reshard else (int(torch.Size(shape).numel()),)
-            return _Side(
-                mesh=m2n.Mesh.from_ranks(mesh if two_d else mesh[0]),
+        def _compile_side(grid: RankGrid, shape: tuple[int, ...], shard_dim: int | None) -> _CompiledSide:
+            two_d = len(grid) > 1
+            effective_dim = shard_dim if shard_dim is not None and len(grid[0]) > 1 else None
+            inner = m2n.Shard(effective_dim) if effective_dim is not None else m2n.Replicate()
+            # M2N handles at most 3 dims; whole/collective tensors travel flat.
+            wire = (int(prod(shape)),) if spec.wire_flat else shape
+            return _CompiledSide(
+                mesh=m2n.Mesh.from_ranks(grid if two_d else grid[0]),
                 placements=(m2n.Replicate(), inner) if two_d else (inner,),
                 wire_shape=wire,
                 shape=shape,
-                member=any(self.rank in row for row in mesh),
+                member=any(self.rank in row for row in grid),
             )
 
-        return entry, side(atom.src, atom.src_dim), side(atom.dst, atom.dst_dim)
+        src = _compile_side((spec.src_ranks,), spec.src_local_shape, spec.src_shard_dim)
+        dst = _compile_side(spec.effective_dst_mesh, spec.dst_local_shape, spec.dst_shard_dim)
+        return spec, src, dst
 
-    def issue(self, bucket: int, sources: dict[str, torch.Tensor], destinations: dict[str, torch.Tensor]) -> None:
-        """Record one bucket's atoms as one group; the dicts hold this rank's buffers by HF name."""
+    def issue(
+        self,
+        batch: int,
+        sources: Mapping[str, torch.Tensor],
+        destinations: Mapping[str, torch.Tensor],
+    ) -> None:
+        """Record one batch's specs as a single ``m2n.group()`` on ``self.stream``."""
         from nccl import m2n
 
         with m2n.group():
-            for entry, src, dst in self.buckets[bucket]:
+            for spec, src, dst in self.batches[batch]:
                 descriptors = []
                 for side, buffers in ((src, sources), (dst, destinations)):
-                    buffer = buffers[entry.name] if side.member else None
+                    buffer = buffers[spec.resolved_name] if side.member else None
                     if buffer is not None:
-                        if buffer.dtype != entry.dtype or tuple(buffer.shape) != side.shape:
+                        if buffer.dtype != spec.dtype or tuple(buffer.shape) != side.shape:
                             raise ValueError(
-                                f"{entry.name}: buffer {tuple(buffer.shape)} {buffer.dtype}, "
-                                f"expected {side.shape} {entry.dtype}."
+                                f"{spec.resolved_name}: buffer {tuple(buffer.shape)} {buffer.dtype}, "
+                                f"expected {side.shape} {spec.dtype}."
                             )
                         buffer = buffer.view(side.wire_shape)
                     descriptors.append(
-                        m2n.DistTensor(
-                            buffer, side.wire_shape, entry.dtype, mesh=side.mesh, placements=side.placements
-                        )
+                        m2n.DistTensor(buffer, side.wire_shape, spec.dtype, mesh=side.mesh, placements=side.placements)
                     )
                 self.handle.reshard(self.comm, *descriptors, stream=self.stream)
 
@@ -402,7 +361,7 @@ class _Channel:
 
     @contextlib.contextmanager
     def guarded(self, timeout_s: float | None) -> Iterator[_Watchdog | None]:
-        """Arm a watchdog for one refit and turn a failure it caused into ``TimeoutError``."""
+        """Arm a watchdog for one refit and convert watchdog-triggered aborts into ``TimeoutError``."""
         if self.aborted:
             raise RuntimeError("The refit channel was aborted; reconnect both sides.")
         watchdog = _Watchdog(self, timeout_s) if timeout_s is not None else None
@@ -437,15 +396,35 @@ class _View:
         return self.spec.select(self.param.detach())
 
 
-def _reshard_views(tasks: list[Any], pg_collection: Any) -> tuple[dict[str, _View], list[tuple]]:
-    """This rank's HF views that can go shard-to-shard, and the facts the plan needs about each.
+def _natural_key(name: str) -> tuple:
+    return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name))
 
-    A view qualifies when Bridge declares the parameter a canonical local HF view and the parameter is a
-    plain 2-D weight split, if at all, evenly along one dim (``partition_stride`` 1) by TP or expert TP.
-    """
+
+def _is_contiguous_mesh(mesh: tuple[int, ...]) -> bool:
+    return bool(mesh) and mesh == tuple(range(mesh[0], mesh[0] + len(mesh)))
+
+
+def _split_shape(shape: tuple[int, ...], dim: int, parts: int) -> tuple[int, ...]:
+    if shape[dim] % parts:
+        raise ValueError(f"dim {dim} of {shape} does not split evenly over {parts} ranks.")
+    return shape[:dim] + (shape[dim] // parts,) + shape[dim + 1 :]
+
+
+def _reshard_views(tasks: list[Any], pg_collection: Any) -> tuple[dict[str, _View], list[Any]]:
+    """This rank's HF views that can go shard-to-shard, as MCore ``ParameterMetadata`` entries."""
+    from megatron.core.resharding import ParameterMetadata
+
     rank = torch.distributed.get_rank()
+    rank_list_cache: dict[tuple[int, ...], list[int]] = {}
+
+    def _dedup(ranks: list[int]) -> list[int]:
+        key = tuple(ranks)
+        if key not in rank_list_cache:
+            rank_list_cache[key] = list(key)
+        return rank_list_cache[key]
+
     views: dict[str, _View] = {}
-    reports: list[tuple] = []
+    metadata: list[ParameterMetadata] = []
     for task in tasks:
         param = task.param_weight
         if (
@@ -457,80 +436,244 @@ def _reshard_views(tasks: list[Any], pg_collection: Any) -> tuple[dict[str, _Vie
             or getattr(param, "partition_stride", 1) != 1
         ):
             continue
+
         specs = task.local_hf_param_specs()
         expert = not getattr(param, "allreduce", True)
-        index, count, tp_dim = 0, 1, None
-        if getattr(param, "tensor_model_parallel", False):
-            group = pg_collection.expt_tp if expert else pg_collection.tp
-            index, count, tp_dim = group.rank(), group.size(), param.partition_dim
+        is_tp = bool(getattr(param, "tensor_model_parallel", False))
+        partition_dim = int(getattr(param, "partition_dim", 0)) if is_tp else 0
+
+        if is_tp:
+            tp_group = pg_collection.expt_tp if expert else pg_collection.tp
+            tp_ranks = _dedup(torch.distributed.get_process_group_ranks(tp_group))
+        else:
+            tp_ranks = _dedup([rank])
+
+        dp_group = getattr(pg_collection, "expt_dp" if expert else "dp", None)
+        dp_ranks = _dedup(torch.distributed.get_process_group_ranks(dp_group)) if dp_group is not None else None
+
         for spec in specs:
             match = _EXPERT_INDEX.search(spec.name)
             expert_index = int(match.group(1)) if expert and match else None
             views[spec.name] = _View(param, spec)
             shape = tuple(spec.selected_shape(param.shape))
-            reports.append(
-                (spec.name, shape, param.dtype, tp_dim, count, expert_index, index, rank, task.global_param_name)
+            metadata.append(
+                ParameterMetadata(
+                    name=task.global_param_name,
+                    shape=shape,
+                    dtype=param.dtype,
+                    element_size=param.element_size(),
+                    is_tp=is_tp,
+                    partition_dim=partition_dim,
+                    partition_stride=1,
+                    is_ep=expert_index is not None,
+                    owner_rank=rank,
+                    tensor_parallel_group_ranks=tp_ranks,
+                    data_parallel_group_ranks=dp_ranks,
+                    resolved_name=spec.name,
+                    global_expert_index=expert_index,
+                )
             )
-    return views, reports
+    return views, metadata
 
 
-def _natural_key(name: str) -> tuple:
-    return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name))
+def _build_m2n_plan(
+    trainer_world_size: int,
+    layout: RolloutLayout,
+    src_metadata_by_rank: list[list[Any]],
+    collective_tensors: list[tuple[str, tuple[int, ...], torch.dtype]],
+    *,
+    execution_batch_bytes: int,
+    my_rank: int = 0,
+) -> RefitPlan:
+    """Build a ``RefitPlan`` directly from MCore's ``TensorReshardSpec`` planner and grouper."""
+    from megatron.core.resharding import (
+        ParameterMetadata,
+        build_tensor_reshard_specs,
+        collapse_2d_dst_specs,
+        global_shape_for_mesh,
+        group_tensor_reshard_specs,
+        tensor_mesh,
+        validate_native_mesh_metadata,
+    )
 
+    raw_src: dict[str, list[ParameterMetadata]] = {}
+    for rank_meta in src_metadata_by_rank:
+        for meta in rank_meta:
+            raw_src.setdefault(meta.resolved_name or meta.name, []).append(meta)
 
-def _reshard_entries(reports_by_rank: list[list[tuple]]) -> list[RefitEntry]:
-    """Merge every trainer rank's reports into entries, in natural name order.
+    src_param_metadata: dict[str, list[ParameterMetadata]] = {}
+    reshard_meta: dict[str, tuple[tuple[int, ...], torch.dtype, int | None, int | None]] = {}
 
-    The order is rank-independent and keeps each layer's tensors (e.g. all its experts, whichever expert-parallel
-    rank holds them) together, so a bucket draws from every trainer rank and the rollout can finish a layer
-    (e.g. convert its experts into a kernel layout) before the next one arrives.
-    """
-    merged: dict[str, tuple[tuple, dict[int, list[int]]]] = {}
-    for reports in reports_by_rank:
-        for name, *meta, index, rank, _ in reports:
-            known, owners = merged.setdefault(name, (tuple(meta), {}))
-            if known != tuple(meta):
-                raise RuntimeError(f"Trainer ranks disagree on {name}: {known} vs {tuple(meta)}.")
-            owners.setdefault(index, []).append(rank)
+    for name, metas in raw_src.items():
+        by_mesh: dict[tuple[int, ...], dict[int, ParameterMetadata]] = {}
+        for meta in metas:
+            by_mesh.setdefault(tensor_mesh(meta), {})[meta.owner_rank] = meta
 
-    entries = []
-    for name, ((shape, dtype, tp_dim, count, expert), owners) in sorted(
-        merged.items(), key=lambda item: _natural_key(item[0])
-    ):
-        replicas = {len(ranks) for ranks in owners.values()}
-        if sorted(owners) != list(range(count)) or len(replicas) != 1:
-            raise RuntimeError(f"{name}: shards {sorted(owners)} of {count} with replica counts {replicas}.")
-        columns = [sorted(owners[s]) for s in range(count)]
-        rows = [tuple(column[i] for column in columns) for i in range(replicas.pop())]
-        # M2N meshes are contiguous rank runs; with TP innermost (Megatron's order) every row is one.
-        rows = [row for row in rows if row == tuple(range(row[0], row[0] + len(row)))]
-        if not rows:
-            raise RuntimeError(f"{name}: no replica's shards sit on consecutive ranks ({columns}).")
-        split = tp_dim if count > 1 else None
-        if split is not None:
-            shape = shape[:split] + (shape[split] * count,) + shape[split + 1 :]
-        entries.append(RefitEntry(name, shape, dtype, tuple(rows), split, tp_dim, expert, reshard=True))
-    return entries
+        contiguous_meshes = sorted(mesh for mesh in by_mesh if _is_contiguous_mesh(mesh))
+        if not contiguous_meshes:
+            raise RuntimeError(f"{name}: no replica's shards sit on consecutive ranks ({sorted(by_mesh)}).")
 
+        ref_sig = None
+        valid_metas: list[ParameterMetadata] = []
+        for mesh in contiguous_meshes:
+            replica_by_rank = by_mesh[mesh]
+            err = validate_native_mesh_metadata(name, "source", mesh, replica_by_rank)
+            if err is not None:
+                raise RuntimeError(err)
 
-def _assign_buckets(entries: list[RefitEntry], bucket_bytes: int) -> tuple[RefitEntry, ...]:
-    """Cut the entries into consecutive buckets of about ``bucket_bytes``; routes never share one."""
-    out, bucket, size = [], 0, 0
-    for entry in entries:
-        nbytes = torch.Size(entry.shape).numel() * entry.dtype.itemsize
-        if out and (size + nbytes > bucket_bytes or entry.reshard != out[-1].reshard):
-            bucket, size = bucket + 1, 0
-        size += nbytes
-        out.append(replace(entry, bucket=bucket))
-    return tuple(out)
+            first = replica_by_rank[mesh[0]]
+            sig = (
+                global_shape_for_mesh(first, mesh),
+                first.dtype,
+                first.partition_dim if first.is_tp else None,
+                first.global_expert_index,
+            )
+            if ref_sig is None:
+                ref_sig = sig
+            elif sig != ref_sig:
+                raise RuntimeError(f"Trainer ranks disagree on {name}: {ref_sig} vs {sig}.")
+
+            valid_metas.extend(replica_by_rank[r] for r in mesh)
+
+        assert ref_sig is not None
+        src_param_metadata[name] = valid_metas
+        reshard_meta[name] = ref_sig
+
+    num_experts = 1 + max((sig[3] for sig in reshard_meta.values() if sig[3] is not None), default=-1)
+    if layout.expert_parallel_size > 1 and num_experts % layout.expert_parallel_size:
+        raise ValueError(f"{num_experts} experts do not split over {layout.expert_parallel_size} ranks.")
+
+    all_trainers = list(range(trainer_world_size))
+    collective_order: dict[str, int] = {}
+    for idx, (name, shape, dtype) in enumerate(collective_tensors):
+        collective_order[name] = idx
+        src_param_metadata[name] = [
+            ParameterMetadata(
+                name=name,
+                shape=shape,
+                dtype=dtype,
+                element_size=dtype.itemsize,
+                is_tp=False,
+                owner_rank=r,
+                tensor_parallel_group_ranks=all_trainers,
+                resolved_name=name,
+            )
+            for r in all_trainers
+        ]
+
+    plan_metadata = {"layout": asdict(layout), "num_experts": num_experts}
+    if not src_param_metadata:
+        return RefitPlan(trainer_world_size, layout.world_size, (), metadata=plan_metadata)
+
+    offset = trainer_world_size
+    rollout_ranks = list(range(offset, offset + layout.world_size))
+    dst_by_rank: dict[int, dict[str, ParameterMetadata]] = {r: {} for r in rollout_ranks}
+
+    for name, (global_shape, dtype, tp_dim, expert) in reshard_meta.items():
+        if expert is not None and layout.expert_parallel_size > 1:
+            owner = expert // (num_experts // layout.expert_parallel_size)
+            for r in range(layout.world_size):
+                if r % layout.expert_parallel_size == owner:
+                    rank = offset + r
+                    dst_by_rank[rank][name] = ParameterMetadata(
+                        name=name,
+                        shape=global_shape,
+                        dtype=dtype,
+                        element_size=dtype.itemsize,
+                        is_tp=False,
+                        is_ep=True,
+                        owner_rank=rank,
+                        tensor_parallel_group_ranks=[rank],
+                        resolved_name=name,
+                        global_expert_index=expert,
+                    )
+        elif tp_dim is not None and layout.tensor_parallel_size > 1:
+            tp = layout.tensor_parallel_size
+            local_shape = _split_shape(global_shape, tp_dim, tp)
+            for start in range(0, layout.world_size, tp):
+                group = rollout_ranks[start : start + tp]
+                for rank in group:
+                    dst_by_rank[rank][name] = ParameterMetadata(
+                        name=name,
+                        shape=local_shape,
+                        dtype=dtype,
+                        element_size=dtype.itemsize,
+                        is_tp=True,
+                        partition_dim=tp_dim,
+                        owner_rank=rank,
+                        tensor_parallel_group_ranks=group,
+                        resolved_name=name,
+                    )
+        else:
+            for rank in rollout_ranks:
+                dst_by_rank[rank][name] = ParameterMetadata(
+                    name=name,
+                    shape=global_shape,
+                    dtype=dtype,
+                    element_size=dtype.itemsize,
+                    is_tp=False,
+                    is_ep=expert is not None,
+                    owner_rank=rank,
+                    tensor_parallel_group_ranks=rollout_ranks,
+                    resolved_name=name,
+                    global_expert_index=expert,
+                )
+
+    for name, shape, dtype in collective_tensors:
+        for rank in rollout_ranks:
+            dst_by_rank[rank][name] = ParameterMetadata(
+                name=name,
+                shape=shape,
+                dtype=dtype,
+                element_size=dtype.itemsize,
+                is_tp=False,
+                owner_rank=rank,
+                tensor_parallel_group_ranks=rollout_ranks,
+                resolved_name=name,
+            )
+
+    reshard_names = frozenset(reshard_meta)
+
+    def _plan_sort_key(spec: Any) -> tuple:
+        if spec.resolved_name in reshard_names:
+            return (0, _natural_key(spec.resolved_name), spec.part_index, spec.dst_ranks)
+        return (1, (collective_order[spec.resolved_name],), spec.part_index, spec.dst_ranks)
+
+    specs, error = build_tensor_reshard_specs(dst_by_rank, src_param_metadata, my_rank, sort_key=_plan_sort_key)
+    if specs is None:
+        raise RuntimeError(f"Failed to build refit plan: {error}")
+
+    collapsed = collapse_2d_dst_specs(specs)
+    grouped = group_tensor_reshard_specs(
+        collapsed, execution_batch_bytes, group_boundary_key=lambda spec: spec.resolved_name in reshard_names
+    )
+    batches = tuple(
+        tuple(
+            RefitSpec(
+                resolved_name=s.resolved_name,
+                src_ranks=s.src_ranks,
+                dst_ranks=s.dst_ranks,
+                global_shape=s.global_shape,
+                src_local_shape=s.src_local_shape,
+                dst_local_shape=s.dst_local_shape,
+                dtype=s.dtype,
+                src_shard_dim=s.src_shard_dim,
+                dst_shard_dim=s.dst_shard_dim,
+                dst_mesh=s.dst_mesh,
+                wire_flat=s.resolved_name not in reshard_names,
+                part_index=s.part_index,
+                part_count=s.part_count,
+            )
+            for param_specs in batch
+            for s in param_specs
+        )
+        for batch in grouped
+    )
+    return RefitPlan(trainer_world_size, layout.world_size, batches, metadata=plan_metadata)
 
 
 class RefitSender:
-    """The trainer's end of the refit channel; built by ``TrainingEngine.connect_rollout`` on every rank.
-
-    Construction is collective over the trainer ranks (it gathers the reshard views and runs one export of
-    the collective tensors to learn their names and shapes) and then waits for every rollout rank.
-    """
+    """The trainer's end of the refit channel; built by ``TrainingEngine.connect_rollout`` on every rank."""
 
     def __init__(
         self,
@@ -541,10 +684,15 @@ class RefitSender:
         address: str,
         port: int,
         layout: RolloutLayout,
-        bucket_bytes: int,
+        execution_batch_bytes: int,
         merged_adapters: bool,
         timeout_s: float,
     ) -> None:
+        import nccl.core as nccl_core
+        from megatron.core.resharding import validate_nccl_version
+
+        validate_nccl_version(nccl_core)
+
         self._model = model
         self._bridge = export_state.bridge
         if export_state.tasks is None:
@@ -552,25 +700,25 @@ class RefitSender:
         tasks = export_state.tasks
 
         # LoRA weights are only correct after Bridge merges the adapters, so they all take the collective route.
-        self._views, reports = ({}, []) if merged_adapters else _reshard_views(tasks, pg_collection)
+        self._views, metadata = ({}, []) if merged_adapters else _reshard_views(tasks, pg_collection)
         world_size = torch.distributed.get_world_size()
-        reports_by_rank: list[list[tuple]] = [[] for _ in range(world_size)]
-        torch.distributed.all_gather_object(reports_by_rank, reports)
-        resharded = {report[-1] for reports in reports_by_rank for report in reports}
+        rank = torch.distributed.get_rank()
+        metadata_by_rank: list[list[Any]] = [[] for _ in range(world_size)]
+        torch.distributed.all_gather_object(metadata_by_rank, metadata)
+        resharded = {meta.name for rank_meta in metadata_by_rank for meta in rank_meta}
         self._collective_tasks = [task for task in tasks if task.global_param_name not in resharded]
 
-        trainers = (tuple(range(world_size)),)
-        collective = [
-            RefitEntry(name, tuple(tensor.shape), tensor.dtype, trainers, None, None, None, reshard=False)
-            for name, tensor in self._export()
-        ]
-        entries = _assign_buckets(_reshard_entries(reports_by_rank) + collective, bucket_bytes)
-        num_experts = 1 + max((entry.expert for entry in entries if entry.expert is not None), default=-1)
-        if layout.expert_parallel_size > 1 and num_experts % layout.expert_parallel_size:
-            raise ValueError(f"{num_experts} experts do not split over {layout.expert_parallel_size} ranks.")
-        plan = RefitPlan(world_size, layout, num_experts, entries)
-        self._channel = _Channel.connect(address, port, torch.distributed.get_rank(), plan=plan, timeout_s=timeout_s)
-        self.send(timeout_s).synchronize()  # warm-up: see _Channel.connect
+        collective = [(name, tuple(tensor.shape), tensor.dtype) for name, tensor in self._export()]
+        plan = _build_m2n_plan(
+            world_size,
+            layout,
+            metadata_by_rank,
+            collective,
+            execution_batch_bytes=execution_batch_bytes,
+            my_rank=rank,
+        )
+        self._channel = _Channel.connect(address, port, rank, plan=plan, timeout_s=timeout_s)
+        self.send(timeout_s).synchronize()  # warm-up: registers NCCL M2N windows before real refits
 
     @property
     def plan(self) -> RefitPlan:
@@ -592,12 +740,7 @@ class RefitSender:
         )
 
     def send(self, timeout_s: float | None = None) -> RefitHandle:
-        """Enqueue one refit of the current weights; collective over the trainer and the rollout.
-
-        The reshard buckets read the parameters in place, so the weights must not change until the
-        returned handle completes (``TrainingEngine`` orders its updates after it). ``timeout_s`` bounds
-        the whole refit, issue and transfer; see ``RefitHandle``.
-        """
+        """Enqueue one refit of the current weights; collective over the trainer and the rollout."""
         channel = self._channel
         with channel.guarded(timeout_s) as watchdog:
             self._issue()
@@ -606,22 +749,28 @@ class RefitSender:
     def _issue(self) -> None:
         channel, current = self._channel, torch.cuda.current_stream()
         exported = self._export()
-        for bucket, atoms in enumerate(channel.buckets):
-            entries = list(dict.fromkeys(entry for entry, _, _ in atoms))
+        for batch, compiled in enumerate(channel.batches):
+            specs = list(dict.fromkeys(spec for spec, _, _ in compiled))
             buffers: dict[str, torch.Tensor] = {}
-            for entry in entries:
-                if entry.reshard:
-                    if entry.name in self._views:
-                        buffers[entry.name] = self._views[entry.name].tensor()
+            for spec in specs:
+                if not spec.wire_flat:
+                    if spec.resolved_name in self._views:
+                        buffers[spec.resolved_name] = self._views[spec.resolved_name].tensor()
                     continue
                 name, tensor = next(exported)
-                if name != entry.name or tuple(tensor.shape) != entry.shape or tensor.dtype != entry.dtype:
-                    raise RuntimeError(f"Export produced {name} {tuple(tensor.shape)}, the plan expects {entry}.")
+                if (
+                    name != spec.resolved_name
+                    or tuple(tensor.shape) != spec.global_shape
+                    or tensor.dtype != spec.dtype
+                ):
+                    raise RuntimeError(f"Export produced {name} {tuple(tensor.shape)}, the plan expects {spec}.")
                 buffers[name] = tensor.contiguous()
+
             channel.stream.wait_stream(current)
-            channel.issue(bucket, buffers, {})
+            channel.issue(batch, buffers, {})
             for tensor in buffers.values():
                 tensor.record_stream(channel.stream)
+
         if next(exported, None) is not None:
             raise RuntimeError("Export produced more tensors than the plan holds.")
 
@@ -632,33 +781,23 @@ class RefitSender:
 
 # ---- rollout side ------------------------------------------------------------------------------------
 
-Destination = Callable[[RefitEntry, tuple[int, ...]], "torch.Tensor | None"]
+Destination = Callable[[RefitSpec, tuple[int, ...]], "torch.Tensor | None"]
 
 
 class RefitReceiver:
-    """One rollout rank's end of the refit channel; construct it on every rollout rank.
-
-    Construction blocks until the trainer has connected (``TrainingEngine.connect_rollout``) and every
-    rollout rank has joined the communicator, then drains one warm-up refit (current trainer weights,
-    discarded).
-
-    Args:
-        trainer_addr: Rendezvous host, the trainer's rank 0, as given to ``connect_rollout``.
-        trainer_port: Rendezvous port, as given to ``connect_rollout``.
-        rank: This rank's index among the rollout ranks, ``0 <= rank < layout.world_size``.
-        layout: The rollout layout; must equal the trainer's.
-        timeout_s: Rendezvous timeout.
-    """
+    """One rollout rank's end of the refit channel; construct it on every rollout rank."""
 
     def __init__(
         self, trainer_addr: str, trainer_port: int, rank: int, layout: RolloutLayout, *, timeout_s: float = 1800
     ) -> None:
         self._channel = _Channel.connect(trainer_addr, trainer_port, rank, plan=None, timeout_s=timeout_s)
-        if self.plan.layout != layout:
+        expected_layout = asdict(layout)
+        actual_layout = self.plan.metadata.get("layout")
+        if actual_layout != expected_layout:
             self.close()
-            raise ValueError(f"The trainer planned for {self.plan.layout}; this rollout is {layout}.")
-        # Warm-up (see _Channel.connect). Holding every staged tensor until the end also grows the
-        # caching allocator to a full refit, so the first real receive does not pay for fresh cudaMalloc.
+            raise ValueError(f"The trainer planned for {actual_layout}; this rollout is {expected_layout}.")
+
+        # Warm-up registers NCCL M2N windows (uninterruptible cuMemMap) and pre-warms the allocator.
         warm_up = list(self.receive(timeout_s=timeout_s))
         self.synchronize()
         del warm_up
@@ -668,63 +807,57 @@ class RefitReceiver:
         """The plan both sides issue."""
         return self._channel.plan
 
-    def local_entries(self) -> list[tuple[RefitEntry, tuple[int, ...]]]:
-        """Entries this rank receives, with the local shape each arrives in (its TP shard, or whole)."""
-        return [(entry, dst.shape) for atoms in self._channel.buckets for entry, _, dst in atoms if dst.member]
+    def local_specs(self) -> list[tuple[RefitSpec, tuple[int, ...]]]:
+        """Specs this rank receives, paired with the local tensor shape each arrives in."""
+        return [(spec, dst.shape) for batch in self._channel.batches for spec, _, dst in batch if dst.member]
 
     def receive(
         self, destination: Destination | None = None, *, timeout_s: float | None = None
-    ) -> Iterator[tuple[RefitEntry, torch.Tensor]]:
-        """Receive one refit; every rollout rank calls it once per trainer ``refit()`` and drains it.
-
-        Bucket by bucket, it enqueues the transfer on the refit stream, orders the current stream after it,
-        and yields the bucket's staged tensors, so the iterator can go straight to the engine's weight
-        loader. The next bucket is enqueued before a bucket is yielded, so its transfer overlaps the
-        caller's loading. Once it is exhausted the current stream is ordered after the whole refit.
-
-        Args:
-            destination: ``destination(entry, local_shape)`` returns a contiguous tensor of that shape and
-                ``entry.dtype`` to receive into in place (a view of the engine's own weight, never
-                yielded), or ``None`` to receive into a staging buffer.
-            timeout_s: Bound on the whole receive, including the caller's work between yields; when it is
-                missed the channel is aborted and ``synchronize`` (or the next issue) raises ``TimeoutError``.
-
-        Yields:
-            ``(entry, tensor)`` for each staged tensor, in its local shape (its TP shard, or whole). Staging
-            buffers come from the caching allocator, so a caller that keeps them across refits makes every
-            receive grow the pool with fresh ``cudaMalloc`` calls; load and drop them, or pass ``destination``.
-        """
+    ) -> Iterator[tuple[RefitSpec, torch.Tensor]]:
+        """Receive one refit batch by batch, overlapping batch k+1 transfer with batch k loading."""
         channel, current = self._channel, torch.cuda.current_stream()
         with channel.guarded(timeout_s) as watchdog:
-            # Bucket k + 1 is enqueued before bucket k is yielded, so its transfer runs while the caller loads k.
-            pending: tuple[torch.cuda.Event, list[tuple[RefitEntry, torch.Tensor]]] | None = None
-            for bucket, atoms in enumerate(channel.buckets):
+            pending: tuple[torch.cuda.Event, list[tuple[RefitSpec, torch.Tensor]]] | None = None
+            for batch, compiled in enumerate(channel.batches):
                 buffers: dict[str, torch.Tensor] = {}
-                staged: list[tuple[RefitEntry, torch.Tensor]] = []
-                for entry, _, dst in atoms:
+                staged: list[tuple[RefitSpec, torch.Tensor]] = []
+                for spec, _, dst in compiled:
                     if not dst.member:
                         continue
-                    buffer = destination(entry, dst.shape) if destination is not None else None
+                    buffer = destination(spec, dst.shape) if destination is not None else None
                     if buffer is None:
-                        buffer = torch.empty(dst.shape, dtype=entry.dtype, device="cuda")
-                        staged.append((entry, buffer))
-                    buffers[entry.name] = buffer
+                        buffer = torch.empty(dst.shape, dtype=spec.dtype, device="cuda")
+                        staged.append((spec, buffer))
+                    buffers[spec.resolved_name] = buffer
+
                 channel.stream.wait_stream(current)
-                channel.issue(bucket, {}, buffers)
+                channel.issue(batch, {}, buffers)
                 landed = channel.stream.record_event()
                 if pending is not None:
                     current.wait_event(pending[0])
                     yield from pending[1]
                 pending = (landed, staged)
+
             if pending is not None:
                 current.wait_event(pending[0])
                 yield from pending[1]
         self._last = channel.fence(watchdog)
 
     def synchronize(self) -> None:
-        """Block the host until the last drained ``receive`` has landed; see ``RefitHandle``."""
+        """Block the host until the last drained ``receive`` has landed."""
         self._last.synchronize()
 
     def close(self) -> None:
         """Destroy the communicator."""
         self._channel.close()
+
+
+__all__ = [
+    "Destination",
+    "RefitHandle",
+    "RefitPlan",
+    "RefitReceiver",
+    "RefitSender",
+    "RefitSpec",
+    "RolloutLayout",
+]

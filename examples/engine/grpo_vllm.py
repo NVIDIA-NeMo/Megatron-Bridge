@@ -481,7 +481,7 @@ def _placement_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--rollout-address", default="127.0.0.1", help="Host of rank 0, reachable from the rollout")
     parser.add_argument("--rollout-port", type=int, default=29600, help="Refit rendezvous port; commands use +1")
-    parser.add_argument("--refit-bucket-mb", type=int, default=1024, help="Refit submission group size in MiB")
+    parser.add_argument("--refit-execution-batch-mb", type=int, default=1024, help="Refit execution batch size in MiB")
     parser.add_argument("--refit-timeout", type=float, default=600.0, help="Seconds one refit may take")
     parser.add_argument(
         "--rollout-timeout", type=float, default=4 * 3600.0, help="Seconds the two sides wait for each other"
@@ -498,7 +498,7 @@ def build_rollout(args: argparse.Namespace, policy: TrainingEngine, hf_path: str
             address=args.rollout_address,
             port=args.rollout_port,
             world_size=args.rollout_world,
-            bucket_bytes=args.refit_bucket_mb << 20,
+            execution_batch_bytes=args.refit_execution_batch_mb << 20,
             refit_timeout_s=args.refit_timeout,
             store_timeout_s=args.rollout_timeout,
         )

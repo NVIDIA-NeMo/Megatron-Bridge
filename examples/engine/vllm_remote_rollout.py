@@ -76,7 +76,7 @@ class RemoteVllmRollout:
         address: str,
         port: int,
         world_size: int,
-        bucket_bytes: int,
+        execution_batch_bytes: int,
         refit_timeout_s: float,
         store_timeout_s: float,
     ):
@@ -87,10 +87,12 @@ class RemoteVllmRollout:
         self.step = 0
         self.posted: list[str] = []
         start = time.perf_counter()
-        plan = policy.connect_rollout(address, port, RolloutLayout(world_size), bucket_bytes=bucket_bytes)
+        plan = policy.connect_rollout(
+            address, port, RolloutLayout(world_size), execution_batch_bytes=execution_batch_bytes
+        )
         print_rank_0(
             f"[remote] {world_size} rollout ranks connected in {time.perf_counter() - start:.1f} s: "
-            f"{len(plan.entries)} tensors in {plan.num_buckets} buckets"
+            f"{len(plan.specs)} tensors in {plan.num_batches} batches"
         )
 
     def _command(self, command: dict | None) -> int:
@@ -242,7 +244,7 @@ def serve() -> None:
         start = time.perf_counter()
         if command["op"] == "refit":
             staged = receiver.receive(timeout_s=args.refit_timeout)
-            vllm_weights.load_weights(runner, ((entry.name, tensor) for entry, tensor in staged))
+            vllm_weights.load_weights(runner, ((spec.resolved_name, tensor) for spec, tensor in staged))
             receiver.synchronize()
         else:
             mine = dict(command, prompts=command["prompts"][args.rank :: args.rollout_world])

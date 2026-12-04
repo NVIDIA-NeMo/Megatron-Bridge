@@ -1091,7 +1091,7 @@ class TrainingEngine:
         port: int,
         layout: RolloutLayout,
         *,
-        bucket_bytes: int = 1 << 30,
+        execution_batch_bytes: int = 1 << 30,
         timeout_s: float = 1800,
     ) -> RefitPlan:
         """Connect to rollout ranks on other GPUs for ``refit``; see ``megatron.bridge.engine.refit``.
@@ -1106,7 +1106,7 @@ class TrainingEngine:
             address: Host of rank 0, reachable from every rollout rank.
             port: Free port on that host for the rendezvous store.
             layout: How the rollout ranks hold the weights; the rollout passes the same value.
-            bucket_bytes: Bytes per submission group; the receiver stages at most this much at once.
+            execution_batch_bytes: Bytes per submission batch; the receiver stages at most this much at once.
             timeout_s: Rendezvous timeout.
 
         Returns:
@@ -1127,7 +1127,7 @@ class TrainingEngine:
             address=address,
             port=port,
             layout=layout,
-            bucket_bytes=bucket_bytes,
+            execution_batch_bytes=execution_batch_bytes,
             merged_adapters=self._peft is not None,
             timeout_s=timeout_s,
         )

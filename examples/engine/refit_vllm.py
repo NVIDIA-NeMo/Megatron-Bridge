@@ -77,7 +77,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--lora", action="store_true", help="Trainer is a LoRA engine (merged refit)")
     parser.add_argument("--perturb", type=float, default=1e-3, help="Std of the noise added to every weight")
     parser.add_argument("--refits", type=int, default=5)
-    parser.add_argument("--bucket-mb", type=int, default=1024)
+    parser.add_argument("--execution-batch-mb", type=int, default=1024)
     parser.add_argument("--timeout", type=float, default=600.0, help="Seconds one refit may take")
     parser.add_argument("--seq-length", type=int, default=1024, help="Trainer sequence length")
     parser.add_argument("--num-prompts", type=int, default=16)
@@ -215,14 +215,15 @@ def run_trainer(args: argparse.Namespace) -> None:
 
     start = time.perf_counter()
     plan = engine.connect_rollout(
-        args.address, args.port, RolloutLayout(args.rollout_world), bucket_bytes=args.bucket_mb << 20
+        args.address, args.port, RolloutLayout(args.rollout_world), execution_batch_bytes=args.execution_batch_mb << 20
     )
     routes = {True: [0, 0], False: [0, 0]}
-    for entry in plan.entries:
-        routes[entry.reshard][0] += 1
-        routes[entry.reshard][1] += torch.Size(entry.shape).numel() * entry.dtype.itemsize
+    for spec in plan.specs:
+        is_reshard = not spec.wire_flat
+        routes[is_reshard][0] += 1
+        routes[is_reshard][1] += torch.Size(spec.global_shape).numel() * spec.dtype.itemsize
     print_rank_0(
-        f"[refit] connected in {time.perf_counter() - start:.1f} s: {plan.num_buckets} buckets, "
+        f"[refit] connected in {time.perf_counter() - start:.1f} s: {plan.num_batches} batches, "
         f"reshard {routes[True][0]} tensors {routes[True][1] / 2**30:.2f} GiB, "
         f"collective {routes[False][0]} tensors {routes[False][1] / 2**30:.2f} GiB"
     )
@@ -355,7 +356,7 @@ def run_rollout(args: argparse.Namespace) -> None:
                     in_receive[0] += time.perf_counter() - tick
                     if item is None:
                         return
-                    yield item[0].name, item[1]
+                    yield item[0].resolved_name, item[1]
 
             _load(runner, timed(), args.loader)
             loaded = time.perf_counter() - start
