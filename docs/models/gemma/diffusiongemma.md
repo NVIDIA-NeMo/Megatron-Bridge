@@ -72,7 +72,9 @@ pixel_values, image_position_ids  # optional for image examples
 ```
 
 Prompts are left-padded; canvases are right-padded. When sequence parallelism
-is enabled, the prompt length must be divisible by TP.
+is enabled, the prompt length must be divisible by TP. The recipe pads prompts
+to a multiple of 8 (`pad_to_multiple_of=8`) so the attention length stays a
+multiple of 8, which Transformer Engine's fused masked softmax requires.
 
 ## Validation evidence
 
