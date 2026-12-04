@@ -98,9 +98,24 @@ def _toy_hf_model():
     return DiffusionGemmaForBlockDiffusion(config).to(torch.float64).eval()
 
 
-@pytest.mark.parametrize("with_clean", [False, True])
-def test_one_pass_matches_hf_encoder_and_decoder(with_clean):
-    """Run [prompt ‖ clean ‖ noisy] through HF's own (tied) stack with the joint mask and positions."""
+def _float64_softmax(monkeypatch):
+    # HF's eager attention computes softmax in float32 even in a float64 model. The joint pass's wider masked rows
+    # then round differently from the separate passes, platform-dependently; keep the reference in float64.
+    softmax = torch.nn.functional.softmax
+
+    def float64_softmax(x, dim=None, _stacklevel=3, dtype=None):
+        return softmax(x, dim=dim, dtype=None if x.dtype == torch.float64 else dtype)
+
+    monkeypatch.setattr(torch.nn.functional, "softmax", float64_softmax)
+
+
+@pytest.mark.parametrize("with_clean,leak_clean", [(False, False), (True, False), (True, True)])
+def test_one_pass_matches_hf_encoder_and_decoder(monkeypatch, with_clean, leak_clean):
+    """Run [prompt ‖ clean ‖ noisy] through HF's own (tied) stack with the joint mask and positions.
+
+    ``leak_clean`` lets the noisy rows see the clean target: the decoder comparison must then fail.
+    """
+    _float64_softmax(monkeypatch)
     model = _toy_hf_model()
     encoder, decoder = model.model.encoder, model.model.decoder
     text_config = model.config.text_config
@@ -168,6 +183,8 @@ def test_one_pass_matches_hf_encoder_and_decoder(with_clean):
         mask = joint_attention_mask(
             segment["attention_mask"]["full_attention"] < 0, prompt_mask.bool(), canvas_length, window
         )
+        if leak_clean:
+            mask[:, :, encoder_length:, width:encoder_length] = False
         joint = encoder.language_model(
             inputs_embeds=torch.cat((segment_store["h"], noisy_store["h"]), 1),
             attention_mask={"sliding_attention": additive(~mask[:, 0:1]), "full_attention": additive(~mask[:, 1:2])},
@@ -177,4 +194,7 @@ def test_one_pass_matches_hf_encoder_and_decoder(with_clean):
     torch.testing.assert_close(
         joint[:, :encoder_length][segment_valid], reference_segment[segment_valid], rtol=0, atol=1e-12
     )
-    torch.testing.assert_close(joint[:, encoder_length:], head_store["h"], rtol=0, atol=1e-12)
+    if leak_clean:
+        assert (joint[:, encoder_length:] - head_store["h"]).abs().max() > 1e-3
+    else:
+        torch.testing.assert_close(joint[:, encoder_length:], head_store["h"], rtol=0, atol=1e-12)
