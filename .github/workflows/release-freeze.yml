@@ -37,7 +37,7 @@ permissions:
 
 jobs:
   code-freeze:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@61445a177938967f70c94094b98402e979452151 # github app authentication
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@fb3b45eed8585aafae60297464a004eb209fc95a # code freeze: /cherrypick PSA
     with:
       app-id: ${{ vars.BOT_ID }}
       environment-name: main
@@ -102,13 +102,17 @@ jobs:
           fi
 
       - name: Switch to release branch
+        env:
+          RELEASE_BRANCH: ${{ needs.code-freeze.outputs.release-branch }}
         run: |
-          git fetch origin ${{ needs.code-freeze.outputs.release-branch }}
-          git checkout ${{ needs.code-freeze.outputs.release-branch }}
+          git fetch origin "$RELEASE_BRANCH"
+          git checkout "$RELEASE_BRANCH"
 
       - name: Cherry-pick docs-versions commit
+        env:
+          COMMIT_HASH: ${{ steps.commit-versions1.outputs.commit_hash }}
         run: |
-          git cherry-pick ${{ steps.commit-versions1.outputs.commit_hash }}
+          git cherry-pick "$COMMIT_HASH"
 
       - name: Update project.json
         run: |

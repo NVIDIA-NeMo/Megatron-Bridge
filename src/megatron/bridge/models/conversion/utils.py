@@ -41,6 +41,47 @@ def mcore_to_hf_window_size(window_size: int | list[int] | tuple[int, int] | Non
     return window_size
 
 
+def hf_mlp_layer_types_to_moe_layer_freq(hf_config: PretrainedConfig, default_first_k_dense_replace: int) -> list[int]:
+    """Return the per-layer MoE pattern of an HF config that may carry ``mlp_layer_types``.
+
+    Transformers builds dense-first MoE models such as Hy V3 and GLM-4.7-Flash from ``mlp_layer_types``
+    (``"dense"`` or ``"sparse"`` per layer) and fills it from its own default when a config omits it, so
+    the list is authoritative when present. Older hub configs only carry ``first_k_dense_replace``; that
+    is used when ``mlp_layer_types`` is absent, and ``default_first_k_dense_replace`` when both are.
+    """
+    num_layers = hf_config.num_hidden_layers
+    mlp_layer_types = getattr(hf_config, "mlp_layer_types", None)
+    if mlp_layer_types is not None:
+        mlp_layer_types = list(mlp_layer_types)
+        # a load-time num_hidden_layers override leaves the full-depth list in place and transformers
+        # only reads the first num_hidden_layers entries, so a longer list is sliced, a shorter one is an error
+        if len(mlp_layer_types) < num_layers:
+            raise ValueError(
+                f"mlp_layer_types has {len(mlp_layer_types)} entries but num_hidden_layers is {num_layers}"
+            )
+        mlp_layer_types = mlp_layer_types[:num_layers]
+        unsupported = set(mlp_layer_types) - {"dense", "sparse"}
+        if unsupported:
+            raise ValueError(f"Unsupported mlp_layer_types entries: {sorted(unsupported)}")
+        return [int(layer_type == "sparse") for layer_type in mlp_layer_types]
+    first_k_dense_replace = getattr(hf_config, "first_k_dense_replace", None)
+    if first_k_dense_replace is None:
+        first_k_dense_replace = default_first_k_dense_replace
+    first_k_dense_replace = min(first_k_dense_replace, num_layers)
+    return [0] * first_k_dense_replace + [1] * (num_layers - first_k_dense_replace)
+
+
+def moe_layer_freq_to_hf_mlp_layer_types(moe_layer_freq: int | list[int], num_layers: int) -> list[str]:
+    """Return HF ``mlp_layer_types`` for a Megatron ``moe_layer_freq`` (an int period or a 0/1 list)."""
+    if isinstance(moe_layer_freq, int):
+        pattern = [int(layer_idx % moe_layer_freq == 0) for layer_idx in range(num_layers)]
+    else:
+        pattern = list(moe_layer_freq)
+        if len(pattern) != num_layers:
+            raise ValueError(f"moe_layer_freq has {len(pattern)} entries but num_layers is {num_layers}")
+    return ["sparse" if is_moe else "dense" for is_moe in pattern]
+
+
 def unwrap_model(model, module_instances=None):
     """Unwrap a model (or list of models) to the underlying module.
     Extends ``megatron.core.utils.unwrap_model`` with awareness of ``MegatronFSDP``.
@@ -429,6 +470,64 @@ def conform_config_to_reference(
         if key not in filtered_config_dict:
             filtered_config_dict[key] = value
     return filtered_config_dict
+
+
+# RoPE parameters that describe the model, not a scaling method; kept when the RoPE type changes.
+_MODEL_ROPE_PARAMETERS = frozenset({"rope_theta", "partial_rotary_factor", "mrope_section", "mrope_interleaved"})
+
+
+def carry_rope_into_rope_parameters(
+    hf_config_dict: dict[str, object], conformed_dict: dict[str, object]
+) -> dict[str, object]:
+    """Carry the legacy RoPE keys of ``hf_config_dict`` into the ``rope_parameters`` of ``conformed_dict``.
+
+    ``megatron_to_hf_config`` emits ``rope_theta``, ``partial_rotary_factor`` and ``rope_scaling``, but
+    transformers 5 configs keep their RoPE settings in ``rope_parameters`` (``partial_rotary_factor`` only there
+    since transformers 5.20). :func:`conform_config_to_reference` therefore drops these keys and backfills the
+    reference model's ``rope_parameters``, and an explicit ``rope_parameters`` overrides the legacy keyword
+    arguments in the config constructor. This writes the Megatron-side values into the reference's flat
+    ``rope_parameters`` where they differ, reading a missing ``partial_rotary_factor`` as 1.0. A scaling of a
+    different type replaces the reference's scaling entries, so a bridge reports a model without scaling as
+    ``{"rope_type": "default"}``. Where the reference keeps ``partial_rotary_factor`` as a top-level key and
+    not in ``rope_parameters``, the projection has already carried it. Equal values are left as the reference
+    has them, so an unchanged model keeps the reference's ``rope_parameters`` exactly. Nested
+    ``rope_parameters`` (one dict per attention type) and configs without them are returned unchanged.
+
+    Args:
+        hf_config_dict: HF config dict emitted by ``megatron_to_hf_config``, before conforming.
+        conformed_dict: The same dict after :func:`conform_config_to_reference`.
+
+    Returns:
+        ``conformed_dict``, with ``rope_parameters`` replaced when the Megatron side sets RoPE values.
+    """
+    rope_parameters = conformed_dict.get("rope_parameters")
+    if not isinstance(rope_parameters, dict) or "rope_theta" not in rope_parameters:
+        return conformed_dict
+    rope_theta = hf_config_dict.get("rope_theta")
+    partial_rotary_factor = hf_config_dict.get("partial_rotary_factor")
+    rope_scaling = hf_config_dict.get("rope_scaling")
+    if rope_theta is None and partial_rotary_factor is None and not isinstance(rope_scaling, dict):
+        return conformed_dict
+
+    carried = dict(rope_parameters)
+    if isinstance(rope_scaling, dict) and rope_scaling:
+        scaling = {"rope_type" if key == "type" else key: value for key, value in rope_scaling.items()}
+        if scaling.get("rope_type", carried.get("rope_type")) != carried.get("rope_type"):
+            carried = {key: value for key, value in carried.items() if key in _MODEL_ROPE_PARAMETERS}
+            carried.update(scaling)
+        else:
+            carried.update({key: value for key, value in scaling.items() if key in carried and carried[key] != value})
+    if rope_theta is not None and carried["rope_theta"] != rope_theta:
+        carried["rope_theta"] = rope_theta
+    if (
+        partial_rotary_factor is not None
+        and ("partial_rotary_factor" in carried or "partial_rotary_factor" not in conformed_dict)
+        and carried.get("partial_rotary_factor", 1.0) != partial_rotary_factor
+    ):
+        carried["partial_rotary_factor"] = partial_rotary_factor
+    if carried == rope_parameters:
+        return conformed_dict
+    return {**conformed_dict, "rope_parameters": carried}
 
 
 def persistent_buffers(model: torch.nn.Module) -> Iterable[Tuple[str, torch.Tensor]]:

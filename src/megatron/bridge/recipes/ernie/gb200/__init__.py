@@ -12,21 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Model provider for the Kimi K3 language backbone."""
+"""GB200 recipes for ERNIE 5.5."""
 
-from dataclasses import dataclass
-
-from megatron.bridge.models.mla_provider import MLAModelProvider
+from megatron.bridge.recipes.ernie.gb200.ernie55 import ernie55_sft_64gpu_gb200_bf16_config
 
 
-@dataclass
-class KimiK3ModelProvider(MLAModelProvider):
-    """Megatron configuration and provider for Kimi K3."""
-
-    variable_seq_lengths: bool = True
-    kimi_kda_layers: tuple[int, ...] = ()
-    kimi_linear_num_heads: int = 96
-    kimi_linear_head_dim: int = 128
-    kimi_linear_conv_kernel_size: int = 4
-    kimi_kda_gate_lower_bound: float = -5.0
-    kimi_attn_res_block_size: int = 12
+__all__ = [
+    "ernie55_sft_64gpu_gb200_bf16_config",
+]

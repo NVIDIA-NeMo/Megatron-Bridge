@@ -7,7 +7,7 @@ container and the NeMo Framework (NeMo-FW) image stack.
 |---|---|---|
 | megatron-bridge | `Dockerfile.ci` | Megatron-Bridge development and CI container |
 | fw-base | `Dockerfile.fw_base` | CUDA / TRT-LLM / vLLM / DeepEP base layer |
-| fw-final | `Dockerfile.fw_final` | NeMo, Export-Deploy, Evaluator, NeMo-Run on top of megatron-bridge |
+| fw-final | `Dockerfile.fw_final` | NeMo and NeMo-Run on top of megatron-bridge |
 
 The full NeMo-FW stack is built in order: **fw-base → megatron-bridge → fw-final**.
 
@@ -19,6 +19,12 @@ The full NeMo-FW stack is built in order: **fw-base → megatron-bridge → fw-f
 package and all dependencies using [uv](https://github.com/astral-sh/uv).
 Run from the repository root:
 
+Prepare the submodule before building from a local checkout:
+
+```bash
+bash scripts/prepare_mcore.sh
+```
+
 ```bash
 docker build \
   -f docker/Dockerfile.ci \
@@ -29,16 +35,19 @@ docker build \
 
 The image installs [Mixture of Kittens](https://github.com/QiZhangNV/mixture-of-kittens)
 on both `linux/amd64` and `linux/arm64`. Each platform's native wheel includes
-GB200/B200 (`sm_100a`) and GB300/B300 (`sm_103a`) kernels by default. This does not
+GB200/B200 (`sm_100a`), GB300/B300 (`sm_103a`), and Rubin (`sm_107a`) kernels by default. This does not
 enable MoK kernels on other GPUs or select MoK as a training backend.
 
 The `mok-wheel` stage builds against the same base image's Python, PyTorch, and CUDA
 as the final image, independently of the other Bridge dependencies. BuildKit caches
-it by platform, base image, source revision, GPU targets, installer, and patch; registry
+it by platform, base image, source revision, GPU targets, and installer; registry
 caches must export intermediate stages with `mode=max` (as Bridge CI already does).
 The build checks that the wheel contains every requested GPU target without requiring
-a GPU. The pinned source needs `scripts/prepare_thunderkittens.sh` and the compatibility
-patch in `docker/patches/mok.patch`; revisit both workarounds when updating the source.
+a GPU. The base toolkit must support every requested target. The default base follows
+the regular `fw-base` image selected in `Dockerfile.ci`; the installer's compiler check
+fails early if that toolkit cannot build every requested target. The pinned MoK source
+owns architecture selection and its ThunderKittens compatibility patches, applied by
+`scripts/prepare_thunderkittens.sh`.
 
 Build only the MoK wheel stage on either native builder, for example:
 
@@ -124,6 +133,27 @@ Mamba, and remove the workaround once the selected release supports the containe
 headers without patching. A plain `uv sync` run later does not apply this Docker-only
 workaround.
 
+### FlashAttention-4 copies
+
+`flash-attn-4` installs only the `flash_attn/cute` subpackage. The base image's flash-attn 2
+owns `flash_attn` in system site-packages and lists its own directory first in
+`flash_attn.__path__`, so a base-image `flash-attn-4` there would load instead of the locked copy
+that `uv sync` installs into `/opt/venv`. Transformer Engine and Megatron Core decide whether to
+use FlashAttention-4 from the venv copy's version, and `quack` resolves to the venv's
+`quack-kernels`, so the older code would run against a newer `quack-kernels` and fail when its
+kernels compile. After the last sync, the image therefore removes the base image's
+`flash-attn-4` from system site-packages when the venv provides one. `/usr/bin/python3` then has
+no FlashAttention-4. One file that flash-attn 2 installed under `flash_attn/cute`
+(`hopper_helpers.py`) stays, so `flash_attn.cute` still imports there, as a namespace package
+without the FlashAttention-4 modules. The removal does not affect vLLM, which imports its own
+vendored copy, `vllm.vllm_flash_attn.cute`.
+
+`common/check_flash_attn_4.py` runs at the end of the Megatron-Bridge and fw-final builds and
+fails them if the `flash_attn.cute` or `quack` code Python imports differs from the version its
+metadata reports. An fw-final build on a Megatron-Bridge image that predates the removal therefore
+fails until that image is rebuilt, and a later `pip install` of `flash-attn-4` into system
+site-packages reintroduces the shadowing.
+
 ---
 
 ## NeMo Framework image stack
@@ -178,7 +208,7 @@ docker build \
 
 ### Step 3 — fw-final (`Dockerfile.fw_final`)
 
-Installs NeMo, Export-Deploy, Evaluator, and NeMo-Run on top of the megatron-bridge image.
+Installs NeMo and NeMo-Run on top of the megatron-bridge image.
 
 ```bash
 docker build \
@@ -186,8 +216,6 @@ docker build \
   --target nemo_fw_final \
   --build-arg NEMO_FW_FINAL_BASE_IMAGE=megatron-bridge:latest \
   --build-arg NEMO_COMMIT=<commit-sha> \
-  --build-arg NEMO_EXPORT_DEPLOY_COMMIT=<commit-sha> \
-  --build-arg NEMO_EVALUATOR_COMMIT=<commit-sha> \
   --build-arg NEMO_RUN_COMMIT=<commit-sha> \
   -t fw-final:latest \
   .
@@ -233,8 +261,8 @@ docker build \
 | `APPLY_PYTORCH_LIBRARY_FINALIZER_PATCH` | Set to `True` to apply the torch.library finalizer patch; `False` for base images it does not apply against (e.g. Rubin) |
 | `INSTALL_DEEPEP` | Set to `True` to build and install DeepEP and nvshmem |
 | `DEEPEP_COMMIT` | DeepEP git commit SHA |
-| `MOK_COMMIT` | Full Mixture of Kittens source commit SHA; defaults to `a2ad2d0ce2366c1817d15498cdbaf8ead5966117` |
-| `MOK_ARCH` | GPU targets in each CPU platform's MoK wheel: `ALL` (default, GB200 and GB300), `SM100` (GB200/B200), or `SM103` (GB300/B300) |
+| `MOK_COMMIT` | Full Mixture of Kittens source commit SHA; defaults to `81563b80e0c291161eae9d21fdecb47eab896082` |
+| `MOK_ARCH` | GPU targets in each CPU platform's MoK wheel: `ALL` (default, Blackwell and Rubin), `SM100` (GB200/B200), `SM103` (GB300/B300), or `SM107` (Rubin) |
 | `REINSTALL_NVSHMEM` | Set to `True` to reinstall nvshmem (`nvidia-nvshmem-cu13`) over the base image version; only applied when `INSTALL_DEEPEP=True` |
 | `MCORE_TRIGGERED_TESTING` | Skip uv lockfile check for cross-version Megatron-LM testing |
 | `INSTALL_DIFFUSION_DEPS` | Install the test-only WAN diffusion dependencies; defaults to `false` for Framework/release images |
@@ -247,13 +275,18 @@ docker build \
 |---|---|
 | `NEMO_FW_FINAL_BASE_IMAGE` | Base image; must be a megatron-bridge image |
 | `NEMO_COMMIT` | NeMo git commit SHA |
-| `NEMO_EXPORT_DEPLOY_COMMIT` | NeMo Export-Deploy git commit SHA |
-| `NEMO_EVALUATOR_COMMIT` | NeMo Evaluator git commit SHA |
 | `NEMO_RUN_COMMIT` | NeMo Run git commit SHA |
 
 ---
 
 ## Supporting files
+
+FW-final uninstalls PyNvVideoCodec from the system interpreter.
+
+FW-final removes only Ray's optional `jars/ray_dist.jar` archive and clears the uv
+cache. Other files in `jars/` remain. Python Ray workloads remain supported; Java
+workers and Python-to-Java cross-language calls are unsupported in this image.
+A later Ray reinstall restores the archive and requires rerunning the removal.
 
 | File | Description |
 |---|---|
@@ -265,7 +298,7 @@ docker build \
 | `common/install_nsys.sh` | Reinstall Nsight Systems from the public NVIDIA CUDA apt repo |
 | `common/install_mamba.sh` | Build the locked Mamba sdist with the local C++ standard patch |
 | `common/preserve_base_runtime.py` | Record and check selected base package metadata for opt-in runtime preservation |
+| `common/check_flash_attn_4.py` | Fail the build when the `flash_attn.cute` or `quack` code Python imports differs from its installed metadata version |
 | `patches/deepep.patch` | Patch applied to DeepEP during CI image build |
-| `patches/mok.patch` | MoK dual GPU target build support and PyTorch/CUDA namespace compatibility fix |
 | `patches/mamba.patch` | Let Mamba's CUDA extension inherit PyTorch's C++ standard |
 | `patches/vllm.patch` | Patch applied to vLLM after install in fw-base |
