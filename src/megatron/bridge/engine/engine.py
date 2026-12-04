@@ -75,6 +75,7 @@ from megatron.bridge.engine.offload import HostState, check_movable, offload_to_
 from megatron.bridge.engine.optim import finalize_and_step, scale_gradient_group, zero_gradients
 from megatron.bridge.engine.recipes.base import TrainingRecipe, data_parallel_size, finalize_recipe, is_multimodal
 from megatron.bridge.engine.recipes.registry import apply_recipe_overrides, resolve_recipe
+from megatron.bridge.engine.refit import RefitHandle, RefitPlan, RefitSender, RolloutLayout
 from megatron.bridge.engine.router_replay import RouterReplayState
 from megatron.bridge.engine.schedule import model_loss_mask, run_forward_backward, run_forward_only, uses_mrope
 from megatron.bridge.engine.value_head import apply_value_head_model_settings, make_value_head_hook
@@ -121,6 +122,9 @@ _RESERVED_METHODS = frozenset(
         "load_state",
         "wait_for_save",
         "export",
+        "prepare_rollout",
+        "connect_rollout",
+        "refit",
         "cuda",
         "cpu",
         "close",
@@ -230,6 +234,9 @@ class TrainingEngine:
     """
 
     normalization: NormalizationPolicy = NormalizationPolicy.TOKEN_MEAN
+    # Unset until connect_rollout(); every weight update waits on _pending_refit.
+    _refit_sender: RefitSender | None = None
+    _pending_refit: RefitHandle | None = None
 
     def __init__(
         self,
@@ -790,6 +797,7 @@ class TrainingEngine:
         self._activate()
         if not self._window.is_open:
             raise RuntimeError("optim_step called without a preceding forward_backward.")
+        self._wait_pending_refit()
         if self._runtime.topology.pp > 1:
             # Only the last stage counted the window; every stage must divide by the same totals.
             window = self._window
@@ -977,6 +985,7 @@ class TrainingEngine:
         self._wait_pending_save()
         # A gather still in flight would overwrite the loaded weights.
         self._finish_param_gather()
+        self._wait_pending_refit()
         step, user_state = load_engine_state(self._recipe, self._model, self._optimizer, path=path, peft=self._peft)
         self._step = step
         return user_state
@@ -1054,18 +1063,7 @@ class TrainingEngine:
             raise ValueError("base_model_name_or_path only applies to export(adapter_only=True, path=...).")
         if self._export_state is None:
             self._export_state = make_export_state(self._recipe)
-        if (
-            self._window.is_open
-            and getattr(self._recipe.ddp, "reuse_grad_buf_for_mxfp8_param_ag", False)
-            and getattr(self._recipe.ddp, "overlap_param_gather", False)
-        ):
-            # TODO(mxfp8): finishing the gathers zeroes the buffer they share with the window's gradients.
-            raise NotImplementedError(
-                "export during an open accumulation window is not supported with "
-                "reuse_grad_buf_for_mxfp8_param_ag=True and overlap_param_gather=True: call optim_step or "
-                "zero_grad first."
-            )
-        self._finish_param_gather()
+        self._prepare_weights_for_read("export")
         if adapter_only:
             return export_hf_adapter(
                 self._export_state,
@@ -1076,6 +1074,103 @@ class TrainingEngine:
                 base_model_name_or_path=base_model_name_or_path,
             )
         return export_hf_weights(self._export_state, self._model, path=path, streaming=streaming)
+
+    def _prepare_weights_for_read(self, caller: str) -> None:
+        if (
+            self._window.is_open
+            and getattr(self._recipe.ddp, "reuse_grad_buf_for_mxfp8_param_ag", False)
+            and getattr(self._recipe.ddp, "overlap_param_gather", False)
+        ):
+            # TODO(mxfp8): finishing the gathers zeroes the buffer they share with the window's gradients.
+            raise NotImplementedError(
+                f"{caller} during an open accumulation window is not supported with "
+                "reuse_grad_buf_for_mxfp8_param_ag=True and overlap_param_gather=True: call optim_step or "
+                "zero_grad first."
+            )
+        self._finish_param_gather()
+
+    def prepare_rollout(
+        self,
+        layout: RolloutLayout,
+        *,
+        execution_batch_bytes: int = 1 << 30,
+    ) -> bytes:
+        """Plan a rollout refit channel and return the transport-agnostic handshake ticket.
+
+        Collective over the trainer ranks only (does not wait for the rollout). Linear weights whose
+        local shard is a canonical HF view go shard-to-shard; the rest go through this engine's export
+        (once here, to learn their names and shapes). A LoRA engine sends everything through the export,
+        merged. Deliver the returned ``bytes`` ticket to every rollout rank over your control plane
+        (Ray RPC, HTTP, TCPStore, shared file, etc.), then call ``connect_rollout()`` on every trainer
+        rank concurrently with ``RefitReceiver(ticket, rank, layout)`` on every rollout rank.
+
+        Args:
+            layout: How the rollout ranks hold the weights; the rollout passes the same value.
+            execution_batch_bytes: Bytes per submission batch; the receiver stages at most this much at once.
+
+        Returns:
+            Plain JSON bytes packing the ``RefitPlan`` and NCCL ``UniqueId`` (identical on every rank).
+        """
+        self._require_open()
+        self._require_resident("prepare_rollout")
+        if self._output_head == "value":
+            raise NotImplementedError("refit of a value-head engine is not supported (no HF layout).")
+        if self._refit_sender is not None:
+            raise RuntimeError("prepare_rollout was already called on this engine.")
+        if self._export_state is None:
+            self._export_state = make_export_state(self._recipe)
+        self._prepare_weights_for_read("prepare_rollout")
+        self._refit_sender = RefitSender(
+            self._model,
+            self._export_state,
+            self._runtime.pg_collection,
+            layout=layout,
+            execution_batch_bytes=execution_batch_bytes,
+            merged_adapters=self._peft is not None,
+        )
+        return self._refit_sender.ticket
+
+    def connect_rollout(self, *, timeout_s: float = 1800) -> RefitPlan:
+        """Establish the NCCL M2N communicator prepared by ``prepare_rollout`` and run the warm-up refit.
+
+        Collective over the trainer ranks and the ``layout.world_size`` rollout ranks (each constructing
+        ``RefitReceiver(ticket, rank, layout)`` with the ticket returned by ``prepare_rollout``).
+
+        Args:
+            timeout_s: Timeout for the warm-up refit.
+
+        Returns:
+            The plan, also decoded by the rollout.
+        """
+        self._require_open()
+        self._require_resident("connect_rollout")
+        if self._refit_sender is None:
+            raise RuntimeError("connect_rollout needs prepare_rollout first.")
+        self._prepare_weights_for_read("connect_rollout")
+        return self._refit_sender.connect(timeout_s=timeout_s)
+
+    def refit(self, *, timeout_s: float | None = None) -> RefitHandle:
+        """Send the current weights to the connected rollout; returns once the transfer is enqueued.
+
+        Collective over the trainer and the rollout ranks (each calls ``RefitReceiver.receive``). The
+        transfer runs on a side stream and reads the parameters in place: ``optim_step``, ``load_state``,
+        ``cpu`` and ``close`` order themselves after it, so the weights cannot change underneath it.
+        With ``timeout_s``, a refit not complete that long after it starts (a rollout rank died) aborts the
+        channel and raises ``TimeoutError`` from this call or from the handle's ``synchronize``.
+        """
+        self._require_open()
+        self._require_resident("refit")
+        if self._refit_sender is None or not self._refit_sender.connected:
+            raise RuntimeError("refit needs connect_rollout first.")
+        self._wait_pending_refit()
+        self._prepare_weights_for_read("refit")
+        self._pending_refit = self._refit_sender.send(timeout_s)
+        return self._pending_refit
+
+    def _wait_pending_refit(self) -> None:
+        if self._pending_refit is not None:
+            self._pending_refit.wait()
+            self._pending_refit = None
 
     # ---- placement ----------------------------------------------------------------------------
 
@@ -1104,6 +1199,7 @@ class TrainingEngine:
             check_movable(self._recipe, self._optimizer)
             self._wait_pending_save()
             self._finish_param_gather()
+            self._wait_pending_refit()
             self._offloaded_bytes = offload_to_cpu(
                 self._model, self._optimizer, self._host_state, keep_gradients=self._window.is_open
             )
@@ -1200,6 +1296,12 @@ class TrainingEngine:
         if self._closed:
             return
         self._wait_pending_save()
+        if self._pending_refit is not None:
+            self._pending_refit.synchronize()
+            self._pending_refit = None
+        if self._refit_sender is not None:
+            self._refit_sender.close()
+            self._refit_sender = None
         if self._async_checkpoint_state is not None:
             stop_async_checkpoint_worker(self._async_checkpoint_state)
             self._async_checkpoint_state = None

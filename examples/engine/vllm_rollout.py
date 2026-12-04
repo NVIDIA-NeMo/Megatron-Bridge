@@ -29,6 +29,7 @@ import time
 
 import numpy as np
 import torch
+import vllm_weights
 from dapo_math import MathPrompt, Sample
 
 from megatron.bridge.engine import TrainingEngine
@@ -79,6 +80,8 @@ def _routed_experts(completion, prompt_len: int, response_len: int, moe_layers: 
 
 class VllmRollout:
     """vllm 0.29 ``LLM`` built over the already-initialized torch.distributed world (external_launcher)."""
+
+    colocated = True
 
     def __init__(
         self,
@@ -138,9 +141,7 @@ class VllmRollout:
         assert policy.device == "cuda", "refresh_from needs the policy resident (export gathers from the GPU)"
         start = time.perf_counter()
         self.llm.wake_up(tags=["weights"])
-        # vllm repacks expert weights into a kernel layout after loading, so checkpoint-format tensors
-        # must go through the runner's layerwise reload rather than a bare model.load_weights.
-        self.runner.reload_weights(weights_iterator=policy.export(streaming=True), is_checkpoint_format=True)
+        vllm_weights.load_weights(self.runner, policy.export(streaming=True))
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - start
         print_rank_0(f"[vllm] weights refreshed from the policy in {elapsed:.1f} s")
