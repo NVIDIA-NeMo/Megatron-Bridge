@@ -2274,7 +2274,7 @@ def generate_state_dict(
         state_dict["rerun_state_machine"] = rerun_state
 
     # RNG states.
-    if ckpt_cfg.save_rng or (is_loading and rng_state is not None):
+    if (is_loading and rng_state is not None) or (not is_loading and ckpt_cfg.save_rng):
         state_dict["rng_state"] = rng_state
 
     return state_dict
@@ -2954,7 +2954,7 @@ def _load_checkpoint_from_path(
         return _load_hf_pretrained_checkpoint(
             load_dir,
             state,
-            model,
+            wrapped_model,
             optimizer,
             skip_load_to_model_and_opt=skip_load_to_model_and_opt,
         )
