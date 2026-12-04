@@ -17,6 +17,36 @@ def test_linear_for_last_layer_matches_megatron_output_contract():
     assert bias is None
 
 
+def test_linear_for_last_layer_accepts_megatron_output_dtype_kwarg():
+    # GPTModel/HybridModel pass output_dtype=None outside inference mode.
+    layer = LinearForLastLayer(input_size=3, output_size=2, sequence_parallel=False)
+    output, bias = layer(torch.ones(4, 3), weight=None, runtime_gather_output=None, output_dtype=None)
+
+    assert output.shape == (4, 2)
+    assert output.dtype == torch.float32
+    assert bias is None
+
+
+def test_linear_for_last_layer_output_dtype_overrides_default():
+    layer = LinearForLastLayer(input_size=3, output_size=2, sequence_parallel=False)
+    output, _ = layer(torch.ones(4, 3), output_dtype=torch.bfloat16)
+
+    assert output.dtype == torch.bfloat16
+
+
+def test_linear_for_last_layer_output_dtype_fp32_without_output_in_fp32():
+    layer = LinearForLastLayer(input_size=3, output_size=2, sequence_parallel=False, output_in_fp32=False).to(
+        torch.bfloat16
+    )
+    input_ = torch.ones(4, 3, dtype=torch.bfloat16)
+
+    default_output, _ = layer(input_)
+    fp32_output, _ = layer(input_, output_dtype=torch.float32)
+
+    assert default_output.dtype == torch.bfloat16
+    assert fp32_output.dtype == torch.float32
+
+
 def test_linear_for_last_layer_gathers_sequence_parallel_output():
     tp_group = object()
     layer = LinearForLastLayer(

@@ -262,6 +262,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         bash /opt/uv_retry.sh uv sync --link-mode copy --locked --all-extras --all-groups --no-group diffusion --no-install-package mamba-ssm ${BASE_RUNTIME_UV_ARGS}; \
     fi && \
     bash /opt/install_mamba.sh /opt/Megatron-Bridge/uv.lock /opt/mamba.patch && \
+    # flash-attn-4 installs only flash_attn/cute. In system site-packages the base image's flash-attn 2
+    # owns flash_attn and puts its own directory first in flash_attn.__path__, so a base-image
+    # flash-attn-4 there would load instead of the locked venv copy whose version Transformer Engine and
+    # MCore check. Remove that copy from the system interpreter when the venv provides its own.
+    if uv pip show --python "${UV_PROJECT_ENVIRONMENT}/bin/python" flash-attn-4 >/dev/null 2>&1; then \
+        /usr/bin/python3 -m pip uninstall -y flash-attn-4; \
+    fi && \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
     # uv may retain the baseline editable MCore wheel when only its source tree changes.
     # Rebuild the dispatched checkout so its optional dataset helper is present.
@@ -293,7 +300,9 @@ RUN --mount=type=bind,from=mok-wheel,source=/opt/mok-wheels,target=/opt/mok-whee
 COPY --chown=1000:1000 . /opt/Megatron-Bridge
 RUN test ! -e 3rdparty/Megatron-LM/megatron/bridge
 
-RUN python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json
+RUN --mount=type=bind,source=docker/common/check_flash_attn_4.py,target=/opt/check_flash_attn_4.py \
+    python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
+    python /opt/check_flash_attn_4.py
 
 # CI writes coverage beside the checked-out source, installs that source editable into the
 # prepared environment, and uses /nemo_run for runtime outputs. Keep those paths owned by the
