@@ -223,7 +223,7 @@ def llama2_70b_peft_config(
     cfg.model.offload_modules = None
 
     # Checkpoint config
-    cfg.checkpoint.save_interval = 50
+    cfg.checkpoint.save_interval = 500
     cfg.checkpoint.ckpt_format = "torch_dist"
     cfg.checkpoint.fully_parallel_save = True
     # Uncomment below if using a pretrained checkpoint and provide path to the directory containing pretrained model for finetuning
