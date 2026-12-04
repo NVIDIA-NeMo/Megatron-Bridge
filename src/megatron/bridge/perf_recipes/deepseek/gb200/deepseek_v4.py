@@ -133,7 +133,6 @@ def deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_config() -> ConfigContainer:
         "bwd_num_comm_sms": 40,
         "minibatch_size": 4096,
         "macrobatch_size": 32768,
-        # Sized for forced load balancing; real routing can need a larger schedule.
         "schedule_capacity_multiplier": 0.0625,
         "all_gather_top_experts_chunk_bytes": 2048,
     }
