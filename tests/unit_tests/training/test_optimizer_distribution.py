@@ -184,6 +184,10 @@ def test_model_setup_forwards_layerwise_layout(builder, name, layerwise, param_l
         else fields["use_layer_wise_param_layout"].default
     )
     expected = default_layout if param_layout is None else param_layout
+    if builder and hasattr(cfg.ddp, "use_layer_wise_param_layout"):
+        assert kwargs["ddp_config"].use_layer_wise_param_layout is expected
+        assert kwargs["ddp_config"] is not cfg.ddp
+        assert not cfg.ddp.use_layer_wise_param_layout
     if builder and modern_core:
         assert kwargs["layer_wise_param_layout"] == ("padded" if expected else "compact")
         assert "use_layer_wise_param_layout" not in kwargs

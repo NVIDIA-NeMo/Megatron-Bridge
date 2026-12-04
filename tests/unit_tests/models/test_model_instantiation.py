@@ -429,6 +429,9 @@ class TestGetModel:
         assert effective_ddp_config.use_distributed_optimizer is expected_distributed_optimizer
         assert ddp_config.use_distributed_optimizer is initial_distributed_optimizer
         assert (effective_ddp_config is not ddp_config) is use_layer_wise
+        if use_layer_wise and hasattr(effective_ddp_config, "use_layer_wise_param_layout"):
+            assert effective_ddp_config.use_layer_wise_param_layout is bool(use_layer_wise_param_layout)
+            assert not ddp_config.use_layer_wise_param_layout
 
     @patch("megatron.bridge.models.model_provider._create_model")
     @patch("megatron.bridge.models.model_provider._print_num_params")
