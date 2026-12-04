@@ -13,6 +13,7 @@
 # limitations under the License.
 """VRNVL72 performance recipes for DeepSeek V4."""
 
+from megatron.bridge.perf_recipes.deepseek.gb200.deepseek_v4 import _enable_deepseek_v4_flash_mok
 from megatron.bridge.perf_recipes.deepseek.gb300.deepseek_v4 import (
     _deepseek_v4_pro_pretrain_256gpu_bf16_common,
     deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config,
@@ -30,6 +31,8 @@ def deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     GLU kernel. Requires a Rubin-capable MoK build.
     """
     cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
+    # Explicit because the GB300 recipe currently runs native experts.
+    _enable_deepseek_v4_flash_mok(cfg)
 
     # Communication SM allocation from the DeepSeek V4 Pro Rubin benchmark; GB300 uses 28/28.
     cfg.model.moe_megakernel_backend_config = {

@@ -27,6 +27,7 @@ from megatron.bridge.perf_recipes.deepseek import (
     deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config,
     deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config,
 )
+from megatron.bridge.perf_recipes.deepseek.gb200.deepseek_v4 import _enable_deepseek_v4_flash_mok
 from megatron.bridge.perf_recipes.environment import HYBRID_EP_ENV_NAMES
 from megatron.bridge.utils.cuda_graph import cuda_graph_module_names, is_full_iteration_cuda_graph
 from tests.unit_tests.recipes.recipe_test_utils import patch_recipe_construction_dependencies
@@ -161,7 +162,11 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     assert cfg.model.moe_flex_dispatcher_backend == "ncclep"
     assert cfg.model.moe_flex_dispatcher_num_sms == 32
     assert cfg.model.moe_hybridep_num_sms is None
-    _assert_mok_experts(cfg, _FLASH_MOK_BACKEND_CONFIG)
+    # MoK is disabled for now, so GB300 keeps the native expert path of the shared base.
+    assert cfg.model.moe_megakernel_backend is None
+    assert cfg.model.moe_megakernel_backend_config is None
+    assert cfg.model.moe_paged_stash is True
+    assert cfg.model.use_transformer_engine_op_fuser is True
     # The GB200 entry point's manual GC interval is not part of the shared builder.
     assert cfg.train.manual_gc_interval == 10
     assert cfg.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
@@ -185,6 +190,8 @@ def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_uses_mok_with_rubin_comm_sms() -
     assert vrnvl72_cfg.env_vars.keys().isdisjoint(HYBRID_EP_ENV_NAMES)
     assert gb300_cfg.model.moe_flex_dispatcher_backend == "ncclep"
 
+    # GB300 currently runs native experts; apply MoK to compare everything else.
+    _enable_deepseek_v4_flash_mok(gb300_cfg)
     gb300_cfg.model.moe_megakernel_backend_config = rubin_backend_config
     assert vars(vrnvl72_cfg.model) == vars(gb300_cfg.model)
     # The environments differ only in Rubin's kernel policy.
