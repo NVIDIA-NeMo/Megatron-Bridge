@@ -1120,7 +1120,7 @@
           "workflow": "checkpoint_resume"
         },
         {
-          "bridge_commit": "b53e66c47b9704dd16ce399865bea4f4f004e53b",
+          "bridge_commit": "6d9fdede29f6baad1a37b3502d35deac2770b5ee",
           "command_topologies": [
             {
               "gpus_per_node": "4",
@@ -1135,15 +1135,15 @@
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "deepseek-v4-flash-pretrain-performance-gb200",
-          "expected_result": "On 128 GB200, PP1/EP32/CP1/TP1/DP4 with GBS/MBS 2048/1, FP8-MX, HybridEP dispatch, and full-iteration CUDA graphs completes 50 steps with finite losses, no skipped or NaN iterations, and all five metrics recorded. This benchmark uses forced routing, a static expert-rank capacity, paged stash, and a different batch/objective contract, so its metrics must not be compared with natural-routing library pretraining as convergence evidence.\n",
+          "expected_result": "On 128 GB200, PP1/EP32/CP1/TP1/DP4 with GBS/MBS 2048/1, FP8-MX, NCCL EP dispatch, and full-iteration CUDA graphs completes 50 steps with finite losses, no skipped or NaN iterations, and all five metrics recorded. This benchmark uses forced routing, a static expert-rank capacity, paged stash, and a different batch/objective contract, so its metrics must not be compared with natural-routing library pretraining as convergence evidence. Run on a NeMo nightly base container (2026-12-03).\n",
           "hardware": "GB200",
-          "last_verified": "2026-10-14",
+          "last_verified": "2026-12-04",
           "metrics": {
-            "final_loss": 4.25929,
-            "initial_loss": 12.59972,
-            "last_10_steps_model_tflops_per_gpu_avg": 731.83,
-            "last_10_steps_step_time_ms_avg": 8146.44,
-            "last_10_steps_tokens_per_second_per_gpu_avg": 8044.741
+            "final_loss": 4.180746,
+            "initial_loss": 12.59925,
+            "last_10_steps_model_tflops_per_gpu_avg": 805.32,
+            "last_10_steps_step_time_ms_avg": 7388.02,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 8870.577
           },
           "precision": "fp8_mx",
           "source_pointer": "items.pretrain_performance.GB200",
@@ -5520,7 +5520,7 @@
           "workflow": "pretrain"
         },
         {
-          "bridge_commit": "77da7734fa446f6cd348eb046ce3f11076d0bb61",
+          "bridge_commit": "6d9fdede29f6baad1a37b3502d35deac2770b5ee",
           "command_topologies": [
             {
               "gpus_per_node": "4",
@@ -5534,20 +5534,20 @@
           ],
           "dimensions": {},
           "enabled_features": {
-            "moe_dispatcher": "hybridep"
+            "moe_dispatcher": "ncclep"
           },
           "entry_id": "nemotron-3-ultra-550b-a55b-pretrain-gb200",
-          "expected_result": "In the card's current base container, the public checkpoint-initialized BF16 library recipe completed all 20 bounded RedPajama2 head_01 optimizer steps at TP4/PP4/CP1/EP16/ETP1, GBS/MBS 256/1, and sequence length 8192. Natural expert routing, non-FSDP distributed optimizer, HybridEP, targeted expert-activation offload, selective attention/layernorm recompute, numerical checks, and the library optimizer and constant-LR schedule remained active. Every keyed step had finite loss, throughput, and gradient norm with zero skipped and zero NaN iterations, and durable Weights & Biases telemetry was produced.\n",
+          "expected_result": "In a NeMo nightly base container (2026-12-03), the public checkpoint-initialized BF16 library recipe completed all 20 bounded RedPajama2 head_01 optimizer steps at TP4/PP4/CP1/EP16/ETP1, GBS/MBS 256/1, and sequence length 8192. Natural expert routing, non-FSDP distributed optimizer, NCCL EP, targeted expert-activation offload, selective attention/layernorm recompute, numerical checks, and the library optimizer and constant-LR schedule remained active. Every keyed step had finite loss, throughput, and gradient norm with zero skipped and zero NaN iterations.\n",
           "hardware": "GB200",
-          "last_verified": "2026-09-03",
+          "last_verified": "2026-12-04",
           "metrics": {
-            "final_loss": 8.224941,
-            "initial_loss": 12.25656,
-            "last_10_steps_model_tflops_per_gpu_avg": 291.79,
-            "last_10_steps_step_time_ms_avg": 10125.53,
-            "last_10_steps_tokens_per_second_per_gpu_avg": 809.044,
-            "peak_allocated_memory_gib": 178.17,
-            "peak_reserved_memory_gib": 181.38
+            "final_loss": 8.139578,
+            "initial_loss": 12.25615,
+            "last_10_steps_model_tflops_per_gpu_avg": 341.63,
+            "last_10_steps_step_time_ms_avg": 8653.59,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 946.659,
+            "peak_allocated_memory_gib": 177.3,
+            "peak_reserved_memory_gib": 178.57
           },
           "precision": "bf16",
           "source_pointer": "items.pretrain.GB200",
@@ -5869,7 +5869,7 @@
       "min_transformers_version": "5.8.0",
       "slug": "nemotron-3-ultra-550b-a55b",
       "source_card": "examples/model_verification_cards/nemotron-3-ultra-550b-a55b/card.yaml",
-      "summary": "Nemotron 3 Ultra 550B-A55B has exported 256-GPU BF16 library pretraining recipes for H100 and GB200, plus public packed full-SFT and packed PEFT recipes. The checkpoint-initialized GB200 pretraining recipe is verified in the card's current base container; an exact H100 pretraining rerun remains unverified. The separately scoped pretrain_performance.GB200 and pretrain_performance.GB300 are verified with their canonical 256-GPU MXFP8 recipes. Its pinned 24-GPU BF16 Hugging Face-to-Megatron-to-Hugging Face round trip, single-process CPU export, and checkpoint-backed deterministic inference are verified. CPU import, portable manual-forward, fine-tuning, and checkpoint resume still require completed verification runs before those support claims are promoted.\n",
+      "summary": "Nemotron 3 Ultra 550B-A55B has exported 256-GPU BF16 library pretraining recipes for H100 and GB200, plus public packed full-SFT and packed PEFT recipes. The checkpoint-initialized GB200 pretraining recipe is re-verified on NCCL EP in a NeMo nightly base container at its own bridge_commit; an exact H100 pretraining rerun remains unverified. The separately scoped pretrain_performance.GB200 and pretrain_performance.GB300 are verified with their canonical 256-GPU MXFP8 recipes. Its pinned 24-GPU BF16 Hugging Face-to-Megatron-to-Hugging Face round trip, single-process CPU export, and checkpoint-backed deterministic inference are verified. CPU import, portable manual-forward, fine-tuning, and checkpoint resume still require completed verification runs before those support claims are promoted.\n",
       "title": "nemotron_3_ultra_550b_a55b"
     },
     {
@@ -6225,7 +6225,7 @@
           "workflow": "sft"
         },
         {
-          "bridge_commit": "a5abd32c092f989eef3bd633e6274fd2240d353f",
+          "bridge_commit": "6d9fdede29f6baad1a37b3502d35deac2770b5ee",
           "command_topologies": [
             {
               "gpus_per_node": "4",
@@ -6239,21 +6239,21 @@
           ],
           "dimensions": {},
           "enabled_features": {
-            "moe_dispatcher": "hybridep",
+            "moe_dispatcher": "ncclep",
             "sequence_packing": "offline"
           },
           "entry_id": "nemotron-3-5-lightning-sft-gb200",
-          "expected_result": "On two complete four-GPU GB200 nodes in one segment-2 NVLink domain, packed OpenMathInstruct-2 full SFT completes exactly 100 finite-loss optimizer steps with active MTP gradients. LM loss is 0.4408245 -> 0.2758881, MTP-1 loss is 0.5187955 -> 0.3258408, and MTP-2 loss is 0.6007083 -> 0.3771348. Steps 91-100 average 7,855.790 ms / 222.340 TFLOP/s/GPU with 101.420 GiB peak allocated and 105.010 GiB peak reserved memory. No iteration is skipped or NaN, and the complete 12-file reloadable full-model checkpoint is written at step 100. Measured in the public NeMo 26.10.01 release container at this item's Bridge commit; MTP losses cover completion tokens only (SFT loss mask), as in the GB200 long-context SFT leaf.\n",
+          "expected_result": "On two complete four-GPU GB200 nodes in one segment-2 NVLink domain, packed OpenMathInstruct-2 full SFT completes exactly 100 finite-loss optimizer steps with active MTP gradients and NCCL EP dispatch. LM loss is 0.4408119 -> 0.2759641, MTP-1 loss is 0.5188276 -> 0.3257883, and MTP-2 loss is 0.6006900 -> 0.3771277. Steps 91-100 average 6,257.230 ms / 279.120 TFLOP/s/GPU with 99.782 GiB peak allocated and 100.360 GiB peak reserved memory. No iteration is skipped or NaN, and the complete 12-file reloadable full-model checkpoint is written at step 100. Measured in a NeMo nightly base container (2026-12-03) at this item's Bridge commit; MTP losses cover completion tokens only (SFT loss mask), as in the GB200 long-context SFT leaf.\n",
           "hardware": "GB200",
-          "last_verified": "2026-11-21",
+          "last_verified": "2026-12-03",
           "metrics": {
-            "final_loss": 0.2758881,
-            "initial_loss": 0.4408245,
-            "last_10_steps_model_tflops_per_gpu_avg": 222.34,
-            "last_10_steps_step_time_ms_avg": 7855.79,
-            "last_10_steps_tokens_per_second_per_gpu_avg": 8342.382,
-            "peak_allocated_memory_gib": 101.42,
-            "peak_reserved_memory_gib": 105.01
+            "final_loss": 0.2759641,
+            "initial_loss": 0.4408119,
+            "last_10_steps_model_tflops_per_gpu_avg": 279.12,
+            "last_10_steps_step_time_ms_avg": 6257.23,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 10473.644,
+            "peak_allocated_memory_gib": 99.782,
+            "peak_reserved_memory_gib": 100.36
           },
           "precision": "bf16",
           "source_pointer": "items.sft.GB200",
@@ -6313,7 +6313,7 @@
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "nemotron-3-5-lightning-sft-export-inference-gb200",
-          "expected_result": "The step-100 SFT checkpoint exports 6,513 tensors, including all 270 MTP tensors, to native Hugging Face format with architecture NemotronHForCausalLM. The deterministic verifier reloads the export with Hugging Face Transformers, failing on any missing, unexpected, or mismatched weight, and one greedy generation produces exactly 45 new tokens. The literal completion is: \"To solve for $x$, follow these steps:\n\n1. Subtract 5 from both sides of the equation:\n\\[ 3x + 5 - 5 = 20 - 5 \\Rightarrow 3x\". Measured in the public NeMo 26.10.01 release container at this item's Bridge commit.",
+          "expected_result": "The step-100 SFT checkpoint exports 6,513 tensors, including all 270 MTP tensors, to native Hugging Face format with architecture NemotronHForCausalLM. The deterministic verifier reloads the export with Hugging Face Transformers, failing on any missing, unexpected, or mismatched weight, and one greedy generation produces exactly 45 new tokens. The literal completion is: \"To solve for $x$, follow these steps:\n\n1. Subtract 5 from both sides of the equation:\n\\[ 3x + 5 - 5 = 20 - 5 \\Rightarrow 3x\". Measured in the public NeMo 26.10.01 release container at this item's Bridge commit, on the step-100 checkpoint of the HybridEP GB200 SFT run at that commit.",
           "hardware": "GB200",
           "last_verified": "2026-11-21",
           "metrics": {},
@@ -6618,7 +6618,7 @@
       "min_transformers_version": "5.8.1",
       "slug": "nemotron-3.5-lightning",
       "source_card": "examples/model_verification_cards/nemotron-3.5-lightning/card.yaml",
-      "summary": "Performance scope: pretrain_performance.H100 and pretrain_performance.GB200 use tuned canonical performance recipes; timing and throughput metrics from functional training items remain sanity checks rather than optimized performance results. The convergence pretraining recipes retain real tokenization, real data, natural routing, safety checks, and checkpointing while adopting the corresponding hardware performance recipe's execution stack. The H100 performance leaf uses BF16 Adam moments in a benchmark-only workload and is not convergence-comparable with FP32 optimizer-state runs. Nemotron 3.5 Lightning support verification covers conversion, inference, and training on H100 and GB200. Recipe names, work paths, and this verification-card path use the public Lightning name. The conversion and inference evidence used the 26.08 release-candidate software stack. The H100 training leaves and the GB200 FSDP and performance leaves were measured in the public 26.08 base container at the card's default bridge_commit, with the H100 long-context SFT leaf on four eight-GPU nodes; the GB200 long-context SFT leaf was measured in that container at its own bridge_commit. The GB200 pretrain, sft, sft_export_inference, peft, and checkpoint_resume leaves were re-measured in the public NeMo 26.10.01 release container at that same leaf-level bridge_commit, with pretrain and checkpoint_resume in the same runtime, because the default bridge_commit cannot load distributed checkpoints with PyTorch 2.15 and later.\n",
+      "summary": "Performance scope: pretrain_performance.H100 and pretrain_performance.GB200 use tuned canonical performance recipes; timing and throughput metrics from functional training items remain sanity checks rather than optimized performance results. The convergence pretraining recipes retain real tokenization, real data, natural routing, safety checks, and checkpointing while adopting the corresponding hardware performance recipe's execution stack. The H100 performance leaf uses BF16 Adam moments in a benchmark-only workload and is not convergence-comparable with FP32 optimizer-state runs. Nemotron 3.5 Lightning support verification covers conversion, inference, and training on H100 and GB200. Recipe names, work paths, and this verification-card path use the public Lightning name. The conversion and inference evidence used the 26.08 release-candidate software stack. The H100 training leaves and the GB200 FSDP and performance leaves were measured in the public 26.08 base container at the card's default bridge_commit, with the H100 long-context SFT leaf on four eight-GPU nodes; the GB200 long-context SFT leaf was measured in that container at its own bridge_commit. The GB200 pretrain, sft_export_inference, peft, and checkpoint_resume leaves were re-measured in the public NeMo 26.10.01 release container at that same leaf-level bridge_commit, with pretrain and checkpoint_resume in the same runtime, because the default bridge_commit cannot load distributed checkpoints with PyTorch 2.15 and later. The GB200 sft leaf was re-verified on NCCL EP in a NeMo nightly container at its own bridge_commit.\n",
       "title": "nemotron_3_5_lightning"
     },
     {
@@ -6872,7 +6872,7 @@
           "workflow": "sft"
         },
         {
-          "bridge_commit": "19167581c7c25d5b1a582f0b2f3357355b6b1f07",
+          "bridge_commit": "6d9fdede29f6baad1a37b3502d35deac2770b5ee",
           "command_topologies": [
             {
               "gpus_per_node": "4",
@@ -6886,18 +6886,18 @@
           ],
           "dimensions": {},
           "enabled_features": {
-            "moe_dispatcher": "hybridep"
+            "moe_dispatcher": "ncclep"
           },
           "entry_id": "nemotron-3-5-super-vl-120b-a12b-sft-gb200",
-          "expected_result": "Completed 200 finite optimizer steps on 64 GB200 GPUs with zero skipped or NaN iterations and complete checkpoints at steps 100 and 200, starting from the card's GPU import of the pinned revision. DataComp image-caption training uses sequence length 4096, GBS/MBS 1280/1, TP2/PP1/EP64/ETP1, natural (not forced) HybridEP routing with the recipe's expert capacity factor 1.1 and padded expert inputs (token dropping), FP32 optimizer state and two shared MTP prediction depths at loss scale 0.3. The vision encoder is frozen; the language model and projection are trainable. Losses are the logged LM loss. Token rates are padded slots, not supervised-token counts. Post-SFT export is checked separately. This verifies image-caption training, not video training or full convergence.\n",
+          "expected_result": "Completed 200 finite optimizer steps on 64 GB200 GPUs with zero skipped or NaN iterations and complete checkpoints at steps 100 and 200, starting from the card's GPU import of the pinned revision. DataComp image-caption training uses sequence length 4096, GBS/MBS 1280/1, TP2/PP1/EP64/ETP1, natural (not forced) routing through the NCCL EP flex dispatcher with no expert capacity factor or input padding (dropless), FP32 optimizer state and two shared MTP prediction depths at loss scale 0.3. The vision encoder is frozen; the language model and projection are trainable. Losses are the logged LM loss. Token rates are padded slots, not supervised-token counts. Post-SFT export is checked separately. This verifies image-caption training, not video training or full convergence. Run on a NeMo nightly base container (2026-12-03).\n",
           "hardware": "GB200",
-          "last_verified": "2026-10-21",
+          "last_verified": "2026-12-03",
           "metrics": {
-            "final_loss": 1.938715,
-            "initial_loss": 3.465676,
-            "last_10_steps_model_tflops_per_gpu_avg": 158.44,
-            "last_10_steps_step_time_ms_avg": 43286.69,
-            "last_10_steps_tokens_per_second_per_gpu_avg": 1892.4985948336544
+            "final_loss": 1.915431,
+            "initial_loss": 3.460811,
+            "last_10_steps_model_tflops_per_gpu_avg": 169.52,
+            "last_10_steps_step_time_ms_avg": 40464.91,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 2024.47
           },
           "precision": "bf16",
           "source_pointer": "items.sft.GB200",
@@ -6941,7 +6941,7 @@
           "workflow": "sft_export_inference"
         },
         {
-          "bridge_commit": "19167581c7c25d5b1a582f0b2f3357355b6b1f07",
+          "bridge_commit": "6d9fdede29f6baad1a37b3502d35deac2770b5ee",
           "command_topologies": [
             {
               "expert_parallel": "2",
@@ -6965,9 +6965,9 @@
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "nemotron-3-5-super-vl-120b-a12b-sft-export-inference-gb200",
-          "expected_result": "Exported the final step-200 GB200 full-SFT checkpoint on four GB200 GPUs, retaining the native model package and reasoning-parser file. The export command reads the source package from the Hub default branch, which resolved to the pinned revision. Strict Transformers reload checked missing, unexpected and mismatched keys, covered 1453 modules, and passed GPU-only placement on four GB200 GPUs. Greedy generation stopped at EOS after 10 generated tokens, before the 32-token maximum. The literal completion was \"Losses of mtp_1 and Im\". This verifies export and one native HF image completion, not HF/Bridge numerical equality.\n",
+          "expected_result": "Exported the final step-200 GB200 full-SFT checkpoint on four GB200 GPUs, retaining the native model package and reasoning-parser file. The export command reads the source package from the Hub default branch, which resolved to the pinned revision. Strict Transformers reload checked missing, unexpected and mismatched keys, covered 1453 modules, and passed GPU-only placement on four GB200 GPUs. Greedy generation stopped at EOS after 7 generated tokens, before the 32-token maximum. The literal completion was \"Losses of the two models\". This verifies export and one native HF image completion, not HF/Bridge numerical equality. Run on a NeMo nightly base container (2026-12-03).\n",
           "hardware": "GB200",
-          "last_verified": "2026-10-21",
+          "last_verified": "2026-12-03",
           "metrics": {},
           "precision": "bf16",
           "source_pointer": "items.sft_export_inference.GB200",
@@ -7147,7 +7147,7 @@
       "min_transformers_version": "5.12.1",
       "slug": "nemotron-3.5-super-vl-120b-a12b",
       "source_card": "examples/model_verification_cards/nemotron-3.5-super-vl-120b-a12b/card.yaml",
-      "summary": "Performance disclaimer: this card does not record a canonical pretrain performance result; reported timing and throughput metrics are functional verification observations, not standalone optimized performance results. Refreshed verification uses the release-facing model name and the official container below. Inference, H100 pretraining, SFT, PEFT and checkpoint resume, and GB200 SFT, post-SFT export and PEFT are re-verified at the public revision below. The retained eight-GPU conversion results do not establish verification at this revision. The model reuses the Omni image/video stack without audio and retains a separate temporal embedder. Training uses fixed-resolution images; inference exercises dynamic-resolution processing. This is bounded support verification, not a cross-model convergence comparison. Stronger visual parity diagnostics and the GB200 resume comparison are not all passing. CPU conversion and long-context training are deferred. The companion card separately covers text-only workflows.\n",
+      "summary": "Performance disclaimer: this card does not record a canonical pretrain performance result; reported timing and throughput metrics are functional verification observations, not standalone optimized performance results. Refreshed verification uses the release-facing model name and the official container below. Inference, H100 pretraining, SFT, PEFT and checkpoint resume, and GB200 PEFT are re-verified at the public revision below; GB200 SFT and post-SFT export are re-verified on NCCL EP at their own leaf-level commit in a NeMo nightly container. The retained eight-GPU conversion results do not establish verification at this revision. The model reuses the Omni image/video stack without audio and retains a separate temporal embedder. Training uses fixed-resolution images; inference exercises dynamic-resolution processing. This is bounded support verification, not a cross-model convergence comparison. Stronger visual parity diagnostics and the GB200 resume comparison are not all passing. CPU conversion and long-context training are deferred. The companion card separately covers text-only workflows.\n",
       "title": "nemotron_3_5_super_vl_120b_a12b"
     },
     {
@@ -9009,7 +9009,7 @@
           "workflow": "pretrain"
         },
         {
-          "bridge_commit": "1a6383a7a526ec52de03c5d7faf086407eecab01",
+          "bridge_commit": "6d9fdede29f6baad1a37b3502d35deac2770b5ee",
           "command_topologies": [
             {
               "gpus_per_node": "4",
@@ -9031,18 +9031,18 @@
                 "moe_preprocess"
               ]
             },
-            "moe_dispatcher": "hybridep"
+            "moe_dispatcher": "ncclep"
           },
           "entry_id": "qwen3-30b-a3b-pretrain-gb200",
-          "expected_result": "On 8x GB200, this support-verification workload completes exactly 100 bounded RP2 optimizer steps with TP1/PP1/CP1/EP8/ETP1, DP8, SP off, GBS/MBS 512/4, and 16-way gradient accumulation. MXFP8 compute, natural routing, HybridEP, Transformer Engine CUDA graphs for moe_router and moe_preprocess, selective MoE activation recompute, communication overlap, functional safety checks, and MXFP8 parameter all-gather remain active. Loss is finite from 10.70991 to 6.046449 with no skipped or NaN iterations, all five metrics are recorded, and complete eight-shard iter_0000050 and iter_0000100 checkpoints are saved. Timing and throughput are support sanity checks, not cross-model convergence or tuned performance claims.\n",
+          "expected_result": "On 8x GB200, this support-verification workload completes exactly 100 bounded RP2 optimizer steps with TP1/PP1/CP1/EP8/ETP1, DP8, SP off, GBS/MBS 512/4, and 16-way gradient accumulation. MXFP8 compute, natural routing, NCCL EP, Transformer Engine CUDA graphs for moe_router and moe_preprocess, selective MoE activation recompute, communication overlap, functional safety checks, and MXFP8 parameter all-gather remain active. Loss is finite from 10.71018 to 6.067887 with no skipped or NaN iterations, all five metrics are recorded, and complete eight-shard iter_0000050 and iter_0000100 checkpoints are saved. Timing and throughput are support sanity checks, not cross-model convergence or tuned performance claims. Run on a NeMo nightly base container (2026-12-03).\n",
           "hardware": "GB200",
-          "last_verified": "2026-08-25",
+          "last_verified": "2026-12-03",
           "metrics": {
-            "final_loss": 6.046449,
-            "initial_loss": 10.70991,
-            "last_10_steps_model_tflops_per_gpu_avg": 357.22,
-            "last_10_steps_step_time_ms_avg": 15807.67,
-            "last_10_steps_tokens_per_second_per_gpu_avg": 16583.342
+            "final_loss": 6.067887,
+            "initial_loss": 10.71018,
+            "last_10_steps_model_tflops_per_gpu_avg": 447.87,
+            "last_10_steps_step_time_ms_avg": 12602.98,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 20800.16
           },
           "precision": "fp8_mx",
           "source_pointer": "items.pretrain.GB200",
@@ -9224,7 +9224,7 @@
           "workflow": "checkpoint_resume"
         },
         {
-          "bridge_commit": "1a6383a7a526ec52de03c5d7faf086407eecab01",
+          "bridge_commit": "6d9fdede29f6baad1a37b3502d35deac2770b5ee",
           "command_topologies": [
             {
               "gpus_per_node": "4",
@@ -9240,15 +9240,15 @@
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "qwen3-30b-a3b-checkpoint-resume-gb200",
-          "expected_result": "The command restores optimizer, scheduler, data-order, and RNG state from iter_0000050, keeps the MXFP8 forward pre-hook active before the first resumed forward pass, begins at step 51, and finishes at step 100 in a distinct resumed root with finite losses and no skipped or NaN iterations. Step-51 loss 6.715488 and step-100 loss 6.046449 both match the uninterrupted reference exactly. Both sentinels match, all five metrics are recorded, and a complete iter_0000100 checkpoint is saved.\n",
+          "expected_result": "The command restores optimizer, scheduler, data-order, and RNG state from iter_0000050, keeps the MXFP8 forward pre-hook active before the first resumed forward pass, begins at step 51, and finishes at step 100 in a distinct resumed root with finite losses and no skipped or NaN iterations. Step-51 loss 6.689669 and step-100 loss 6.067887 both match the uninterrupted reference exactly. Both sentinels match, all five metrics are recorded, and a complete iter_0000100 checkpoint is saved. Run on a NeMo nightly base container (2026-12-03).\n",
           "hardware": "GB200",
-          "last_verified": "2026-08-25",
+          "last_verified": "2026-12-03",
           "metrics": {
-            "final_loss": 6.046449,
-            "initial_loss": 6.715488,
-            "last_10_steps_model_tflops_per_gpu_avg": 277.77,
-            "last_10_steps_step_time_ms_avg": 20340.3,
-            "last_10_steps_tokens_per_second_per_gpu_avg": 12887.912
+            "final_loss": 6.067887,
+            "initial_loss": 6.689669,
+            "last_10_steps_model_tflops_per_gpu_avg": 331.38,
+            "last_10_steps_step_time_ms_avg": 17034.12,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 15389.348
           },
           "precision": "fp8_mx",
           "source_pointer": "items.checkpoint_resume.GB200",
