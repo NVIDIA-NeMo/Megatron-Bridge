@@ -200,6 +200,7 @@ items:
         --recipe qwen3_30b_a3b_pretrain_8gpu_gb200_fp8mx_config
         --mode pretrain --dataset megatron-indexed --seq_length 4096
         --max_steps 100 --lr 3e-4 --min_lr 3e-5 --warmup_iters 40
+        --pretrained_checkpoint work/model-verification/qwen3-30b-a3b/imported-megatron/iter_0000000
         'dataset.blend=[["work/data/rp2/head_01"],null]'
         dataset.path_to_cache=work/cache/qwen3-30b-a3b/rp2
         tokenizer.tokenizer_type=SentencePieceTokenizer
@@ -218,19 +219,20 @@ items:
         logger.tensorboard_dir=null
       last_verified: 2026-12-03
       metrics:
-        initial_loss: 10.71018
-        final_loss: 6.067887
-        last_10_steps_step_time_ms_avg: 12602.980
-        last_10_steps_model_tflops_per_gpu_avg: 447.870
-        last_10_steps_tokens_per_second_per_gpu_avg: 20800.160
+        initial_loss: 8.46467
+        final_loss: 3.790001
+        last_10_steps_step_time_ms_avg: 12870.960
+        last_10_steps_model_tflops_per_gpu_avg: 439.000
+        last_10_steps_tokens_per_second_per_gpu_avg: 20367.090
       expected_result: >
-        On 8x GB200, this support-verification workload completes exactly 100
+        On 8x GB200, this support-verification workload warm-starts weights only
+        from the imported Megatron checkpoint and completes exactly 100
         bounded RP2 optimizer steps with TP1/PP1/CP1/EP8/ETP1, DP8, SP off,
         GBS/MBS 512/4, and 16-way gradient accumulation. MXFP8 compute, natural
         routing, NCCL EP, Transformer Engine CUDA graphs for moe_router and
         moe_preprocess, selective MoE activation recompute, communication
         overlap, functional safety checks, and MXFP8 parameter all-gather remain
-        active. Loss is finite from 10.71018 to 6.067887 with no skipped or NaN
+        active. Loss is finite from 8.46467 to 3.790001 with no skipped or NaN
         iterations, all five metrics are recorded, and complete eight-shard
         iter_0000050 and iter_0000100 checkpoints are saved. Timing and
         throughput are support sanity checks, not cross-model convergence or
@@ -492,11 +494,11 @@ items:
         logger.tensorboard_dir=null
       last_verified: 2026-12-03
       metrics:
-        initial_loss: 6.689669
-        final_loss: 6.067887
-        last_10_steps_step_time_ms_avg: 17034.120
-        last_10_steps_model_tflops_per_gpu_avg: 331.380
-        last_10_steps_tokens_per_second_per_gpu_avg: 15389.348
+        initial_loss: 4.81841
+        final_loss: 3.790001
+        last_10_steps_step_time_ms_avg: 18397.490
+        last_10_steps_model_tflops_per_gpu_avg: 306.850
+        last_10_steps_tokens_per_second_per_gpu_avg: 14248.900
       resume_comparison:
         reference_item: pretrain
         sentinel_steps: [51, 100]
@@ -508,7 +510,7 @@ items:
         from iter_0000050, keeps the MXFP8 forward pre-hook active before the
         first resumed forward pass, begins at step 51, and finishes at step 100
         in a distinct resumed root with finite losses and no skipped or NaN
-        iterations. Step-51 loss 6.689669 and step-100 loss 6.067887 both match
+        iterations. Step-51 loss 4.81841 and step-100 loss 3.790001 both match
         the uninterrupted reference exactly. Both sentinels match, all five
         metrics are recorded, and a complete iter_0000100 checkpoint is saved.
         Run on a NeMo nightly base container (2026-12-03).
