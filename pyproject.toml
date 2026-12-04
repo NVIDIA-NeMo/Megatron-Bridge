@@ -234,7 +234,7 @@ flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "nv_dev" }
 transformer-engine = { git = "https://github.com/NVIDIA/TransformerEngine.git", rev = "131157b5750b8578cb8efb78554f6fe6a671cc53" }
 flashinfer-python = { index = "flashinfer" }
 flashinfer-cubin = { index = "flashinfer" }
-nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", rev = "ebf0352a82ca5699148ea10bec2b8eedd121e382", marker = "sys_platform == 'linux' and python_version == '3.13'" }
+nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", rev = "19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c", marker = "sys_platform == 'linux' and python_version == '3.13'" }
 
 [project.optional-dependencies]
 bagel = [

@@ -2754,9 +2754,9 @@ name = "imageio"
 version = "2.38.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.13' and python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "pillow", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "pillow", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f1/be/027f866037034c8ccc1791a3df6d630d2e454233f7ba09fbff76ce5aed81/imageio-2.38.2.tar.gz", hash = "sha256:62e338ea5c19a5547521b3b590a8a9ed1177e5d6c3fd1df076029053eacc73ca", size = 404125, upload-time = "2026-11-16T08:43:45.488Z" }
 wheels = [
@@ -3323,10 +3323,6 @@ wheels = [
 name = "liger-kernel"
 version = "0.8.5"
 source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "torch", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
-    { name = "triton", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
-]
 sdist = { url = "https://files.pythonhosted.org/packages/3c/4e/98697a67e4e45f9faad58fe478e5f877137bf7a6ad1068179ff77e9efed6/liger_kernel-0.8.5.tar.gz", hash = "sha256:4e8f8f611a8ad735c37c989410d09820bb08881f131851a3967c34baa7889d66", size = 6832492, upload-time = "2026-10-21T00:35:33.161Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8f/73/9667e4a05457e99ec921380df8d279fbcb8f8e8bd76b033ee0c82bb1d3a0/liger_kernel-0.8.5-py3-none-any.whl", hash = "sha256:60789cd576af073ab9b192b570d2597fd0cdad489cd62fb44fb16256d43754c9", size = 910117, upload-time = "2026-10-21T00:35:30.998Z" },
@@ -3651,8 +3647,8 @@ dependencies = [
     { name = "megatron-core", extra = ["dev", "inference", "mlm", "te"], marker = "python_full_version < '3.15'" },
     { name = "mistral-common", marker = "python_full_version < '3.15'" },
     { name = "mlflow", marker = "python_full_version < '3.15'" },
-    { name = "nvidia-resiliency-ext", version = "0.7.0", source = { registry = "https://pypi.nvidia.com/" }, marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "nvidia-resiliency-ext", version = "0.7.0", source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382#ebf0352a82ca5699148ea10bec2b8eedd121e382" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
+    { name = "nvidia-resiliency-ext", version = "0.7.1", source = { registry = "https://pypi.nvidia.com/" }, marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "nvidia-resiliency-ext", version = "0.7.1", source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c#19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "omegaconf", marker = "python_full_version < '3.15'" },
     { name = "open-clip-torch", marker = "python_full_version < '3.15'" },
     { name = "peft", marker = "python_full_version < '3.15'" },
@@ -3766,7 +3762,7 @@ requires-dist = [
     { name = "nemo-run", marker = "extra == 'recipes'" },
     { name = "nvdlfw-inspect", marker = "extra == 'tensor-inspect'", specifier = "==0.2.2" },
     { name = "nvidia-resiliency-ext", marker = "python_full_version != '3.13.*' or sys_platform != 'linux'" },
-    { name = "nvidia-resiliency-ext", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'", git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382" },
+    { name = "nvidia-resiliency-ext", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'", git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" },
     { name = "omegaconf", specifier = ">=2.3.0" },
     { name = "open-clip-torch", specifier = ">=3.2.0" },
     { name = "opencv-python-headless", marker = "extra == 'bagel'", specifier = ">=4.7.0.72" },
@@ -3860,8 +3856,8 @@ dev = [
     { name = "nemo-lens", marker = "python_full_version < '3.15'" },
     { name = "nvidia-cudnn-frontend", marker = "python_full_version < '3.15'" },
     { name = "nvidia-modelopt", marker = "python_full_version < '3.15'" },
-    { name = "nvidia-resiliency-ext", version = "0.7.0", source = { registry = "https://pypi.nvidia.com/" }, marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "nvidia-resiliency-ext", version = "0.7.0", source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382#ebf0352a82ca5699148ea10bec2b8eedd121e382" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
+    { name = "nvidia-resiliency-ext", version = "0.7.1", source = { registry = "https://pypi.nvidia.com/" }, marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "nvidia-resiliency-ext", version = "0.7.1", source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c#19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "onnxscript", marker = "python_full_version < '3.15'" },
     { name = "openai", extra = ["aiohttp"], marker = "python_full_version < '3.15'" },
     { name = "opentelemetry-api", marker = "python_full_version < '3.15'" },
@@ -3911,14 +3907,12 @@ te = [
 
 [package.metadata]
 requires-dist = [
-    { name = "accelerate", marker = "extra == 'bridge'" },
     { name = "accelerate", marker = "extra == 'mlm'" },
     { name = "accelerate", marker = "extra == 'training'" },
     { name = "av", marker = "extra == 'dev'" },
     { name = "causal-conv1d", marker = "extra == 'ssm'", specifier = "~=1.5" },
     { name = "cupy-cuda13x", marker = "sys_platform == 'linux' and extra == 'nvshmem'", specifier = ">=14.2.0" },
     { name = "datasets", marker = "extra == 'dev'" },
-    { name = "einops", marker = "extra == 'bridge'" },
     { name = "einops", marker = "extra == 'dev'", specifier = "~=0.8" },
     { name = "emerging-optimizers", marker = "extra == 'dev'", git = "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git?rev=v0.5.0" },
     { name = "fast-hadamard-transform", marker = "extra == 'dev'", git = "https://github.com/Dao-AILab/fast-hadamard-transform.git?rev=f134af63deb2df17e1171a9ec1ea4a7d8604d5ca" },
@@ -3954,9 +3948,8 @@ requires-dist = [
     { name = "numpy" },
     { name = "nvidia-cudnn-frontend", extras = ["cutedsl"], marker = "extra == 'dev'", specifier = "==1.33.0" },
     { name = "nvidia-modelopt", extras = ["torch"], marker = "sys_platform != 'darwin' and extra == 'dev'", specifier = ">=0.49.0rc0" },
-    { name = "nvidia-resiliency-ext", marker = "extra == 'dev'", specifier = "==0.7.0" },
+    { name = "nvidia-resiliency-ext", marker = "extra == 'dev'", specifier = "==0.7.1" },
     { name = "nvshmem4py-cu13", marker = "sys_platform == 'linux' and extra == 'nvshmem'", specifier = ">=0.4.1" },
-    { name = "omegaconf", marker = "extra == 'bridge'", specifier = ">=2.3.0" },
     { name = "omegaconf", marker = "extra == 'mlm'" },
     { name = "omegaconf", marker = "extra == 'training'" },
     { name = "onnxscript", marker = "extra == 'dev'" },
@@ -3966,13 +3959,9 @@ requires-dist = [
     { name = "orjson", marker = "extra == 'inference'" },
     { name = "packaging", specifier = ">=24.2" },
     { name = "pillow", marker = "extra == 'dev'", specifier = ">=13.0.0" },
-    { name = "pydantic", marker = "extra == 'bridge'", specifier = ">=2,<2.14" },
-    { name = "pyyaml", marker = "extra == 'bridge'", specifier = ">=6.0.2" },
     { name = "pyzmq", marker = "extra == 'inference'" },
     { name = "quart", marker = "extra == 'dev'" },
     { name = "quart", marker = "extra == 'inference'" },
-    { name = "rich", marker = "extra == 'bridge'" },
-    { name = "safetensors", marker = "extra == 'bridge'", specifier = ">=0.4.5" },
     { name = "sentencepiece", marker = "extra == 'mlm'" },
     { name = "sentencepiece", marker = "extra == 'training'" },
     { name = "tensorstore", marker = "extra == 'dev'", specifier = "~=0.1,!=0.1.46,!=0.1.72" },
@@ -3983,7 +3972,6 @@ requires-dist = [
     { name = "torch-memory-saver", marker = "extra == 'inference'", git = "https://github.com/fzyzcjy/torch_memory_saver.git?rev=9bc9a442e6d108c7b7903def199896a005143aaf" },
     { name = "tqdm", marker = "extra == 'dev'" },
     { name = "transformer-engine", extras = ["core-cu13", "pytorch"], marker = "extra == 'te'", git = "https://github.com/NVIDIA/TransformerEngine.git?rev=d05e4b83f3da7035e0bfae2d635608be86829bed" },
-    { name = "transformers", marker = "extra == 'bridge'", specifier = ">=5.21.1,<5.24" },
     { name = "transformers", marker = "extra == 'mlm'" },
     { name = "transformers", marker = "extra == 'training'" },
     { name = "wandb", marker = "extra == 'mlm'" },
@@ -3991,7 +3979,7 @@ requires-dist = [
     { name = "wget", marker = "extra == 'dev'" },
     { name = "zstandard", marker = "extra == 'dev'" },
 ]
-provides-extras = ["bridge", "training", "mlm", "dev", "inference", "nvshmem", "otel", "lts", "te", "ssm"]
+provides-extras = ["training", "mlm", "dev", "inference", "nvshmem", "otel", "lts", "te", "ssm"]
 
 [package.metadata.requires-dev]
 build = [
@@ -4591,12 +4579,12 @@ name = "nccl-extensions"
 version = "0.3.0.dev20261124"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
-    { name = "cuda-core", marker = "python_full_version < '3.15'" },
-    { name = "cuda-pathfinder", marker = "python_full_version < '3.15'" },
-    { name = "nccl4py", marker = "python_full_version < '3.15'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15'" },
-    { name = "packaging", marker = "python_full_version < '3.15'" },
+    { name = "cuda-core", marker = "python_full_version < '3.15' and sys_platform != 'win32'" },
+    { name = "cuda-pathfinder", marker = "python_full_version < '3.15' and sys_platform != 'win32'" },
+    { name = "nccl4py", marker = "python_full_version < '3.15' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15' and sys_platform != 'win32'" },
+    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'win32'" },
 ]
 wheels = [
     { url = "https://pypi.nvidia.com/nccl-extensions/nccl_extensions-0.3.0.dev20261124-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1a0b5d9d09b5f9ef9b36c396a3d5b75dc219970d513f05bd8973112f43facfc2" },
@@ -4614,11 +4602,11 @@ name = "nccl4py"
 version = "0.7.0rc1"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
-    { name = "cuda-core", marker = "python_full_version < '3.15'" },
-    { name = "cuda-pathfinder", marker = "python_full_version < '3.15'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15'" },
-    { name = "packaging", marker = "python_full_version < '3.15'" },
+    { name = "cuda-core", marker = "python_full_version < '3.15' and sys_platform != 'win32'" },
+    { name = "cuda-pathfinder", marker = "python_full_version < '3.15' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15' and sys_platform != 'win32'" },
+    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'win32'" },
 ]
 wheels = [
     { url = "https://pypi.nvidia.com/nccl4py/nccl4py-0.7.0rc1-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b8d95aa0990a73a26a507d3d4a88f1ec9b289e64bead7e4ea489e2f00e2b141a" },
@@ -4939,8 +4927,8 @@ name = "nvidia-cutlass-dsl"
 version = "4.9.0.dev1"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
-    { name = "nvidia-cutlass-dsl-libs-base", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "nvidia-cutlass-dsl-libs-cu12", marker = "(python_full_version < '3.15' and platform_machine != 'ARM64' and sys_platform == 'win32') or (python_full_version < '3.15' and sys_platform != 'linux' and sys_platform != 'win32')" },
+    { name = "nvidia-cutlass-dsl-libs-base", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "nvidia-cutlass-dsl-libs-cu12", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 wheels = [
     { url = "https://pypi.nvidia.com/nvidia-cutlass-dsl/nvidia_cutlass_dsl-4.9.0.dev1-py3-none-any.whl", hash = "sha256:9e179b4e1430759bf3932bab4642d8c7f6ba496bc3bab871eea6cfc5c25dd6e3" },
@@ -4948,7 +4936,7 @@ wheels = [
 
 [package.optional-dependencies]
 cu13 = [
-    { name = "nvidia-cutlass-dsl-libs-cu13", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
+    { name = "nvidia-cutlass-dsl-libs-cu13", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 
 [[package]]
@@ -4956,10 +4944,10 @@ name = "nvidia-cutlass-dsl-libs-base"
 version = "4.9.0.dev1"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
-    { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "nvidia-cutlass-dsl-libs-core", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
+    { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "nvidia-cutlass-dsl-libs-core", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 wheels = [
     { url = "https://pypi.nvidia.com/nvidia-cutlass-dsl-libs-base/nvidia_cutlass_dsl_libs_base-4.9.0.dev1-py3-none-any.whl", hash = "sha256:64ffa8f1f4e715b4539d0a1ce209a0083b915af188a54c98c4164086b8222320" },
@@ -4970,9 +4958,9 @@ name = "nvidia-cutlass-dsl-libs-core"
 version = "4.9.0.dev1"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
-    { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
+    { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 wheels = [
     { url = "https://pypi.nvidia.com/nvidia-cutlass-dsl-libs-core/nvidia_cutlass_dsl_libs_core-4.9.0.dev1-py3-none-any.whl", hash = "sha256:b1015f0373e57ff60dc6cc2215aaf0af1991b39b568e4db02dcec017ae73c4be" },
@@ -4983,10 +4971,10 @@ name = "nvidia-cutlass-dsl-libs-cu12"
 version = "4.9.0.dev1"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
-    { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "nvidia-cutlass-dsl-libs-base", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
+    { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "nvidia-cutlass-dsl-libs-base", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 
 [[package]]
@@ -4994,10 +4982,10 @@ name = "nvidia-cutlass-dsl-libs-cu13"
 version = "4.9.0.dev1"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
-    { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "nvidia-cutlass-dsl-libs-base", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
+    { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "nvidia-cutlass-dsl-libs-base", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "packaging", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 
 [[package]]
@@ -5045,7 +5033,7 @@ wheels = [
 
 [[package]]
 name = "nvidia-resiliency-ext"
-version = "0.7.0"
+version = "0.7.1"
 source = { registry = "https://pypi.nvidia.com/" }
 resolution-markers = [
     "python_full_version == '3.14.*' and sys_platform == 'linux'",
@@ -5074,22 +5062,23 @@ dependencies = [
     { name = "psutil", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "pydantic", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "pydantic-settings", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "pyyaml", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "slack-sdk", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "slowapi", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "torch", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
+    { name = "typing-extensions", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "uvicorn", extra = ["standard"], marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
 ]
 wheels = [
-    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.0-cp312-cp312-manylinux_2_39_aarch64.whl", hash = "sha256:8cbce0ddb2742484fcc68c1959e69b137cab95a64592b04cf3fca64e2d8f9c21" },
-    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.0-cp312-cp312-manylinux_2_39_x86_64.whl", hash = "sha256:e0c646ccae211de81a4c2b5bb5cff96a5e12af1373fb0eb818a40716eef685ad" },
-    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.0-cp314-cp314-manylinux_2_39_aarch64.whl", hash = "sha256:be32379f4647ab3e28382d99386249049fed5b1ce9166d82bb9cfc6233ccb635" },
-    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.0-cp314-cp314-manylinux_2_39_x86_64.whl", hash = "sha256:4d5d8cd8f20bb25440eef150aedfbb227cba15aa8bf7950c9f0424e079c8b78f" },
+    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.1-cp312-cp312-manylinux_2_39_aarch64.whl", hash = "sha256:e3947db503413fc02db7e5351b5e302ccd31a833f9da9be41d8b8575a7932bff" },
+    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.1-cp312-cp312-manylinux_2_39_x86_64.whl", hash = "sha256:e9711f35d552f93878edf376a2971f4ce5f44068b0c4a53d02b3b77fe61151fe" },
+    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.1-cp314-cp314-manylinux_2_39_aarch64.whl", hash = "sha256:549293440dd9c407617b89b98b2c3119a49b6b62c14b41dd74d5896b017a8e11" },
+    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.1-cp314-cp314-manylinux_2_39_x86_64.whl", hash = "sha256:85a4b3b2a8b278bf6e2523fdd64940835082e8c1e0e524404af68bf55cf28766" },
 ]
 
 [[package]]
 name = "nvidia-resiliency-ext"
-version = "0.7.0"
-source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382#ebf0352a82ca5699148ea10bec2b8eedd121e382" }
+version = "0.7.1"
+source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c#19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" }
 resolution-markers = [
     "python_full_version == '3.13.*' and sys_platform == 'linux'",
 ]
@@ -5106,8 +5095,9 @@ dependencies = [
     { name = "psutil", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "pydantic", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "pydantic-settings", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
-    { name = "pyyaml", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
+    { name = "slack-sdk", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "slowapi", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
+    { name = "typing-extensions", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "uvicorn", extra = ["standard"], marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
 ]
 
@@ -7292,6 +7282,15 @@ wheels = [
 ]
 
 [[package]]
+name = "slack-sdk"
+version = "3.49.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d5/5e/10284ed3cf6a62cbae058c827be2ea20b88fb65e2d4b34adcdb4f364b19d/slack_sdk-3.49.0.tar.gz", hash = "sha256:e31fc8ad75faf7e6a06e6774d8f3c86b17e0f193cc3c5d0cca3ec7140555c05b", size = 283311, upload-time = "2026-12-04T00:50:05.886Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/52/10/d7cbf54180d1c0f56f3a9bdb342a17908e6c8d70342ff394b8b8dbc761bd/slack_sdk-3.49.0-py3-none-any.whl", hash = "sha256:1f3f8fc94c1206779c7b7639c5c7f5396dc09d1b004c090870e654f4bfc7fff8", size = 342574, upload-time = "2026-12-04T00:50:04.014Z" },
+]
+
+[[package]]
 name = "slowapi"
 version = "0.1.10"
 source = { registry = "https://pypi.org/simple" }
@@ -7914,15 +7913,14 @@ name = "torch"
 version = "2.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cuda-bindings", marker = "(python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "filelock", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "fsspec", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "jinja2", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "networkx", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "setuptools", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "sympy", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "filelock", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "fsspec", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "jinja2", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "networkx", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "setuptools", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "sympy", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "triton", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
-    { name = "typing-extensions", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 
 [[package]]
@@ -7958,9 +7956,9 @@ name = "torchvision"
 version = "0.29.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' and sys_platform != 'linux'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15' and sys_platform != 'linux'" },
-    { name = "pillow", marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "pillow", marker = "python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
 ]
 
