@@ -177,7 +177,13 @@ def test_model_setup_forwards_layerwise_layout(builder, name, layerwise, param_l
             kwargs = model.provide_distributed_model.call_args.kwargs
     assert kwargs["use_layer_wise_distributed_optimizer"] is (name not in ("adam", "sgd"))
     modern_core = "layer_wise_param_layout" in MCoreOptimizerConfig.__dataclass_fields__
-    expected = True if param_layout is None else param_layout
+    fields = MCoreOptimizerConfig.__dataclass_fields__
+    default_layout = (
+        fields["layer_wise_param_layout"].default == "padded"
+        if modern_core
+        else fields["use_layer_wise_param_layout"].default
+    )
+    expected = default_layout if param_layout is None else param_layout
     if builder and modern_core:
         assert kwargs["layer_wise_param_layout"] == ("padded" if expected else "compact")
         assert "use_layer_wise_param_layout" not in kwargs
@@ -219,7 +225,12 @@ def test_mimo_setup_preserves_layout_override_with_core_optimizer_config(
     ):
         setup_megatron_mimo(SimpleNamespace(cfg=cfg), use_layer_wise_param_layout=layout_override)
 
-    default_layout = True  # Both supported Core revisions default to padded; Bridge defaults to compact.
+    fields = MCoreOptimizerConfig.__dataclass_fields__
+    default_layout = (
+        fields["layer_wise_param_layout"].default == "padded"
+        if "layer_wise_param_layout" in fields
+        else fields["use_layer_wise_param_layout"].default
+    )
     configured_layout = default_layout if param_layout is None else param_layout
     expected_layout = layout_override if layout_override is not None else configured_layout
     assert build.call_args.kwargs["use_layer_wise_param_layout"] is expected_layout

@@ -122,6 +122,8 @@ def wrap_megatron_mimo_model_distributed(
                 )
             else:
                 module_ddp_config.use_distributed_optimizer = use_layer_wise_param_layout
+                if hasattr(module_ddp_config, "use_layer_wise_param_layout"):
+                    module_ddp_config.use_layer_wise_param_layout = use_layer_wise_param_layout
                 if use_layer_wise_param_layout:
                     tag_params_for_buffer_routing([module])
                     compute_layout = LayerWiseDistributedOptimizer.compute_full_param_layout

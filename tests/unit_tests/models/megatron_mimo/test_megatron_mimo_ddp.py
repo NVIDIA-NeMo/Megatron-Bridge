@@ -342,6 +342,8 @@ class TestWrapMegatronMIMOModelDistributed:
         assert component_config.overlap_param_gather == (module_name == "language")
         assert component_config.grad_reduce_in_fp32
         assert component_config.use_distributed_optimizer
+        if hasattr(component_config, "use_layer_wise_param_layout"):
+            assert component_config.use_layer_wise_param_layout
         assert component_config is not ddp_config
         assert ddp_config.overlap_grad_reduce and ddp_config.overlap_param_gather
         assert not ddp_config.use_distributed_optimizer
