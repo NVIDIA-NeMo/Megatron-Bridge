@@ -68,13 +68,13 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.optimizer.adam_beta2 = 0.95
     cfg.optimizer.adam_eps = 1e-05
     cfg.optimizer.bf16 = True
-    cfg.optimizer.fp8_recipe = 'tensorwise'
+    cfg.optimizer.fp8_recipe = "tensorwise"
     cfg.optimizer.overlap_param_gather = True
     cfg.optimizer.params_dtype = torch.bfloat16
     cfg.optimizer.use_distributed_optimizer = True
     cfg.optimizer.weight_decay = 0.1
     cfg.optimizer.bucket_size = 768000000
-    cfg.ddp.data_parallel_sharding_strategy = 'optim_grads_params'
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
     cfg.ddp.delay_wgrad_compute = False
     cfg.ddp.overlap_grad_reduce = True
     cfg.ddp.overlap_param_gather = True
@@ -92,7 +92,7 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.model.kv_channels = 128
     cfg.model.masked_softmax_fusion = True
     cfg.model.microbatch_group_size_per_vp_stage = 1
-    cfg.model.normalization = 'RMSNorm'
+    cfg.model.normalization = "RMSNorm"
     cfg.model.num_attention_heads = 32
     cfg.model.num_layers = 32
     cfg.model.num_layers_at_end_in_bf16 = 0
@@ -102,7 +102,7 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.model.params_dtype = torch.bfloat16
     cfg.model.persist_layer_norm = True
     cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.recompute_modules = ['core_attn']
+    cfg.model.recompute_modules = ["core_attn"]
     cfg.model.tp_only_amax_red = True
     cfg.model.use_te_rng_tracker = True
     cfg.model.wgrad_deferral_limit = 50
@@ -122,20 +122,20 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.train.manual_gc_interval = 500
     cfg.train.skip_sync_grad_norm_across_mp = True
     cfg.scheduler.end_weight_decay = 0.1
-    cfg.scheduler.lr_decay_style = 'cosine'
+    cfg.scheduler.lr_decay_style = "cosine"
     cfg.scheduler.lr_warmup_init = 0.0
     cfg.scheduler.lr_warmup_samples = 0
-    cfg.scheduler.lr_wsd_decay_style = 'exponential'
+    cfg.scheduler.lr_wsd_decay_style = "exponential"
     cfg.scheduler.override_opt_param_scheduler = False
     cfg.scheduler.start_weight_decay = 0.1
     cfg.scheduler.use_checkpoint_opt_param_scheduler = False
-    cfg.scheduler.weight_decay_incr_style = 'constant'
+    cfg.scheduler.weight_decay_incr_style = "constant"
     cfg.dataset.add_extra_token_to_sequence = True
     cfg.dataset.allow_ambiguous_pad_tokens = False
     cfg.dataset.create_attention_mask = False
     cfg.dataset.data_parallel_size = 1
     cfg.dataset.data_sharding = True
-    cfg.dataset.dataloader_type = 'single'
+    cfg.dataset.dataloader_type = "single"
     cfg.dataset.defer_npy_index_mmap = True
     cfg.dataset.drop_last = True
     cfg.dataset.drop_last_partial_validation_sequence = True
@@ -160,19 +160,19 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.checkpoint.async_ckpt_io_priority = 3
     cfg.checkpoint.async_ckpt_use_cpu_shm = False
     cfg.checkpoint.async_save = False
-    cfg.checkpoint.async_strategy = 'mcore'
-    cfg.checkpoint.async_write_results_mp_mode = 'fork'
+    cfg.checkpoint.async_strategy = "mcore"
+    cfg.checkpoint.async_write_results_mp_mode = "fork"
     cfg.checkpoint.auto_detect_ckpt_format = False
     cfg.checkpoint.ckpt_assume_constant_structure = False
     cfg.checkpoint.ckpt_convert_update_legacy_dist_opt_format = False
-    cfg.checkpoint.ckpt_format = 'torch_dist'
-    cfg.checkpoint.ckpt_fully_parallel_load_exchange_algo = 'broadcast'
-    cfg.checkpoint.ckpt_fully_parallel_load_process_group = 'dp'
-    cfg.checkpoint.ckpt_fully_parallel_save_process_group = 'dp'
+    cfg.checkpoint.ckpt_format = "torch_dist"
+    cfg.checkpoint.ckpt_fully_parallel_load_exchange_algo = "broadcast"
+    cfg.checkpoint.ckpt_fully_parallel_load_process_group = "dp"
+    cfg.checkpoint.ckpt_fully_parallel_save_process_group = "dp"
     cfg.checkpoint.ckpt_load_validate_sharding_integrity = True
     cfg.checkpoint.dist_ckpt_optim_fully_reshardable = False
     cfg.checkpoint.dist_ckpt_save_pre_mcore_014 = False
-    cfg.checkpoint.dist_ckpt_strictness = 'log_all'
+    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.checkpoint.dist_ckpt_workers = 1
     cfg.checkpoint.distrib_optim_fully_reshardable_mem_efficient = False
     cfg.checkpoint.exit_on_missing_checkpoint = False
@@ -185,7 +185,7 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.checkpoint.load_optim = False
     cfg.checkpoint.load_rng = False
     cfg.checkpoint.most_recent_k = -1
-    cfg.checkpoint.non_persistent_local_ckpt_algo = 'fully_parallel'
+    cfg.checkpoint.non_persistent_local_ckpt_algo = "fully_parallel"
     cfg.checkpoint.replication = False
     cfg.checkpoint.replication_factor = 2
     cfg.checkpoint.save_optim = True
@@ -221,16 +221,16 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.logger.moe_routing_trace_capture_hidden_states = False
     cfg.logger.moe_routing_trace_capture_logits = False
     cfg.logger.moe_routing_trace_dump_weights = False
-    cfg.logger.runtime_time_unit = 'hours'
+    cfg.logger.runtime_time_unit = "hours"
     cfg.logger.set_level_for_all_loggers = False
     cfg.logger.skip_train_metrics_log = False
     cfg.logger.tensorboard_log_interval = 1
     cfg.logger.tensorboard_queue_size = 1000
     cfg.logger.throughput_window_size = 100
     cfg.logger.timing_log_level = 0
-    cfg.logger.timing_log_option = 'minmax'
+    cfg.logger.timing_log_option = "minmax"
     cfg.tokenizer.force_system_message = False
-    cfg.tokenizer.hf_tokenizer_kwargs = {'use_fast': True}
+    cfg.tokenizer.hf_tokenizer_kwargs = {"use_fast": True}
     cfg.tokenizer.make_vocab_size_divisible_by = 1
     cfg.tokenizer.null_tokenizer_pad_id = -1
     cfg.tokenizer.pad_vocab_size = False
@@ -255,7 +255,7 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.validation.skip_train = False
     cfg.validation.test_mode = False
 
-    
+
 def _llama2_70b_precision_config(compute_dtype: str):
     """Get the precision configs for the given compute dtype and FP8 recipe."""
     precision_config = _perf_precision(compute_dtype)
@@ -317,7 +317,7 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.model.cross_entropy_loss_fusion = True
     cfg.model.cross_entropy_fusion_impl = "te"
     cfg.model.persist_layer_norm = True
-    cfg.model.recompute_modules = ['core_attn']
+    cfg.model.recompute_modules = ["core_attn"]
     cfg.model.use_transformer_engine_op_fuser = 1
     cfg.model.use_te_rng_tracker = True
     cfg.rng.te_rng_tracker = True

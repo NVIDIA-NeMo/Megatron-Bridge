@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from megatron.bridge.recipes.llama.h100.llama2 import (
     llama2_7b_pretrain_2gpu_h100_bf16_config as llama2_7b_pretrain_config,
+)
+from megatron.bridge.recipes.llama.h100.llama2 import (
     llama2_70b_peft_config,
 )
 

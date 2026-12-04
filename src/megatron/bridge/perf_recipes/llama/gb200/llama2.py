@@ -15,12 +15,12 @@
 
 from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
 from megatron.bridge.perf_recipes.llama.common import (
-    CommOverlapConfig,
     ConfigContainer,
-    _llama2_benchmark_common,
     _llama2_70b_precision_config,
+    _llama2_benchmark_common,
     llama2_70b_peft_config,
 )
+
 
 def llama2_70b_peft_4gpu_gb200_fp8ds_config() -> ConfigContainer:
     """Llama 2 70B LoRA: 4× GB200, FP8 DS, GBS=8, seq_length=2048."""

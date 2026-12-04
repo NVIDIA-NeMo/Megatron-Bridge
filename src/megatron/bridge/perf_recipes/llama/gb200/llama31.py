@@ -16,8 +16,8 @@
 from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
 from megatron.bridge.perf_recipes.llama.common import (
     ConfigContainer,
-    _llama_benchmark_common,
     _llama31_8b_common,
+    _llama_benchmark_common,
     _perf_precision,
     llama31_8b_pretrain_config,
     llama31_405b_pretrain_config,
@@ -51,7 +51,7 @@ def llama31_8b_pretrain_8gpu_gb200_nvfp4_config() -> ConfigContainer:
     _llama31_8b_common(cfg)
     cfg.optimizer.lr = 0.0004
     cfg.optimizer.min_lr = 4e-05
-    cfg.model.tp_comm_bootstrap_backend = 'mpi'
+    cfg.model.tp_comm_bootstrap_backend = "mpi"
     cfg.model.fp8_dot_product_attention = True
     cfg.mixed_precision.fp8_dot_product_attention = True
     cfg.model.use_transformer_engine_op_fuser = True
@@ -111,7 +111,7 @@ def llama31_8b_pretrain_72gpu_gb200_nvfp4_config() -> ConfigContainer:
     _llama31_8b_common(cfg)
     cfg.optimizer.lr = 0.0008
     cfg.optimizer.min_lr = 8e-05
-    cfg.model.tp_comm_bootstrap_backend = 'mpi'
+    cfg.model.tp_comm_bootstrap_backend = "mpi"
     cfg.model.fp8_dot_product_attention = True
     cfg.mixed_precision.fp8_dot_product_attention = True
     cfg.model.use_transformer_engine_op_fuser = True
@@ -172,7 +172,7 @@ def llama31_8b_pretrain_512gpu_gb200_fp8cs_config() -> ConfigContainer:
     cfg.optimizer.lr = 0.0008
     cfg.optimizer.min_lr = 8e-05
     cfg.ddp.fp8_param_gather = True
-    cfg.model.tp_comm_bootstrap_backend = 'gloo'
+    cfg.model.tp_comm_bootstrap_backend = "gloo"
     cfg.model.tp_comm_overlap = True
     cfg.validation.eval_global_batch_size = 64
     cfg.validation.eval_interval = 192
