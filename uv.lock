@@ -76,8 +76,8 @@ version = "0.0.10b1"
 
 [[manifest.dependency-metadata]]
 name = "transformer-engine"
-version = "2.20.2+44f31bbe"
-requires-dist = ["pydantic<2.14", "importlib-metadata>=1.0", "packaging", "torch>=2.1", "einops", "onnxscript", "onnx", "nvdlfw-inspect", "nvidia-cudnn-frontend>=1.29.0"]
+version = "2.22.0+d05e4b83"
+requires-dist = ["pydantic<2.14", "importlib-metadata>=1.0", "packaging", "torch>=2.8", "einops", "onnxscript", "onnx", "nvdlfw-inspect", "nvidia-cudnn-frontend>=1.31.0"]
 
 [[package]]
 name = "absl-py"
@@ -1735,8 +1735,8 @@ wheels = [
 
 [[package]]
 name = "emerging-optimizers"
-version = "0.3.0"
-source = { git = "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git?rev=v0.3.0#b309e2f01cda75dc96a6dc1a2355a7b3b64b5e16" }
+version = "0.5.0"
+source = { git = "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git?rev=v0.5.0#78d0548380adb01fcb62455dff0586c5b7a4a32e" }
 dependencies = [
     { name = "absl-py", marker = "python_full_version < '3.15'" },
     { name = "torch", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
@@ -1857,6 +1857,29 @@ wheels = [
 ]
 
 [[package]]
+name = "flash-attn-4"
+version = "4.0.0b33"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "apache-tvm-ffi", marker = "python_full_version < '3.15'" },
+    { name = "einops", marker = "python_full_version < '3.15'" },
+    { name = "nvidia-cutlass-dsl", extra = ["cu13"], marker = "python_full_version < '3.15' and sys_platform == 'never'" },
+    { name = "quack-kernels", marker = "python_full_version < '3.15'" },
+    { name = "torch", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
+    { name = "torch-c-dlpack-ext", marker = "python_full_version < '3.15'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/0c/d8/f5f957549afcb25890519e7423df697b17e4f8f90df41fc721552558f6fe/flash_attn_4-4.0.0b33.tar.gz", hash = "sha256:fcd43af2f4bde45b19f4f601002d9250cc93f1908a74345a056479f1f0e1c9ac", size = 493675, upload-time = "2026-09-30T08:22:22.672Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f0/07/0dffc2de0357396f077b909f10d2f25a25e177c3f881ba345b95d5fd183c/flash_attn_4-4.0.0b33-py3-none-any.whl", hash = "sha256:7ffbb0c2e2a03ee0ba7f00997d5dbcfcd0ab22cbcbccbe2c9195527583ce14e4", size = 522100, upload-time = "2026-09-30T08:22:20.844Z" },
+]
+
+[package.optional-dependencies]
+cu13 = [
+    { name = "nvidia-cutlass-dsl", extra = ["cu13"], marker = "python_full_version < '3.15' and sys_platform == 'never'" },
+]
+
+[[package]]
 name = "flash-linear-attention"
 version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1880,6 +1903,95 @@ version = "0.7.6"
 source = { registry = "https://flashinfer.ai/whl/" }
 wheels = [
     { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_cubin-0.7.6-py3-none-any.whl", hash = "sha256:e96f034a667dd726f7dcd693f2cbce96ccca488e6fe6b1e4c3e249f56d0a3219" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+dependencies = [
+    { name = "flashinfer-jit-cache-sm100a", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm103a", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm110a", marker = "python_full_version < '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm120f", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm121a", marker = "python_full_version < '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm80", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm89", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm90a", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+]
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:9af419efbdb1e5ee5ba7fcded1b1b52aac1a67ee26a22fbd22a47d229317682a" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:8f1b5d58cd2a81a3f919e22591fa45a1834f40788da09f68bea893ca352efa4e" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache-sm100a"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm100a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:6091ea47ea7d38ff4d08218271d6ac8db1988be96cf6c31d9cd3bde9c385047f" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm100a-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e5d902aad8b468bad3c832d097ae7db79e129f35581a7d6a23acded72c61fe8d" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache-sm103a"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm103a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:4afc467e52341660a33cf2baffe1e2f34b40f1701d7d4038ab22f9e5986291a6" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm103a-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:c7be05395d5db5f6acd7a201b176731a59e4c4af01aca6f085764e3cd2894b70" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache-sm110a"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm110a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:a19ee7fa5aeeddc36ea608cde8ff19a592f8f668e4aa2dfb5b14977dac6acc9d" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache-sm120f"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm120f-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:e77461441a1c3678a939a4ae2cf1638f3a1d0141b6127277ac2d0e12cce9a764" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm120f-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:43cd8f94a867585c0618ebf37ab31dec2d964a4cc5faf2d4c462f16887844e49" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache-sm121a"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm121a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f075aae329b4fb2dda9eaaaa76a02647875489e7a4e47a35ed5bedb8eafb7888" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache-sm80"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm80-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3597f4865966debddd582585aac843403534d1ca39f68d693a0d8b922e0fbfbe" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm80-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:587898cd61df90a0e0e5070f5599da1a4dfd89a566f21d9208030459ca59b140" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache-sm89"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm89-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:0b43f560638ccb59ea7bc88b21b0d524b56756e5ff5da88719b103a7eaaf3f69" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm89-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:0beb5127c9afab0f559ce2f86d6e9ad88fdb28d9cebe481cdbbf9fd45ff76761" },
+]
+
+[[package]]
+name = "flashinfer-jit-cache-sm90a"
+version = "0.7.6+cu130"
+source = { registry = "https://flashinfer.ai/whl/cu130" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm90a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:d1000a8b979a9ceabc0cdf0e47ac3d66054282ac69345019c05fb6c0e039fb1b" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm90a-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2602085034a3c2451bfac5a139ec91fb1495fe9e335707291c54b01223b93092" },
 ]
 
 [[package]]
@@ -3208,6 +3320,15 @@ wheels = [
 ]
 
 [[package]]
+name = "liger-kernel"
+version = "0.8.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/3c/4e/98697a67e4e45f9faad58fe478e5f877137bf7a6ad1068179ff77e9efed6/liger_kernel-0.8.5.tar.gz", hash = "sha256:4e8f8f611a8ad735c37c989410d09820bb08881f131851a3967c34baa7889d66", size = 6832492, upload-time = "2026-10-21T00:35:33.161Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8f/73/9667e4a05457e99ec921380df8d279fbcb8f8e8bd76b033ee0c82bb1d3a0/liger_kernel-0.8.5-py3-none-any.whl", hash = "sha256:60789cd576af073ab9b192b570d2597fd0cdad489cd62fb44fb16256d43754c9", size = 910117, upload-time = "2026-10-21T00:35:30.998Z" },
+]
+
+[[package]]
 name = "limits"
 version = "5.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3526,8 +3647,8 @@ dependencies = [
     { name = "megatron-core", extra = ["dev", "inference", "mlm", "te"], marker = "python_full_version < '3.15'" },
     { name = "mistral-common", marker = "python_full_version < '3.15'" },
     { name = "mlflow", marker = "python_full_version < '3.15'" },
-    { name = "nvidia-resiliency-ext", version = "0.7.0", source = { registry = "https://pypi.nvidia.com/" }, marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "nvidia-resiliency-ext", version = "0.7.0", source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382#ebf0352a82ca5699148ea10bec2b8eedd121e382" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
+    { name = "nvidia-resiliency-ext", version = "0.7.1", source = { registry = "https://pypi.nvidia.com/" }, marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "nvidia-resiliency-ext", version = "0.7.1", source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c#19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "omegaconf", marker = "python_full_version < '3.15'" },
     { name = "open-clip-torch", marker = "python_full_version < '3.15'" },
     { name = "peft", marker = "python_full_version < '3.15'" },
@@ -3641,7 +3762,7 @@ requires-dist = [
     { name = "nemo-run", marker = "extra == 'recipes'" },
     { name = "nvdlfw-inspect", marker = "extra == 'tensor-inspect'", specifier = "==0.2.2" },
     { name = "nvidia-resiliency-ext", marker = "python_full_version != '3.13.*' or sys_platform != 'linux'" },
-    { name = "nvidia-resiliency-ext", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'", git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382" },
+    { name = "nvidia-resiliency-ext", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'", git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" },
     { name = "omegaconf", specifier = ">=2.3.0" },
     { name = "open-clip-torch", specifier = ">=3.2.0" },
     { name = "opencv-python-headless", marker = "extra == 'bagel'", specifier = ">=4.7.0.72" },
@@ -3726,16 +3847,17 @@ dev = [
     { name = "emerging-optimizers", marker = "python_full_version < '3.15'" },
     { name = "fast-hadamard-transform", marker = "python_full_version < '3.15'" },
     { name = "fastapi", marker = "python_full_version < '3.15'" },
+    { name = "flash-attn-4", extra = ["cu13"], marker = "python_full_version < '3.15'" },
     { name = "flashinfer-python", marker = "python_full_version < '3.15'" },
     { name = "hypercorn", marker = "python_full_version < '3.15'" },
+    { name = "liger-kernel", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
     { name = "megatron-energon", extra = ["av-decode"], marker = "python_full_version < '3.15'" },
-    { name = "multi-storage-client", marker = "python_full_version < '3.15'" },
+    { name = "multi-storage-client", marker = "python_full_version < '3.15' and sys_platform != 'win32'" },
     { name = "nemo-lens", marker = "python_full_version < '3.15'" },
     { name = "nvidia-cudnn-frontend", marker = "python_full_version < '3.15'" },
     { name = "nvidia-modelopt", marker = "python_full_version < '3.15'" },
-    { name = "nvidia-resiliency-ext", version = "0.7.0", source = { registry = "https://pypi.nvidia.com/" }, marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "nvidia-resiliency-ext", version = "0.7.0", source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382#ebf0352a82ca5699148ea10bec2b8eedd121e382" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
-    { name = "nvtx", marker = "python_full_version < '3.15'" },
+    { name = "nvidia-resiliency-ext", version = "0.7.1", source = { registry = "https://pypi.nvidia.com/" }, marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "nvidia-resiliency-ext", version = "0.7.1", source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c#19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "onnxscript", marker = "python_full_version < '3.15'" },
     { name = "openai", extra = ["aiohttp"], marker = "python_full_version < '3.15'" },
     { name = "opentelemetry-api", marker = "python_full_version < '3.15'" },
@@ -3749,6 +3871,24 @@ dev = [
     { name = "zstandard", marker = "python_full_version < '3.15'" },
 ]
 inference = [
+    { name = "flashinfer-jit-cache", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm100a", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm103a", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm110a", marker = "python_full_version < '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm120f", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm121a", marker = "python_full_version < '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm80", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm89", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-jit-cache-sm90a", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
+    { name = "flashinfer-python", marker = "python_full_version < '3.15'" },
+    { name = "gigatoken", marker = "python_full_version < '3.15'" },
+    { name = "hypercorn", marker = "python_full_version < '3.15'" },
+    { name = "msgpack", marker = "python_full_version < '3.15'" },
+    { name = "orjson", marker = "python_full_version < '3.15'" },
+    { name = "pyzmq", marker = "python_full_version < '3.15'" },
+    { name = "quart", version = "0.22.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
+    { name = "quart", version = "0.23.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15'" },
+    { name = "tilelang", marker = "python_full_version < '3.15'" },
     { name = "torch-memory-saver", marker = "python_full_version < '3.15'" },
 ]
 mlm = [
@@ -3771,46 +3911,67 @@ requires-dist = [
     { name = "accelerate", marker = "extra == 'training'" },
     { name = "av", marker = "extra == 'dev'" },
     { name = "causal-conv1d", marker = "extra == 'ssm'", specifier = "~=1.5" },
+    { name = "cupy-cuda13x", marker = "sys_platform == 'linux' and extra == 'nvshmem'", specifier = ">=14.2.0" },
     { name = "datasets", marker = "extra == 'dev'" },
     { name = "einops", marker = "extra == 'dev'", specifier = "~=0.8" },
-    { name = "emerging-optimizers", marker = "extra == 'dev'", git = "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git?rev=v0.3.0" },
+    { name = "emerging-optimizers", marker = "extra == 'dev'", git = "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git?rev=v0.5.0" },
     { name = "fast-hadamard-transform", marker = "extra == 'dev'", git = "https://github.com/Dao-AILab/fast-hadamard-transform.git?rev=f134af63deb2df17e1171a9ec1ea4a7d8604d5ca" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = "~=0.50" },
-    { name = "flash-linear-attention", extras = ["tilelang"], marker = "extra == 'ssm'", specifier = "==0.5.1" },
-    { name = "flashinfer-python", marker = "extra == 'dev'", specifier = ">=0.7.2,<0.8.0" },
+    { name = "flash-attn-4", extras = ["cu13"], marker = "extra == 'dev'", specifier = "==4.0.0b33" },
+    { name = "flash-linear-attention", marker = "extra == 'ssm'", specifier = "==0.5.1" },
+    { name = "flashinfer-jit-cache", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm100a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm103a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm110a", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm120f", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm121a", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm80", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm89", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm90a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-python", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6" },
+    { name = "flashinfer-python", marker = "extra == 'dev'", specifier = ">=0.7.6,<0.8.0" },
+    { name = "flashinfer-python", marker = "extra == 'inference'", specifier = ">=0.7.6,<0.8.0" },
     { name = "flask-restful", marker = "extra == 'mlm'" },
     { name = "flask-restful", marker = "extra == 'training'" },
+    { name = "gigatoken", marker = "extra == 'inference'", specifier = "==0.11.0" },
     { name = "gigatoken", marker = "extra == 'mlm'", specifier = ">=0.11.0" },
     { name = "gigatoken", marker = "extra == 'training'", specifier = ">=0.11.0" },
     { name = "hypercorn", marker = "extra == 'dev'" },
+    { name = "hypercorn", marker = "extra == 'inference'" },
+    { name = "liger-kernel", marker = "sys_platform == 'linux' and extra == 'dev'", specifier = "==0.8.5" },
     { name = "mamba-ssm", marker = "extra == 'ssm'", git = "https://github.com/state-spaces/mamba.git?rev=0048fbf2e7b2f214dcbe703ea3dec2b9647595e1" },
     { name = "megatron-energon", extras = ["av-decode"], marker = "extra == 'dev'", specifier = "~=7.0" },
-    { name = "multi-storage-client", marker = "extra == 'dev'", specifier = "~=0.50" },
+    { name = "msgpack", marker = "extra == 'inference'" },
+    { name = "multi-storage-client", marker = "sys_platform != 'win32' and extra == 'dev'", specifier = "~=1.1" },
     { name = "nemo-lens", marker = "extra == 'dev'", git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=b85578fc2b736a1804705e537001b5f45e9c715d" },
     { name = "nemo-lens", extras = ["sdk"], marker = "extra == 'otel'", git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=b85578fc2b736a1804705e537001b5f45e9c715d" },
     { name = "numpy" },
-    { name = "nvidia-cudnn-frontend", extras = ["cutedsl"], marker = "extra == 'dev'", specifier = "==1.32.0" },
-    { name = "nvidia-modelopt", extras = ["torch"], marker = "sys_platform != 'darwin' and extra == 'dev'", specifier = ">=0.47" },
-    { name = "nvidia-resiliency-ext", marker = "extra == 'dev'", specifier = "==0.7.0" },
-    { name = "nvtx", marker = "extra == 'dev'", specifier = "~=0.2" },
+    { name = "nvidia-cudnn-frontend", extras = ["cutedsl"], marker = "extra == 'dev'", specifier = "==1.33.0" },
+    { name = "nvidia-modelopt", extras = ["torch"], marker = "sys_platform != 'darwin' and extra == 'dev'", specifier = ">=0.49.0rc0" },
+    { name = "nvidia-resiliency-ext", marker = "extra == 'dev'", specifier = "==0.7.1" },
+    { name = "nvshmem4py-cu13", marker = "sys_platform == 'linux' and extra == 'nvshmem'", specifier = ">=0.4.1" },
     { name = "omegaconf", marker = "extra == 'mlm'" },
     { name = "omegaconf", marker = "extra == 'training'" },
     { name = "onnxscript", marker = "extra == 'dev'" },
     { name = "openai", extras = ["aiohttp"], marker = "extra == 'dev'" },
     { name = "opentelemetry-api", marker = "extra == 'dev'", specifier = ">=1.33.1,<2" },
     { name = "orjson", marker = "extra == 'dev'" },
+    { name = "orjson", marker = "extra == 'inference'" },
     { name = "packaging", specifier = ">=24.2" },
-    { name = "pillow", marker = "extra == 'dev'" },
+    { name = "pillow", marker = "extra == 'dev'", specifier = ">=13.0.0" },
+    { name = "pyzmq", marker = "extra == 'inference'" },
     { name = "quart", marker = "extra == 'dev'" },
+    { name = "quart", marker = "extra == 'inference'" },
     { name = "sentencepiece", marker = "extra == 'mlm'" },
     { name = "sentencepiece", marker = "extra == 'training'" },
     { name = "tensorstore", marker = "extra == 'dev'", specifier = "~=0.1,!=0.1.46,!=0.1.72" },
     { name = "tiktoken", marker = "extra == 'mlm'" },
     { name = "tiktoken", marker = "extra == 'training'" },
+    { name = "tilelang", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = ">=0.1.12" },
     { name = "torch", specifier = ">=2.6.0" },
     { name = "torch-memory-saver", marker = "extra == 'inference'", git = "https://github.com/fzyzcjy/torch_memory_saver.git?rev=9bc9a442e6d108c7b7903def199896a005143aaf" },
     { name = "tqdm", marker = "extra == 'dev'" },
-    { name = "transformer-engine", extras = ["core-cu13", "pytorch"], marker = "extra == 'te'", git = "https://github.com/NVIDIA/TransformerEngine.git?rev=44f31bbeaf99bd30a67b928000d4b980026debd2" },
+    { name = "transformer-engine", extras = ["core-cu13", "pytorch"], marker = "extra == 'te'", git = "https://github.com/NVIDIA/TransformerEngine.git?rev=d05e4b83f3da7035e0bfae2d635608be86829bed" },
     { name = "transformers", marker = "extra == 'mlm'" },
     { name = "transformers", marker = "extra == 'training'" },
     { name = "wandb", marker = "extra == 'mlm'" },
@@ -3818,14 +3979,13 @@ requires-dist = [
     { name = "wget", marker = "extra == 'dev'" },
     { name = "zstandard", marker = "extra == 'dev'" },
 ]
-provides-extras = ["training", "mlm", "dev", "inference", "otel", "lts", "te", "ssm"]
+provides-extras = ["training", "mlm", "dev", "inference", "nvshmem", "otel", "lts", "te", "ssm"]
 
 [package.metadata.requires-dev]
-batch-invariant = [{ name = "deep-gemm", git = "https://github.com/deepseek-ai/DeepGEMM.git?rev=ea2b7805b97956268bed1adf94591f428ded6cc1" }]
 build = [
     { name = "cython", specifier = ">=3.0.0" },
     { name = "hatchling" },
-    { name = "nvidia-cudnn-frontend", specifier = ">=1.29.0" },
+    { name = "nvidia-cudnn-frontend", specifier = ">=1.31.0" },
     { name = "nvidia-mathdx" },
     { name = "packaging", specifier = ">=24.2" },
     { name = "pybind11" },
@@ -3837,31 +3997,22 @@ ci = [
     { name = "python-gitlab" },
     { name = "slack-sdk" },
 ]
-docs = [
-    { name = "myst-parser" },
-    { name = "nvidia-sphinx-theme" },
-    { name = "sphinx" },
-    { name = "sphinx-autobuild" },
-    { name = "sphinx-autodoc2" },
-    { name = "sphinx-copybutton" },
-]
 linting = [
-    { name = "black", specifier = "==26.3.0" },
+    { name = "black", specifier = "==26.10.1" },
     { name = "flake8", specifier = "==7.1.0" },
     { name = "isort", specifier = "==5.13.2" },
     { name = "pylint", specifier = "==3.2.6" },
     { name = "ruff", specifier = "~=0.9.0" },
 ]
 no-pypi-wheels = [
-    { name = "deep-gemm", git = "https://github.com/deepseek-ai/DeepGEMM.git?rev=ea2b7805b97956268bed1adf94591f428ded6cc1" },
-    { name = "emerging-optimizers", git = "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git?rev=v0.3.0" },
+    { name = "emerging-optimizers", git = "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git?rev=v0.5.0" },
     { name = "flash-mla", git = "https://github.com/deepseek-ai/FlashMLA?rev=nv_dev" },
 ]
 test = [
     { name = "coverage" },
     { name = "mock" },
     { name = "nemo-run", git = "https://github.com/NVIDIA-NeMo/Run.git?rev=e3935393a290aed1822af52139b4b8ee270fed1f" },
-    { name = "nltk" },
+    { name = "nltk", specifier = ">=3.10.4" },
     { name = "pydantic" },
     { name = "pygithub" },
     { name = "pytest", specifier = "==9.1.1" },
@@ -4147,7 +4298,7 @@ wheels = [
 
 [[package]]
 name = "multi-storage-client"
-version = "0.51.0"
+version = "1.6.0"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
     { name = "filelock", marker = "python_full_version < '3.15'" },
@@ -4157,6 +4308,7 @@ dependencies = [
     { name = "opentelemetry-api", marker = "python_full_version < '3.15'" },
     { name = "prettytable", marker = "python_full_version < '3.15'" },
     { name = "psutil", marker = "python_full_version < '3.15'" },
+    { name = "pyroute2", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
     { name = "python-dateutil", marker = "python_full_version < '3.15'" },
     { name = "pyyaml", marker = "python_full_version < '3.15'" },
     { name = "tqdm", marker = "python_full_version < '3.15'" },
@@ -4165,12 +4317,15 @@ dependencies = [
     { name = "xattr", marker = "python_full_version < '3.15'" },
 ]
 wheels = [
-    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-0.51.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:a4b50338b7dbedffa65c3e99efa3503d945ce5e9ef3d8b5b57e383c59606b12f" },
-    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-0.51.0-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:c3d69d06f44744469e0dc0327ecf94ce01cf166c62857157ab6f9eb1738addad" },
-    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-0.51.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:1282ed2fe187529a75b05b14986f10ae065864ec1236f5fc6e7d92f78e371857" },
-    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-0.51.0-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:23bfecc1edef4d9721c7b7d67996c3e01a3195bf730a35cab7faa808ab0e78e2" },
-    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-0.51.0-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:2e28de6e2b9512e5bf7ad29e5b079ae1f7f254230fa63ff2e26223560a93c7b3" },
-    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-0.51.0-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:f6ee184c796b2b78c7e9d3581e115a48ad5b26fd3f229485e61bc0d70475f06e" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:a2a15568f7921533c63f02cc620074cd0e0fde573ce51a5974032e963a07454a" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:ef8507e8ac8a8ee72db8a4b06f168974a0de4d61f172a4009e23d12dfc05f932" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:367baeae9d0b6bf32a2cffa68da7ee8587333f7d6fd4f18179d76c2a78e66710" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:479ba2eb5b7b7010f8abc0d90c57f55441a08810d0def6b8b40c0b69bcbb3e2c" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:8a05ebcf7ef05aa8c92abe4157bc2265441d5852ee097b425f6c09021736c3b4" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:bcba6e78ac98af8fbb08ee05fee24e9832606880c49d7c7bbc8bec7cbfaebaae" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:466fbf5c4c4324905c06fd67be312232e323c53d97a03b9e6bbf51acb63a23f5" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:46498e8226cf0380c1fd7fa485d28d59b72dfea52ebfc89b1044bb8d81f0627b" },
+    { url = "https://pypi.nvidia.com/multi-storage-client/multi_storage_client-1.6.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:3566cca7ba0782184021844b54cc10407bee2bf0b6be192f6bd8576992fa33f0" },
 ]
 
 [[package]]
@@ -4878,7 +5033,7 @@ wheels = [
 
 [[package]]
 name = "nvidia-resiliency-ext"
-version = "0.7.0"
+version = "0.7.1"
 source = { registry = "https://pypi.nvidia.com/" }
 resolution-markers = [
     "python_full_version == '3.14.*' and sys_platform == 'linux'",
@@ -4907,22 +5062,23 @@ dependencies = [
     { name = "psutil", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "pydantic", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "pydantic-settings", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
-    { name = "pyyaml", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
+    { name = "slack-sdk", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "slowapi", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "torch", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
+    { name = "typing-extensions", marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
     { name = "uvicorn", extra = ["standard"], marker = "(python_full_version < '3.15' and sys_platform != 'linux') or (python_full_version < '3.13' and sys_platform == 'linux') or (python_full_version == '3.14.*' and sys_platform == 'linux')" },
 ]
 wheels = [
-    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.0-cp312-cp312-manylinux_2_39_aarch64.whl", hash = "sha256:8cbce0ddb2742484fcc68c1959e69b137cab95a64592b04cf3fca64e2d8f9c21" },
-    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.0-cp312-cp312-manylinux_2_39_x86_64.whl", hash = "sha256:e0c646ccae211de81a4c2b5bb5cff96a5e12af1373fb0eb818a40716eef685ad" },
-    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.0-cp314-cp314-manylinux_2_39_aarch64.whl", hash = "sha256:be32379f4647ab3e28382d99386249049fed5b1ce9166d82bb9cfc6233ccb635" },
-    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.0-cp314-cp314-manylinux_2_39_x86_64.whl", hash = "sha256:4d5d8cd8f20bb25440eef150aedfbb227cba15aa8bf7950c9f0424e079c8b78f" },
+    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.1-cp312-cp312-manylinux_2_39_aarch64.whl", hash = "sha256:e3947db503413fc02db7e5351b5e302ccd31a833f9da9be41d8b8575a7932bff" },
+    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.1-cp312-cp312-manylinux_2_39_x86_64.whl", hash = "sha256:e9711f35d552f93878edf376a2971f4ce5f44068b0c4a53d02b3b77fe61151fe" },
+    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.1-cp314-cp314-manylinux_2_39_aarch64.whl", hash = "sha256:549293440dd9c407617b89b98b2c3119a49b6b62c14b41dd74d5896b017a8e11" },
+    { url = "https://pypi.nvidia.com/nvidia-resiliency-ext/nvidia_resiliency_ext-0.7.1-cp314-cp314-manylinux_2_39_x86_64.whl", hash = "sha256:85a4b3b2a8b278bf6e2523fdd64940835082e8c1e0e524404af68bf55cf28766" },
 ]
 
 [[package]]
 name = "nvidia-resiliency-ext"
-version = "0.7.0"
-source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382#ebf0352a82ca5699148ea10bec2b8eedd121e382" }
+version = "0.7.1"
+source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c#19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" }
 resolution-markers = [
     "python_full_version == '3.13.*' and sys_platform == 'linux'",
 ]
@@ -4939,8 +5095,9 @@ dependencies = [
     { name = "psutil", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "pydantic", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "pydantic-settings", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
-    { name = "pyyaml", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
+    { name = "slack-sdk", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "slowapi", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
+    { name = "typing-extensions", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
     { name = "uvicorn", extra = ["standard"], marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
 ]
 
@@ -4955,30 +5112,6 @@ dependencies = [
 ]
 wheels = [
     { url = "https://pypi.nvidia.com/nvidia-sphinx-theme/nvidia_sphinx_theme-0.0.9.post1-py3-none-any.whl", hash = "sha256:21ca60206dff2f380d7783d64bbaf71a5b9cacae53c7d0686f089c16b5a3d45a" },
-]
-
-[[package]]
-name = "nvtx"
-version = "0.2.17"
-source = { registry = "https://pypi.nvidia.com/" }
-sdist = { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17.tar.gz", hash = "sha256:b8509031d0a92ae17a6d1038348fe2274dbfea14c7083eb8d139dd6905228633" }
-wheels = [
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:35f32fb053dbc58e575860eb918fe961be86b488d53dbd2e4e74e821cc7f91f3" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0e0cb246479351c333a55edcab10c2b452a018c8ee022d640741154c85121166" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp312-cp312-win_amd64.whl", hash = "sha256:eb1294f3b06635c1909d46b303c1a1155a103ecd53a0a74e9404b5571ca7216b" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp312-cp312-win_arm64.whl", hash = "sha256:de7ae9972d7640bae9b203e1df36c76bf890287fd7eee69ef96e8b6e109b4881" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:45d31cfffb899a08b3cfa7d032c12cd7606c21e9f3e2821d44a3386c93bf220b" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:beb076cef4ec98fde20eb3aef36932c0e9c8f0429719012712d7f4cff99a09c2" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp313-cp313-win_amd64.whl", hash = "sha256:44cd9d14de731709e72940b75904e82c0f1d8c106abf1397c9369715d899425b" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp313-cp313-win_arm64.whl", hash = "sha256:6091379c476ee7e39cfcdab19d3c8d80a3c2d384b291fc905f9b23b9a0ec4a52" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:33460c2b501a32e8b7cb29484d24af52e0e90e569cbf8e2f1e73c2f042679b05" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9fe8d1a86540dfcf8b4e35ad7fff535caa63dec40dd36dbf27672c07495824d7" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp314-cp314-win_amd64.whl", hash = "sha256:f4c7ab0ce3a021ea4a98b6ef70826d7a032bb962114544d9c35e82470ac2e078" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp314-cp314-win_arm64.whl", hash = "sha256:3faf09ab3b6d0d05a347d0d0ab4807536cd7fc553507b89cb790d4453f63fdf9" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:991e262d98366755bb4436cfd6f98c1cb4647a58f8183354581e8c507f394f37" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f7de44271ab1365424373ea0feeb0dc62155b985704fa58e55b844381d515f9b" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp314-cp314t-win_amd64.whl", hash = "sha256:3922beab481f1de78f9d172d99a5566a86a233bcffd410368d34aa644102c3a5" },
-    { url = "https://pypi.nvidia.com/nvtx/nvtx-0.2.17-cp314-cp314t-win_arm64.whl", hash = "sha256:0377e3aeed743096642189f364d2cffcad3b5e604ffaa4b199ac8015ae5b7b21" },
 ]
 
 [[package]]
@@ -6055,6 +6188,15 @@ wheels = [
 ]
 
 [[package]]
+name = "pyroute2"
+version = "0.9.7"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1b/2a/d295013eb67b5bb3a0ebff7c6ae3f635a8f55929b3f5367889ddadd7f4dd/pyroute2-0.9.7.tar.gz", hash = "sha256:a678b098478c46ec51d6bf9a03c3cd2ac0172dffa590e9e8c1eeab633d0c17c6", size = 493409, upload-time = "2026-10-23T15:27:48.964Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6c/4e/d9ce0ff4b50da558a075a647ccb39074b7943cff26e8450a35a32c6e2948/pyroute2-0.9.7-py3-none-any.whl", hash = "sha256:01a2a3afe565a6acb0a0d5d8ac86c9682b6564407e3d9589070191ae94b737e8", size = 491864, upload-time = "2026-10-23T15:27:43.335Z" },
+]
+
+[[package]]
 name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -6280,6 +6422,76 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/05/10/f42c48fa5153204f42eaa945e8d1fd7c10d6296841dcb2447bf7da1be5c4/pyyaml_ft-8.0.0-cp313-cp313t-musllinux_1_2_aarch64.whl", hash = "sha256:052561b89d5b2a8e1289f326d060e794c21fa068aa11255fe71d65baf18a632e", size = 810403, upload-time = "2025-06-10T15:32:11.051Z" },
     { url = "https://files.pythonhosted.org/packages/d5/d2/e369064aa51009eb9245399fd8ad2c562bd0bcd392a00be44b2a824ded7c/pyyaml_ft-8.0.0-cp313-cp313t-musllinux_1_2_x86_64.whl", hash = "sha256:3bb4b927929b0cb162fb1605392a321e3333e48ce616cdcfa04a839271373255", size = 835581, upload-time = "2025-06-10T15:32:12.897Z" },
     { url = "https://files.pythonhosted.org/packages/c0/28/26534bed77109632a956977f60d8519049f545abc39215d086e33a61f1f2/pyyaml_ft-8.0.0-cp313-cp313t-win_amd64.whl", hash = "sha256:de04cfe9439565e32f178106c51dd6ca61afaa2907d143835d501d84703d3793", size = 171579, upload-time = "2025-06-10T15:32:14.34Z" },
+]
+
+[[package]]
+name = "pyzmq"
+version = "27.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cffi", marker = "python_full_version < '3.15' and implementation_name == 'pypy'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e2/e1/ea46ab0d707219c098065a37d2add5b53d3b124241aa19429bcd0863e5b4/pyzmq-27.3.0.tar.gz", hash = "sha256:bbedb3d1d99babc625f1dd9d7438acefd442b36b75073fd6bc1ef7c0a4b96d56", size = 293249, upload-time = "2026-11-04T00:31:33.068Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b5/9e/6663ccc8c1af4e7db85de65921560a8058ad4ad4c40ebc49af4b1164f01a/pyzmq-27.3.0-cp312-abi3-macosx_10_15_universal2.whl", hash = "sha256:15155fd8f308d3bd47f67a8f6cc809f9db90abbf63c514c384a17622e2cf080f", size = 1232964, upload-time = "2026-11-04T00:29:09.922Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/90/4fc65d7a48077f535705ac957c29a3c07fa54a1f8d2595ca2f5f1489b21c/pyzmq-27.3.0-cp312-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ad8b828407caee77ff3ab0bdb2984ee8d48922328b226e8fda7c84a71a55dbb4", size = 770405, upload-time = "2026-11-04T00:29:11.487Z" },
+    { url = "https://files.pythonhosted.org/packages/2c/62/e4721d8b8b9de685323717489a408521067a786cabc2b73ccd91aa9b9077/pyzmq-27.3.0-cp312-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:858fe25231e0fd8612da142efde019faa5ef63fa150a821a27870e791b38c798", size = 855178, upload-time = "2026-11-04T00:29:13.042Z" },
+    { url = "https://files.pythonhosted.org/packages/39/5f/8190ff273beb195d9c9b62a36d0d87bad79019e76ff4407cabe463bc650d/pyzmq-27.3.0-cp312-abi3-manylinux_2_28_i686.whl", hash = "sha256:8b174298b57d5c2397c74fbefd656101d477357035916881970ed5f53b7b904c", size = 919158, upload-time = "2026-11-04T00:29:14.854Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/66/ab116baad852235c82be3d8d83af7098a7165c48995a03f2b6e8d50297dc/pyzmq-27.3.0-cp312-abi3-manylinux_2_38_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:cffd75359342ef88c86c287c99b16b2b100795dab467fd5398bcedd87d49bce7", size = 813613, upload-time = "2026-11-04T00:29:17.239Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/55/5075ef84055eca159435e65f8d67591bfe06c562cf310792cd50a6aeb0c9/pyzmq-27.3.0-cp312-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:220095b4c11b0542ae5c0d67411331d3819753ee9ec0468e63a4ca6fd4ccf50f", size = 1762126, upload-time = "2026-11-04T00:29:18.994Z" },
+    { url = "https://files.pythonhosted.org/packages/28/6f/e75d5e5aeda920dbcaaedcc413605379287b817578d00e47bfa89a8ea671/pyzmq-27.3.0-cp312-abi3-musllinux_1_2_i686.whl", hash = "sha256:e9e12fe784529e12177937aee8c714b7aed8913a2429ee2567400c904d4d55b5", size = 2067522, upload-time = "2026-11-04T00:29:20.762Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/b4/0d91b1e5ea8d659c1014ef39acfda279f4768fc4043120e98b764a59f1c9/pyzmq-27.3.0-cp312-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d317685b83663fbd03ca8b5c34add7463e9bed094e3e1a69d2a895130b64ffaf", size = 1893864, upload-time = "2026-11-04T00:29:22.451Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/23/ed213d9dc6e48913a1f77090d1aed85bc4b1e5567ef74a86fd8fd473f423/pyzmq-27.3.0-cp312-abi3-win32.whl", hash = "sha256:07dd778d7cf242a1e131bfad6244f64df59441dda7ea639d037d0fdb22112b6c", size = 567172, upload-time = "2026-11-04T00:29:24.09Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/6d/23a02024011a494fb52bcfb179f10a3b230cff7b6fe0d5b8a3c775ce3b82/pyzmq-27.3.0-cp312-abi3-win_amd64.whl", hash = "sha256:3ea8e8fa5c097e68fef91d70b150fda96f307758103868018fc4deeb9c214122", size = 642389, upload-time = "2026-11-04T00:29:25.739Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/1b/410fc7ec4fc114b46da17ed0df3b88606f0624fbe172e184658d361b1dc1/pyzmq-27.3.0-cp312-abi3-win_arm64.whl", hash = "sha256:2187a5ca80691a5edb30690f02d9fb714e2c32d3dfdeb652e159ff5da2dd4283", size = 570810, upload-time = "2026-11-04T00:29:27.709Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/0f/81652a1066e994000cfec501f16137fa231e921675b63ee54c8cf4e30362/pyzmq-27.3.0-cp313-cp313-android_24_arm64_v8a.whl", hash = "sha256:a418d35be0a0a2693bf1990d831a744ee2f012b8268b3e0c6cb28b06c2769d76", size = 1136520, upload-time = "2026-11-04T00:29:29.58Z" },
+    { url = "https://files.pythonhosted.org/packages/ce/0e/a2e5cb7db327ce85f3c2d11f25be55aba1639f55dad8ea77e03458ec5dbf/pyzmq-27.3.0-cp313-cp313-android_24_x86_64.whl", hash = "sha256:e9012762d869d620dad3c83fb5ff8f4900490decddd98caf6ff80847176c4be0", size = 1181427, upload-time = "2026-11-04T00:29:31.178Z" },
+    { url = "https://files.pythonhosted.org/packages/88/b8/8a80749971b1a42fc415c720a52deedd33d0ae72792544331fc76f306ded/pyzmq-27.3.0-cp314-cp314-android_24_arm64_v8a.whl", hash = "sha256:fca5c2352c499e8355b581ddecfe52538984131b7efc052a30e2d32426baf637", size = 1143753, upload-time = "2026-11-04T00:29:32.923Z" },
+    { url = "https://files.pythonhosted.org/packages/59/2d/196f50920da3137fd54b1636c36aba97b95d18d467bf097edca5f6ef5be8/pyzmq-27.3.0-cp314-cp314-android_24_x86_64.whl", hash = "sha256:91ac316f440aca4e6eaf3786f54b80f4ab433e5cc4e5e9b82eb44a27c5c987cd", size = 1182341, upload-time = "2026-11-04T00:29:35.073Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/3f/bf2a67da7cfac3c1f85c0130b8bd1fc48e96c1e66e8a50c71faea83979b3/pyzmq-27.3.0-cp314-cp314t-macosx_10_15_universal2.whl", hash = "sha256:d292cedc7250db240e9f41994cf3eefe2c7606c702ef5c56aab8d4f03870108c", size = 1271939, upload-time = "2026-11-04T00:29:36.803Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/43/2bfa60b57b3febd892d5760c811012b6850306962e3dd6a2f91b96cd5398/pyzmq-27.3.0-cp314-cp314t-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:924f870055c05926887157485efe903c8f9668d0f3f19d56df7612bcb3d662cb", size = 779903, upload-time = "2026-11-04T00:29:38.52Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/72/4f88cd0d1da0e5db9a26a899e37f8b46d925f328f9bae590f86fc995074b/pyzmq-27.3.0-cp314-cp314t-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6dac496cd8aacf185a634e5cc8930331db1627dd214a58ee4c27948ce4ae79af", size = 864708, upload-time = "2026-11-04T00:29:50.209Z" },
+    { url = "https://files.pythonhosted.org/packages/79/5e/fce842845aad4135a2e1936f3cd1a418b4f49e2d45cd7b5576d6f836d95b/pyzmq-27.3.0-cp314-cp314t-manylinux_2_28_i686.whl", hash = "sha256:665b1a3d35a4ffe6cfa626191a5439108159d51d17bd9d44f1beb1690114adfc", size = 927234, upload-time = "2026-11-04T00:29:52.003Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/28/945736083a00750e101c4259312b5303aead36ef08539a0f0ad93a1cb899/pyzmq-27.3.0-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:0fedab58520a5091ffa62547eb507bea44882ce72d49929fa9626061ae1b9a2c", size = 1771921, upload-time = "2026-11-04T00:29:53.677Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/30/2a584e845a51c0e5d6e13889fe659aa90912004fbb5bc4750491f558528c/pyzmq-27.3.0-cp314-cp314t-musllinux_1_2_i686.whl", hash = "sha256:1b9b9d11e2e775a81d0e8b5c6cb76a395ddaa7c6b6373f3b0d2c8f8146d95f4a", size = 2075396, upload-time = "2026-11-04T00:29:55.772Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/6b/93066f121c31b825c56c74dca01ea5c00847f8b44645ad990f92bd04d29c/pyzmq-27.3.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:169a522c4d166c3bc7b67ed827d3beda549a8e65c4015c9410687757fb39852f", size = 1903986, upload-time = "2026-11-04T00:29:57.741Z" },
+    { url = "https://files.pythonhosted.org/packages/85/ae/ecc7c77cd6ea18ff7b2b07a2fd0db5c31c2204ecf9a774e80bd1250dc9d9/pyzmq-27.3.0-cp314-cp314t-win32.whl", hash = "sha256:0228fe121f05a8b638ef218dde7508477a8c46200a588f71ce7143d85987cdd7", size = 597206, upload-time = "2026-11-04T00:29:59.35Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/1d/0bee73e1e8ab1c26eecba13a4725dfbe0405b53f451a91671dd515effe00/pyzmq-27.3.0-cp314-cp314t-win_amd64.whl", hash = "sha256:8a3d02fc710302a23c9a67b287bc13f2992067d398c3192b50eb0e30d44ed885", size = 685132, upload-time = "2026-11-04T00:30:01.144Z" },
+    { url = "https://files.pythonhosted.org/packages/cd/23/13a768f9a8e66a999250abd216e50e1961a1cd4a8708749f656f5c0c2aea/pyzmq-27.3.0-cp314-cp314t-win_arm64.whl", hash = "sha256:2b9f08778b608fe4f6250e2d132f41b4f99fa8d03051cf2809b1c0420def81b4", size = 595549, upload-time = "2026-11-04T00:30:02.693Z" },
+    { url = "https://files.pythonhosted.org/packages/91/ac/674d5c512c196c3ff2c37b27ce87764e9e69c7591902ef48330ff0ebfc07/pyzmq-27.3.0-cp315-cp315-android_24_arm64_v8a.whl", hash = "sha256:81fcd4e798f384a158b1790171a63541e66ccdee5a139a4dd0848a6e88dc7b9e", size = 1143291, upload-time = "2026-11-04T00:30:04.411Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/eb/6bf15cb88fb5d9f8fe6ee6b57185c110f862b6bc1ad02772767571bd3c5c/pyzmq-27.3.0-cp315-cp315-android_24_x86_64.whl", hash = "sha256:e9b87a6f40b62c7cd47691fc2ba4fdc28bef58f5fccf48eaf39940d183d2a16c", size = 1181899, upload-time = "2026-11-04T00:30:05.993Z" },
+    { url = "https://files.pythonhosted.org/packages/2c/bc/e00cf032d751a709e12d71c3e2e265957bfb0097d8d071fae4f6a45e2d4c/pyzmq-27.3.0-cp315-cp315t-macosx_10_15_universal2.whl", hash = "sha256:23ddfe5d4d0c6ea529614c8999065d609a113f343c7e60dda9746d7dcb00d766", size = 1270101, upload-time = "2026-11-04T00:30:07.977Z" },
+    { url = "https://files.pythonhosted.org/packages/20/aa/87ebb4664bb27fa53382d45f21f9f49d6194c0eb6737d7c2c5d5e921f1ee/pyzmq-27.3.0-cp315-cp315t-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b437cf437fe737e17082625f470258f12e4bf5d56edfb88cb21d3aa4089fcef9", size = 779378, upload-time = "2026-11-04T00:30:10.504Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/85/e998ff27a29aca9b0f8529e32b0913420e75f8f990a54ad9434faa3d4c5e/pyzmq-27.3.0-cp315-cp315t-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bc2cc98f37a14a3c9baccc18173a9fca9c6d18ffb233bca7079e58b2e47ee7f8", size = 864317, upload-time = "2026-11-04T00:30:12.259Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/7a/6535a0b2fbde9554291caeb3c41b6452207ed7afeb910af830f48e6731f5/pyzmq-27.3.0-cp315-cp315t-manylinux_2_28_i686.whl", hash = "sha256:1a1e092726596141e8ad2cc7f542fd366ddd692b8a9e254d2972ac47b399b982", size = 926240, upload-time = "2026-11-04T00:30:13.862Z" },
+    { url = "https://files.pythonhosted.org/packages/51/6f/0c3b1b621f17ebd3eaa2c974b11507dc88cef529ebdc72b42935d00e4a90/pyzmq-27.3.0-cp315-cp315t-musllinux_1_2_aarch64.whl", hash = "sha256:0c9c332883373eb85b72f4d912a9a4402ba7702709fa783d3c76ff2bd703a491", size = 1771499, upload-time = "2026-11-04T00:30:15.471Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/a5/b753eb9acc131fbb4da67c4c68037965f12f8782d1fd5e461e803e0a1dc1/pyzmq-27.3.0-cp315-cp315t-musllinux_1_2_i686.whl", hash = "sha256:1f724caa222b1ae3c48f7d25147c816c8bde56fb109c164a650f0502b9005ab6", size = 2074632, upload-time = "2026-11-04T00:30:17.149Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/ad/8bce8d0ff0f0cc0958bdfeebbde9ee319cbd025c949607ab2864df657ce6/pyzmq-27.3.0-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:129ca693e543940527e105144dcacdf9e0ec01d41421098e08893de8227aca58", size = 1903559, upload-time = "2026-11-04T00:30:19.142Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/25/e5b3e6a066b59840cdc0ea6de8244b1a50b5f237edc7b7adc0e085973708/pyzmq-27.3.0-cp315-cp315t-win32.whl", hash = "sha256:39b9ff1fbab854ccbc53da0e79cb6b78b61b470fb7c191b89aa034825ea9a883", size = 596443, upload-time = "2026-11-04T00:30:20.811Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/c8/20ecc504500aeaab0440a4c8487a3c1cd32f4ac38f3e92482f1671fcaeca/pyzmq-27.3.0-cp315-cp315t-win_amd64.whl", hash = "sha256:3b850eaa955ae7edb926fe266600e57da818255d1f6ee9c3d8049967aa4a22cc", size = 684767, upload-time = "2026-11-04T00:30:22.784Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/5d/33c528d9b7ee074d0807e3af1a23a3e50bfdbe28cbc178e99f0466c13648/pyzmq-27.3.0-cp315-cp315t-win_arm64.whl", hash = "sha256:f0b9d192b285a9d38e390e762011f2672432742a301859b6c8cb4fab5f10f687", size = 594143, upload-time = "2026-11-04T00:30:24.33Z" },
+    { url = "https://files.pythonhosted.org/packages/53/53/6ea90b8bb4c77bcc4babd15ef6a63ed243cfd47920cb270da5f29438d11f/pyzmq-27.3.0-pp312-pypy312_pp80-macosx_10_15_x86_64.whl", hash = "sha256:cff2031014f79b213818b6773253cbf330119c93de33ee1a635596f407da5c35", size = 689536, upload-time = "2026-11-04T00:31:12.423Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/9e/699898cdd86e4cd4bc20547b9f1bce24c58900f51e6a9d5fad03c2890407/pyzmq-27.3.0-pp312-pypy312_pp80-macosx_11_0_arm64.whl", hash = "sha256:18da98ce26045ef503b42a3f98fc2a2af0cdb2af87dc0594852fa5cea3795427", size = 632027, upload-time = "2026-11-04T00:31:14.338Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/59/5d6ccce5456cafbdf84c98141d3ddf6c073716eb7b958254349e047fad84/pyzmq-27.3.0-pp312-pypy312_pp80-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:13c7336a4112d3e09c5d78d17e17af1cd01da858ec1c5e3755b2d06339aa7d4f", size = 684300, upload-time = "2026-11-04T00:31:15.891Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/37/c4cf124d820495c5549b3f606b1292949c9e2053467309a7e1baaf0c3784/pyzmq-27.3.0-pp312-pypy312_pp80-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:51e1358fabf41920d69cab170495b6e263680797ac5b80ace1b5cf1eb2d89642", size = 761485, upload-time = "2026-11-04T00:31:17.817Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/cf/caa0bd5f7a1b139b9240faf3b34586867656f682774364101572e8e84f80/pyzmq-27.3.0-pp312-pypy312_pp80-manylinux_2_28_i686.whl", hash = "sha256:cdb5efd4c23465573e928fb8429e40996ac0e1a4809365efe19e2753112b6ee1", size = 821382, upload-time = "2026-11-04T00:31:19.451Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/34/81fa1d9701024eb4f48949ba5f93da3a063ab997e0e0c9787ff37f11ecda/pyzmq-27.3.0-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:1b7ab96158dd50d7e6e430e6e4f744aaccee1df2e9d167ace9e7d2f3e3051712", size = 564187, upload-time = "2026-11-04T00:31:21.486Z" },
+]
+
+[[package]]
+name = "quack-kernels"
+version = "0.6.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "apache-tvm-ffi", marker = "python_full_version < '3.15'" },
+    { name = "einops", marker = "python_full_version < '3.15'" },
+    { name = "nvidia-cutlass-dsl", extra = ["cu13"], marker = "python_full_version < '3.15' and sys_platform == 'never'" },
+    { name = "torch", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
+    { name = "torch-c-dlpack-ext", marker = "python_full_version < '3.15'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/5f/18/6c2a20d00dff254f154fb3b951f4e5a0377a60122c17385e5f08d5f5b5e1/quack_kernels-0.6.5.tar.gz", hash = "sha256:dd9405a4a6fa35fc3a5a18fe35b46a14b0bf7e3ad9fe2451903e355047ac471d", size = 846876, upload-time = "2026-09-11T05:08:20.621Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/73/d8/f5e56c38b286308d115a171e3c5c44f24e9d03980c3cfd22588df40261fa/quack_kernels-0.6.5-py3-none-any.whl", hash = "sha256:df1ddd31366c82eb9692fe087c671209189dcbde53c909c81a865d4ee66b158d", size = 729615, upload-time = "2026-09-11T05:08:19.306Z" },
 ]
 
 [[package]]
@@ -7070,6 +7282,15 @@ wheels = [
 ]
 
 [[package]]
+name = "slack-sdk"
+version = "3.49.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d5/5e/10284ed3cf6a62cbae058c827be2ea20b88fb65e2d4b34adcdb4f364b19d/slack_sdk-3.49.0.tar.gz", hash = "sha256:e31fc8ad75faf7e6a06e6774d8f3c86b17e0f193cc3c5d0cca3ec7140555c05b", size = 283311, upload-time = "2026-12-04T00:50:05.886Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/52/10/d7cbf54180d1c0f56f3a9bdb342a17908e6c8d70342ff394b8b8dbc761bd/slack_sdk-3.49.0-py3-none-any.whl", hash = "sha256:1f3f8fc94c1206779c7b7639c5c7f5396dc09d1b004c090870e654f4bfc7fff8", size = 342574, upload-time = "2026-12-04T00:50:04.014Z" },
+]
+
+[[package]]
 name = "slowapi"
 version = "0.1.10"
 source = { registry = "https://pypi.org/simple" }
@@ -7707,7 +7928,7 @@ name = "torch-c-dlpack-ext"
 version = "0.1.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "torch", marker = "python_full_version < '3.14' and sys_platform == 'never'" },
+    { name = "torch", marker = "python_full_version < '3.15' and sys_platform == 'never'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/37/de/921b6491efce5c389a5ef9bbed3d2d6660005840dae488124173180859ab/torch_c_dlpack_ext-0.1.5.tar.gz", hash = "sha256:d06f0357d575d22a168cc77acb9020fc4bae30968ceb6718a055dcbe92bacabe", size = 12913, upload-time = "2026-01-12T11:25:08.484Z" }
 wheels = [
@@ -7775,8 +7996,8 @@ wheels = [
 
 [[package]]
 name = "transformer-engine"
-version = "2.20.2+44f31bbe"
-source = { git = "https://github.com/NVIDIA/TransformerEngine.git?rev=44f31bbeaf99bd30a67b928000d4b980026debd2#44f31bbeaf99bd30a67b928000d4b980026debd2" }
+version = "2.22.0+d05e4b83"
+source = { git = "https://github.com/NVIDIA/TransformerEngine.git?rev=d05e4b83f3da7035e0bfae2d635608be86829bed#d05e4b83f3da7035e0bfae2d635608be86829bed" }
 dependencies = [
     { name = "einops", marker = "python_full_version < '3.15'" },
     { name = "importlib-metadata", marker = "python_full_version < '3.15'" },
