@@ -87,9 +87,10 @@ class RemoteVllmRollout:
         self.step = 0
         self.posted: list[str] = []
         start = time.perf_counter()
-        plan = policy.connect_rollout(
-            address, port, RolloutLayout(world_size), execution_batch_bytes=execution_batch_bytes
-        )
+        ticket = policy.prepare_rollout(RolloutLayout(world_size), execution_batch_bytes=execution_batch_bytes)
+        if self.store is not None:
+            self.store.set("refit/ticket", ticket)
+        plan = policy.connect_rollout()
         print_rank_0(
             f"[remote] {world_size} rollout ranks connected in {time.perf_counter() - start:.1f} s: "
             f"{len(plan.specs)} tensors in {plan.num_batches} batches"
@@ -236,7 +237,8 @@ def serve() -> None:
 
     trainer_addr, trainer_port = args.address, args.port
     trainer_store = _open_store(trainer_addr, trainer_port, args.store_timeout, is_master=False)
-    receiver = RefitReceiver(trainer_addr, trainer_port, args.rank, RolloutLayout(args.rollout_world))
+    ticket = trainer_store.get("refit/ticket")
+    receiver = RefitReceiver(ticket, args.rank, RolloutLayout(args.rollout_world))
     logger.info(f"[rollout {args.rank}] connected")
 
     step = 0

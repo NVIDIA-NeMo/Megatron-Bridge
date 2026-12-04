@@ -122,6 +122,7 @@ _RESERVED_METHODS = frozenset(
         "load_state",
         "wait_for_save",
         "export",
+        "prepare_rollout",
         "connect_rollout",
         "refit",
         "cuda",
@@ -1088,54 +1089,65 @@ class TrainingEngine:
             )
         self._finish_param_gather()
 
-    def connect_rollout(
+    def prepare_rollout(
         self,
-        address: str,
-        port: int,
         layout: RolloutLayout,
         *,
         execution_batch_bytes: int = 1 << 30,
-        timeout_s: float = 1800,
-    ) -> RefitPlan:
-        """Connect to rollout ranks on other GPUs for ``refit``; see ``megatron.bridge.engine.refit``.
+    ) -> bytes:
+        """Plan a rollout refit channel and return the transport-agnostic handshake ticket.
 
-        Collective over the trainer ranks, then waits for the ``layout.world_size`` rollout ranks to build
-        their ``RefitReceiver``. Rank 0 hosts the rendezvous store at ``address:port``. Linear weights whose
+        Collective over the trainer ranks only (does not wait for the rollout). Linear weights whose
         local shard is a canonical HF view go shard-to-shard; the rest go through this engine's export
         (once here, to learn their names and shapes). A LoRA engine sends everything through the export,
-        merged. Connecting ends with one warm-up refit, which the rollout drains in its constructor.
+        merged. Deliver the returned ``bytes`` ticket to every rollout rank over your control plane
+        (Ray RPC, HTTP, TCPStore, shared file, etc.), then call ``connect_rollout()`` on every trainer
+        rank concurrently with ``RefitReceiver(ticket, rank, layout)`` on every rollout rank.
 
         Args:
-            address: Host of rank 0, reachable from every rollout rank.
-            port: Free port on that host for the rendezvous store.
             layout: How the rollout ranks hold the weights; the rollout passes the same value.
             execution_batch_bytes: Bytes per submission batch; the receiver stages at most this much at once.
-            timeout_s: Rendezvous timeout.
 
         Returns:
-            The plan, also handed to the rollout.
+            Plain JSON bytes packing the ``RefitPlan`` and NCCL ``UniqueId`` (identical on every rank).
         """
         self._require_open()
-        self._require_resident("connect_rollout")
+        self._require_resident("prepare_rollout")
         if self._output_head == "value":
             raise NotImplementedError("refit of a value-head engine is not supported (no HF layout).")
         if self._refit_sender is not None:
-            raise RuntimeError("connect_rollout was already called on this engine.")
+            raise RuntimeError("prepare_rollout was already called on this engine.")
         if self._export_state is None:
             self._export_state = make_export_state(self._recipe)
-        self._prepare_weights_for_read("connect_rollout")
+        self._prepare_weights_for_read("prepare_rollout")
         self._refit_sender = RefitSender(
             self._model,
             self._export_state,
             self._runtime.pg_collection,
-            address=address,
-            port=port,
             layout=layout,
             execution_batch_bytes=execution_batch_bytes,
             merged_adapters=self._peft is not None,
-            timeout_s=timeout_s,
         )
-        return self._refit_sender.plan
+        return self._refit_sender.ticket
+
+    def connect_rollout(self, *, timeout_s: float = 1800) -> RefitPlan:
+        """Establish the NCCL M2N communicator prepared by ``prepare_rollout`` and run the warm-up refit.
+
+        Collective over the trainer ranks and the ``layout.world_size`` rollout ranks (each constructing
+        ``RefitReceiver(ticket, rank, layout)`` with the ticket returned by ``prepare_rollout``).
+
+        Args:
+            timeout_s: Timeout for the warm-up refit.
+
+        Returns:
+            The plan, also decoded by the rollout.
+        """
+        self._require_open()
+        self._require_resident("connect_rollout")
+        if self._refit_sender is None:
+            raise RuntimeError("connect_rollout needs prepare_rollout first.")
+        self._prepare_weights_for_read("connect_rollout")
+        return self._refit_sender.connect(timeout_s=timeout_s)
 
     def refit(self, *, timeout_s: float | None = None) -> RefitHandle:
         """Send the current weights to the connected rollout; returns once the transfer is enqueued.
@@ -1148,7 +1160,7 @@ class TrainingEngine:
         """
         self._require_open()
         self._require_resident("refit")
-        if self._refit_sender is None:
+        if self._refit_sender is None or not self._refit_sender.connected:
             raise RuntimeError("refit needs connect_rollout first.")
         self._wait_pending_refit()
         self._prepare_weights_for_read("refit")

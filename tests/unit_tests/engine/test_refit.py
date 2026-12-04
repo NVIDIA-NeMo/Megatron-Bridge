@@ -19,6 +19,8 @@ from megatron.bridge.engine.refit import (
     RefitPlan,
     RolloutLayout,
     _build_m2n_plan,
+    _decode_ticket,
+    _encode_ticket,
 )
 
 
@@ -74,18 +76,31 @@ def test_plan_merges_shards_into_2d_and_1d_m2n_specs():
     assert [spec.resolved_name for spec in plan.specs] == [
         *(f"experts.{e}.down_proj.weight" for e in range(4)),
         "mlp.gate_proj.weight",
+        "mlp.gate_proj.weight",
         "embed.weight",
     ]
     # Reshard and collective specs never share a batch.
-    assert [len(batch) for batch in plan.batches] == [5, 1]
+    assert [len(batch) for batch in plan.batches] == [6, 1]
     assert plan.num_batches == 2
-    # The rollout rebuilds the plan from JSON; it must issue identical TensorReshardSpecs.
+    # The rollout rebuilds the plan and NCCL UniqueId from plain JSON ticket bytes.
     assert RefitPlan.decode(plan.encode()) == plan
+    fake_id = bytes(range(128))
+    assert _decode_ticket(_encode_ticket(plan, fake_id)) == (plan, fake_id)
 
-    # Rollout ranks are 4..7: TP2 collapses replicated destination TP rows into one 2-D (Replicate, Shard) mesh.
-    (dense,) = _specs(plan, "mlp.gate_proj.weight")
-    assert dense.global_shape == (16, 16) and dense.src_ranks == (0, 1) and dense.src_shard_dim == 0
-    assert dense.effective_dst_mesh == ((4, 5), (6, 7)) and dense.dst_shard_dim == 0 and not dense.wire_flat
+    # Two TP2 source replicas feeding two TP2 rollout rows preserve source balancing as disjoint 1-D specs.
+    dense_specs = _specs(plan, "mlp.gate_proj.weight")
+    assert [(s.src_ranks, s.effective_dst_mesh, s.src_shard_dim, s.dst_shard_dim) for s in dense_specs] == [
+        ((0, 1), ((4, 5),), 0, 0),
+        ((2, 3), ((6, 7),), 0, 0),
+    ]
+    assert all(s.global_shape == (16, 16) and not s.wire_flat for s in dense_specs)
+
+    # Three TP2 rollout rows from two TP2 source replicas collapse only the rows sharing a source replica.
+    plan_3rows = _plan(RolloutLayout(world_size=6, tensor_parallel_size=2, expert_parallel_size=2))
+    assert [(s.src_ranks, s.effective_dst_mesh) for s in _specs(plan_3rows, "mlp.gate_proj.weight")] == [
+        ((0, 1), ((4, 5), (8, 9))),
+        ((2, 3), ((6, 7),)),
+    ]
 
     # EP4 places expert e whole on rollout rank 4 + e.
     (expert3,) = _specs(plan, "experts.3.down_proj.weight")

@@ -214,9 +214,12 @@ def run_trainer(args: argparse.Namespace) -> None:
     failures = []
 
     start = time.perf_counter()
-    plan = engine.connect_rollout(
-        args.address, args.port, RolloutLayout(args.rollout_world), execution_batch_bytes=args.execution_batch_mb << 20
+    ticket = engine.prepare_rollout(
+        RolloutLayout(args.rollout_world), execution_batch_bytes=args.execution_batch_mb << 20
     )
+    if rank0:
+        rollout.store.set("refit/ticket", ticket)
+    plan = engine.connect_rollout()
     routes = {True: [0, 0], False: [0, 0]}
     for spec in plan.specs:
         is_reshard = not spec.wire_flat
@@ -340,7 +343,8 @@ def run_rollout(args: argparse.Namespace) -> None:
     )
     runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
     store = _open_store(args.address, args.port, 4 * 3600.0, is_master=False)
-    receiver = RefitReceiver(args.address, args.port, args.rank, RolloutLayout(args.rollout_world))
+    ticket = store.get("refit/ticket")
+    receiver = RefitReceiver(ticket, args.rank, RolloutLayout(args.rollout_world))
 
     step = 0
     while (command := _get(store, f"command/{step}")) is not None:

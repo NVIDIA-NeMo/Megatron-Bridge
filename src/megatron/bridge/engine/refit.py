@@ -31,6 +31,7 @@ connecting) at top level, so a rollout process without Megatron can load this fi
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import logging
@@ -40,7 +41,6 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import timedelta
 from math import prod
 from typing import Any
 
@@ -120,8 +120,8 @@ class RefitPlan:
         """All specs in issue order across batches."""
         return tuple(spec for batch in self.batches for spec in batch)
 
-    def encode(self) -> bytes:
-        """Serialize to plain JSON so rollout processes do not need Megatron classes to decode."""
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a plain JSON-serializable dict."""
         encoded_batches = [
             [
                 [
@@ -143,19 +143,16 @@ class RefitPlan:
             ]
             for batch in self.batches
         ]
-        return json.dumps(
-            {
-                "src_world": self.src_world_size,
-                "dst_world": self.dst_world_size,
-                "metadata": self.metadata,
-                "batches": encoded_batches,
-            }
-        ).encode()
+        return {
+            "src_world": self.src_world_size,
+            "dst_world": self.dst_world_size,
+            "metadata": self.metadata,
+            "batches": encoded_batches,
+        }
 
     @classmethod
-    def decode(cls, data: bytes) -> RefitPlan:
-        """Inverse of ``encode``."""
-        raw = json.loads(data)
+    def from_dict(cls, raw: dict[str, Any]) -> RefitPlan:
+        """Inverse of ``to_dict``."""
         batches = tuple(
             tuple(
                 RefitSpec(
@@ -197,6 +194,31 @@ class RefitPlan:
             batches=batches,
             metadata=raw.get("metadata", {}),
         )
+
+    def encode(self) -> bytes:
+        """Serialize to plain JSON so rollout processes do not need Megatron classes to decode."""
+        return json.dumps(self.to_dict()).encode()
+
+    @classmethod
+    def decode(cls, data: bytes) -> RefitPlan:
+        """Inverse of ``encode``."""
+        return cls.from_dict(json.loads(data))
+
+
+def _encode_ticket(plan: RefitPlan, nccl_id: bytes) -> bytes:
+    """Pack a ``RefitPlan`` and 128-byte NCCL ``UniqueId`` into a transport-agnostic JSON ticket."""
+    return json.dumps(
+        {
+            "nccl_id": base64.b64encode(nccl_id).decode("ascii"),
+            "plan": plan.to_dict(),
+        }
+    ).encode()
+
+
+def _decode_ticket(ticket: bytes) -> tuple[RefitPlan, bytes]:
+    """Inverse of ``_encode_ticket``."""
+    raw = json.loads(ticket)
+    return RefitPlan.from_dict(raw["plan"]), base64.b64decode(raw["nccl_id"])
 
 
 class _Watchdog:
@@ -264,47 +286,27 @@ class _CompiledSide:
 class _Channel:
     """Single-communicator NCCL M2N channel executing a batched ``RefitPlan`` on a side stream."""
 
-    def __init__(self, plan: RefitPlan, rank: int, comm: Any, store: Any) -> None:
+    def __init__(self, plan: RefitPlan, rank: int, comm: Any) -> None:
         from nccl import m2n
 
         self.plan = plan
         self.rank = rank
         self.comm = comm
-        self.store = store  # master rank must keep the TCPStore alive across rendezvous
         self.handle = m2n.init()
         self.aborted = False
         self.stream = torch.cuda.Stream()
         self.batches = [[self._compile(spec) for spec in batch] for batch in plan.batches]
 
     @classmethod
-    def connect(
-        cls,
-        address: str,
-        port: int,
-        rank: int,
-        *,
-        plan: RefitPlan | None,
-        timeout_s: float,
-    ) -> _Channel:
-        """Rendezvous through trainer rank 0's TCPStore and build the M+N NCCL communicator."""
+    def connect(cls, plan: RefitPlan, nccl_id: bytes, rank: int, *, is_source: bool) -> _Channel:
+        """Build the M+N NCCL communicator from a shared ``RefitPlan`` and ``UniqueId``."""
         from nccl.core.communicator import Communicator
-        from nccl.core.utils import UniqueId, get_unique_id
+        from nccl.core.utils import UniqueId
 
-        is_master = plan is not None and rank == 0
-        store = torch.distributed.TCPStore(
-            address, port, is_master=is_master, timeout=timedelta(seconds=timeout_s), wait_for_workers=False
-        )
-        if is_master:
-            store.set("refit/plan", plan.encode())
-            store.set("refit/nccl_id", get_unique_id().as_bytes)
-        if plan is None:
-            plan = RefitPlan.decode(store.get("refit/plan"))
-            rank += plan.src_world_size
-
-        unique_id = UniqueId.from_bytes(store.get("refit/nccl_id"))
+        comm_rank = rank if is_source else plan.src_world_size + rank
         world_size = plan.src_world_size + plan.dst_world_size
-        comm = Communicator.init(nranks=world_size, rank=rank, unique_id=unique_id)
-        return cls(plan, rank, comm, store)
+        comm = Communicator.init(nranks=world_size, rank=comm_rank, unique_id=UniqueId.from_bytes(nccl_id))
+        return cls(plan, comm_rank, comm)
 
     def _compile(self, spec: RefitSpec) -> tuple[RefitSpec, _CompiledSide, _CompiledSide]:
         from nccl import m2n
@@ -673,7 +675,7 @@ def _build_m2n_plan(
 
 
 class RefitSender:
-    """The trainer's end of the refit channel; built by ``TrainingEngine.connect_rollout`` on every rank."""
+    """The trainer's end of the refit channel; prepared by ``TrainingEngine.prepare_rollout`` on every rank."""
 
     def __init__(
         self,
@@ -681,12 +683,9 @@ class RefitSender:
         export_state: Any,
         pg_collection: Any,
         *,
-        address: str,
-        port: int,
         layout: RolloutLayout,
         execution_batch_bytes: int,
         merged_adapters: bool,
-        timeout_s: float,
     ) -> None:
         import nccl.core as nccl_core
         from megatron.core.resharding import validate_nccl_version
@@ -717,13 +716,39 @@ class RefitSender:
             execution_batch_bytes=execution_batch_bytes,
             my_rank=rank,
         )
-        self._channel = _Channel.connect(address, port, rank, plan=plan, timeout_s=timeout_s)
-        self.send(timeout_s).synchronize()  # warm-up: registers NCCL M2N windows before real refits
+
+        nccl_id = [nccl_core.get_unique_id().as_bytes if rank == 0 else None]
+        torch.distributed.broadcast_object_list(nccl_id, src=0)
+        assert nccl_id[0] is not None
+
+        self._rank = rank
+        self._plan = plan
+        self._nccl_id: bytes = nccl_id[0]
+        self._ticket = _encode_ticket(plan, self._nccl_id)
+        self._channel: _Channel | None = None
+
+    @property
+    def ticket(self) -> bytes:
+        """Transport-agnostic JSON handshake bytes to pass to every ``RefitReceiver``."""
+        return self._ticket
 
     @property
     def plan(self) -> RefitPlan:
         """The plan both sides issue."""
-        return self._channel.plan
+        return self._plan
+
+    @property
+    def connected(self) -> bool:
+        """Whether ``connect()`` has established the NCCL communicator."""
+        return self._channel is not None
+
+    def connect(self, *, timeout_s: float = 1800) -> RefitPlan:
+        """Build the M+N NCCL communicator and run the warm-up refit; collective with the rollout."""
+        if self._channel is not None:
+            raise RuntimeError("connect_rollout was already called on this engine.")
+        self._channel = _Channel.connect(self._plan, self._nccl_id, self._rank, is_source=True)
+        self.send(timeout_s).synchronize()  # warm-up: registers NCCL M2N windows before real refits
+        return self._plan
 
     def _export(self) -> Iterator[tuple[str, torch.Tensor]]:
         if not self._collective_tasks:  # an empty task list would mean "all tasks" to Bridge
@@ -741,12 +766,15 @@ class RefitSender:
 
     def send(self, timeout_s: float | None = None) -> RefitHandle:
         """Enqueue one refit of the current weights; collective over the trainer and the rollout."""
+        if self._channel is None:
+            raise RuntimeError("refit needs connect_rollout first.")
         channel = self._channel
         with channel.guarded(timeout_s) as watchdog:
             self._issue()
         return channel.fence(watchdog)
 
     def _issue(self) -> None:
+        assert self._channel is not None
         channel, current = self._channel, torch.cuda.current_stream()
         exported = self._export()
         for batch, compiled in enumerate(channel.batches):
@@ -775,8 +803,10 @@ class RefitSender:
             raise RuntimeError("Export produced more tensors than the plan holds.")
 
     def close(self) -> None:
-        """Destroy the communicator."""
-        self._channel.close()
+        """Destroy the communicator if connected."""
+        if self._channel is not None:
+            self._channel.close()
+            self._channel = None
 
 
 # ---- rollout side ------------------------------------------------------------------------------------
@@ -787,15 +817,14 @@ Destination = Callable[[RefitSpec, tuple[int, ...]], "torch.Tensor | None"]
 class RefitReceiver:
     """One rollout rank's end of the refit channel; construct it on every rollout rank."""
 
-    def __init__(
-        self, trainer_addr: str, trainer_port: int, rank: int, layout: RolloutLayout, *, timeout_s: float = 1800
-    ) -> None:
-        self._channel = _Channel.connect(trainer_addr, trainer_port, rank, plan=None, timeout_s=timeout_s)
+    def __init__(self, ticket: bytes, rank: int, layout: RolloutLayout, *, timeout_s: float = 1800) -> None:
+        plan, nccl_id = _decode_ticket(ticket)
         expected_layout = asdict(layout)
-        actual_layout = self.plan.metadata.get("layout")
+        actual_layout = plan.metadata.get("layout")
         if actual_layout != expected_layout:
-            self.close()
             raise ValueError(f"The trainer planned for {actual_layout}; this rollout is {expected_layout}.")
+
+        self._channel = _Channel.connect(plan, nccl_id, rank, is_source=False)
 
         # Warm-up registers NCCL M2N windows (uninterruptible cuMemMap) and pre-warms the allocator.
         warm_up = list(self.receive(timeout_s=timeout_s))
