@@ -1062,18 +1062,7 @@ class TrainingEngine:
             raise ValueError("base_model_name_or_path only applies to export(adapter_only=True, path=...).")
         if self._export_state is None:
             self._export_state = make_export_state(self._recipe)
-        if (
-            self._window.is_open
-            and getattr(self._recipe.ddp, "reuse_grad_buf_for_mxfp8_param_ag", False)
-            and getattr(self._recipe.ddp, "overlap_param_gather", False)
-        ):
-            # TODO(mxfp8): finishing the gathers zeroes the buffer they share with the window's gradients.
-            raise NotImplementedError(
-                "export during an open accumulation window is not supported with "
-                "reuse_grad_buf_for_mxfp8_param_ag=True and overlap_param_gather=True: call optim_step or "
-                "zero_grad first."
-            )
-        self._finish_param_gather()
+        self._prepare_weights_for_read("export")
         if adapter_only:
             return export_hf_adapter(
                 self._export_state,
@@ -1084,6 +1073,20 @@ class TrainingEngine:
                 base_model_name_or_path=base_model_name_or_path,
             )
         return export_hf_weights(self._export_state, self._model, path=path, streaming=streaming)
+
+    def _prepare_weights_for_read(self, caller: str) -> None:
+        if (
+            self._window.is_open
+            and getattr(self._recipe.ddp, "reuse_grad_buf_for_mxfp8_param_ag", False)
+            and getattr(self._recipe.ddp, "overlap_param_gather", False)
+        ):
+            # TODO(mxfp8): finishing the gathers zeroes the buffer they share with the window's gradients.
+            raise NotImplementedError(
+                f"{caller} during an open accumulation window is not supported with "
+                "reuse_grad_buf_for_mxfp8_param_ag=True and overlap_param_gather=True: call optim_step or "
+                "zero_grad first."
+            )
+        self._finish_param_gather()
 
     def connect_rollout(
         self,
@@ -1120,6 +1123,7 @@ class TrainingEngine:
             raise RuntimeError("connect_rollout was already called on this engine.")
         if self._export_state is None:
             self._export_state = make_export_state(self._recipe)
+        self._prepare_weights_for_read("connect_rollout")
         self._refit_sender = RefitSender(
             self._model,
             self._export_state,
@@ -1147,6 +1151,7 @@ class TrainingEngine:
         if self._refit_sender is None:
             raise RuntimeError("refit needs connect_rollout first.")
         self._wait_pending_refit()
+        self._prepare_weights_for_read("refit")
         self._pending_refit = self._refit_sender.send(timeout_s)
         return self._pending_refit
 
