@@ -1053,7 +1053,14 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
     def _local_glu_interleave_size(self, module: nn.Module | None, *, param_name: str | None = None) -> int | None:
         """Resolve the opt-in layout from the owner, when config is available."""
         name = self.megatron_param if param_name is None else param_name
-        if module is None or classify_glu_fc1(name) is None:
+        if module is None:
+            return None
+        # Core records the actual layout on the built FC1, including dense fused layers.
+        if "linear_fc1" in name.split("."):
+            size = getattr(module, "_glu_interleave_size", None)
+            if isinstance(size, int) and not isinstance(size, bool):
+                return size
+        if classify_glu_fc1(name) is None:
             return None
         config = getattr(module, "config", None)
         if config is None and isinstance(module, nn.Module):
