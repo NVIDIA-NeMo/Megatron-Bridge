@@ -33,13 +33,20 @@ This module provides three bridges:
 """
 
 import logging
+import os
+from collections.abc import Iterable
 from typing import Any
 
 import torch
 from transformers import PretrainedConfig
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.model_bridge import (
+    HFSourcedWeightTuple,
+    HFWeightTuple,
+    MegatronModelBridge,
+    WeightConversionTask,
+)
 from megatron.bridge.models.conversion.param_mapping import (
     AutoMapping,
     ConcatenatedQKVMapping,
@@ -47,6 +54,7 @@ from megatron.bridge.models.conversion.param_mapping import (
 )
 from megatron.bridge.models.conversion.transformers_compat import full_attention_interval_from_hf
 from megatron.bridge.models.conversion.utils import moe_experts_stored_packed
+from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.hf_pretrained.token_classification import PreTrainedTokenClassification
 from megatron.bridge.models.qwen.modeling_qwen35.hybrid import qwen35_hf_layer_config, qwen35_hybrid_mappings
 from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
@@ -212,6 +220,9 @@ class Qwen35VLMoEBridge(MegatronModelBridge):
     checkpoint config. For example, Qwen3.5-397B-A17B has 60 language layers,
     while Qwen3.6-35B-A3B has 40.
 
+    ``QWEN35_CONVERSION_MODE`` dispatch (text / auto / vl): ``text`` converts the
+    language model only, as a text Hybrid model with no vision tower.
+
     Example:
         >>> from megatron.bridge import AutoBridge
         >>> bridge = AutoBridge.from_hf_pretrained("Qwen/Qwen3.5-397B-A17B")
@@ -222,6 +233,15 @@ class Qwen35VLMoEBridge(MegatronModelBridge):
     MODEL_CONFIG_CLASS = Qwen35VLModelConfig
     USE_MODEL_CONFIG_FOR_CONVERSION = True
     mimo_source_prefixes = {"language": "language_model.", "images": "vision_model."}
+
+    # HF keys passed through verbatim from the source checkpoint on text-mode export.
+    _HF_PASSTHROUGH_PREFIXES = ("model.visual.",)
+
+    def hf_config_to_model_config(self, hf_config: PretrainedConfig):
+        """Build the VL config, or in text mode the MoE text bridge's config for the language model."""
+        if self._conversion_mode() == "text":
+            return Qwen35MoEBridge().hf_config_to_model_config(hf_config.text_config)
+        return super().hf_config_to_model_config(hf_config)
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Qwen3.5/3.6-VL MoE config to builder config kwargs.
@@ -293,20 +313,71 @@ class Qwen35VLMoEBridge(MegatronModelBridge):
                 mtp_experts_packed = True
         experts_packed = moe_experts_stored_packed(hf_pretrained, "model.language_model.layers.")
 
+        text_mode = self._conversion_mode() == "text"
+        megatron_prefix = "" if text_mode else "language_model."
+
         mapping_list = []
         mapping_list.extend(
             Qwen35MoEBridge._get_moe_lm_mappings(
-                hf_prefix="model.language_model.", megatron_prefix="language_model.", experts_packed=experts_packed
+                hf_prefix="model.language_model.", megatron_prefix=megatron_prefix, experts_packed=experts_packed
             )
         )
         mapping_list.extend(
             Qwen35MoEBridge._get_moe_mtp_mappings(
-                megatron_prefix="language_model.", mtp_experts_packed=mtp_experts_packed
+                megatron_prefix=megatron_prefix, mtp_experts_packed=mtp_experts_packed
             )
         )
         mapping_list = qwen35_hybrid_mappings(mapping_list, num_layers=self.hf_config.text_config.num_hidden_layers)
-        mapping_list.extend(_get_vision_mappings())
+        if not text_mode:
+            mapping_list.extend(_get_vision_mappings())
         return MegatronMappingRegistry(*mapping_list)
+
+    def _conversion_mode(self) -> str:
+        mode = getattr(self, "qwen35_conversion_mode", None) or os.environ.get("QWEN35_CONVERSION_MODE", "auto")
+        mode = mode.lower()
+        if mode not in {"auto", "text", "vl"}:
+            raise ValueError(f"Invalid QWEN35_CONVERSION_MODE={mode!r}; expected auto, text, or vl.")
+        return mode
+
+    @torch.no_grad()
+    def _stream_weight_events_megatron_to_hf(
+        self,
+        megatron_model: Any,
+        hf_pretrained: PreTrainedCausalLM,
+        cpu: bool = True,
+        show_progress: bool = True,
+        conversion_tasks: list[WeightConversionTask] | None = None,
+        merge_adapter_weights: bool = True,
+        weight_dtype: torch.dtype | None = None,
+        with_megatron_names: bool = False,
+        current_pp_stage_only: bool = False,
+    ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple | None]:
+        """Export weights; in text mode also pass the untouched vision tower through from the source."""
+        yield from super()._stream_weight_events_megatron_to_hf(
+            megatron_model,
+            hf_pretrained,
+            cpu=cpu,
+            show_progress=show_progress,
+            conversion_tasks=conversion_tasks,
+            merge_adapter_weights=merge_adapter_weights,
+            weight_dtype=weight_dtype,
+            with_megatron_names=with_megatron_names,
+            current_pp_stage_only=current_pp_stage_only,
+        )
+        if self._conversion_mode() != "text":
+            return
+        if not self._should_emit_hf_passthrough(megatron_model, current_pp_stage_only=current_pp_stage_only):
+            return
+        source = getattr(getattr(hf_pretrained, "state", None), "source", None)
+        if source is None:
+            return
+        passthrough_sources = () if with_megatron_names else None
+        for name in source.get_all_keys():
+            if name.startswith(self._HF_PASSTHROUGH_PREFIXES):
+                yield from HFWeightTuple(name, source[name]).iter_finalized(
+                    cpu=cpu, megatron_param_names=passthrough_sources
+                )
+                yield None
 
 
 @MegatronModelBridge.register_bridge(
