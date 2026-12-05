@@ -148,13 +148,14 @@ def _gradients(module: torch.nn.Module) -> dict[str, torch.Tensor | None]:
     }
 
 
-def _pop_mtp_losses() -> list[float]:
+def _pop_mtp_losses(num_layers: int) -> list[float]:
     """Return this step's MTP loss per depth and clear MCore's tracker."""
     from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 
-    losses = MTPLossLoggingHelper.tracker["loss_values"].tolist()
-    MTPLossLoggingHelper.clean_metrics_in_tracker()
-    return losses
+    # Core handles revision-specific storage, token normalization, reduction and cleanup.
+    metrics: dict[str, torch.Tensor] = {}
+    MTPLossLoggingHelper.track_mtp_metrics(loss_scale=1.0, iteration=0, writer=None, total_loss_dict=metrics)
+    return [metrics[f"mtp_{depth + 1} loss"].item() for depth in range(num_layers)]
 
 
 def _require_mtp(provider: Any, hf_model: str) -> None:
@@ -221,7 +222,7 @@ def run_standard(args: argparse.Namespace) -> None:
         result[variant] = {
             "per_token": per_token.detach().float().cpu(),
             "lm_loss": lm_loss.item(),
-            "mtp_losses": _pop_mtp_losses(),
+            "mtp_losses": _pop_mtp_losses(provider.mtp_num_layers),
         }
         if variant == "masked":
             result[variant]["grads"] = {
@@ -318,7 +319,11 @@ def run_mimo(args: argparse.Namespace) -> None:
     result: dict[str, Any] = {"weights": _weight_fingerprints(module), "grads": _gradients(module)}
     if part == LANGUAGE:
         loss_sum, num_tokens = losses[0]["lm loss"].view(-1).tolist()
-        result.update(per_token=per_token_losses[0], lm_loss=loss_sum / num_tokens, mtp_losses=_pop_mtp_losses())
+        result.update(
+            per_token=per_token_losses[0],
+            lm_loss=loss_sum / num_tokens,
+            mtp_losses=_pop_mtp_losses(provider.standard_provider.mtp_num_layers),
+        )
         logger.info(f"MegatronMIMO: lm loss {result['lm_loss']:.6f}, mtp losses {result['mtp_losses']}")
 
     output_dir = Path(args.output_dir)

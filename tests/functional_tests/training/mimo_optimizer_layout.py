@@ -23,6 +23,7 @@ from megatron.core.models.mimo import MimoModel
 from megatron.core.models.mimo.config import MimoModelConfig
 from megatron.core.models.mimo.optimizer import MimoOptimizer, get_mimo_optimizer
 from megatron.core.models.mimo.submodules.vision import VisionModalitySubmodules
+from megatron.core.optimizer import layer_wise_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
@@ -92,6 +93,7 @@ def build(
     overlap: bool = False,
     fallback_case: str | None = None,
 ) -> tuple[MimoModel, MimoOptimizer]:
+    modern_core = hasattr(layer_wise_optimizer, "configure_ddp_for_layer_wise_optimizer")
     default_layout = mode == "default"
     if default_layout:
         mode = "compact"
@@ -178,11 +180,12 @@ def build(
                 for p in buffer.param_index_map
             }
             assert set(entries) == {id(p) for p in component.parameters() if p.requires_grad}
-            if mode == "full":
+            if mode == "full" or (modern_core and optimizer_name != "adam" and mode == "compact"):
                 for identity, layer_wise in entries.items():
-                    expected = optimizer_name == "muon" and original[identity].endswith(
-                        (".linear.weight", ".second.weight")
-                    )
+                    matrix_names = (".linear.weight", ".second.weight")
+                    if modern_core and optimizer_name in ("lion", "soap"):
+                        matrix_names += (".excluded.weight",)
+                    expected = optimizer_name != "adam" and original[identity].endswith(matrix_names)
                     assert layer_wise == expected, original[identity]
             logger.info("%s %s layout: %s", optimizer_name, mode, {original[k]: v for k, v in entries.items()})
         else:
@@ -192,13 +195,20 @@ def build(
     optimizer = get_mimo_optimizer(model, _to_mcore_optimizer_config(optimizer_config))
     for component in components(model):
         if optimizer_name != "adam" and mode == "compact":
-            assert component.full_param_layout is None
-            assert not component.ddp_config.use_distributed_optimizer
+            assert (component.full_param_layout is not None) is modern_core
+            assert component.ddp_config.use_distributed_optimizer is modern_core
     for module_name, info in optimizer.module_infos.items():
         opt = info.optimizer
         if optimizer_name == "adam" and mode != "replicated":
             children = getattr(opt, "chained_optimizers", [opt])
             assert children and all(isinstance(child, DistributedOptimizer) for child in children)
+        elif modern_core and optimizer_name != "adam" and mode != "replicated":
+            children = [opt] if isinstance(opt, LayerWiseDistributedOptimizer) else opt.chained_optimizers
+            assert isinstance(children[0], LayerWiseDistributedOptimizer)
+            assert children[0].param_layout == ("padded" if mode == "full" else "compact")
+            assert all(isinstance(child, DistributedOptimizer) for child in children[1:])
+            if not matrices_only:
+                assert any(isinstance(child, DistributedOptimizer) for child in children[1:])
         elif optimizer_name != "adam" and mode == "compact":
             assert isinstance(opt, LayerWiseDistributedOptimizer)
             assert not opt.use_buffer_param_sync
@@ -207,7 +217,7 @@ def build(
             assert opt.chained_optimizers[0].use_buffer_param_sync
             assert any(isinstance(child, DistributedOptimizer) for child in opt.chained_optimizers)
         if optimizer_name != "adam" and mode != "replicated":
-            layer_wise = opt if mode == "compact" else opt.chained_optimizers[0]
+            layer_wise = opt if isinstance(opt, LayerWiseDistributedOptimizer) else opt.chained_optimizers[0]
             owned = [{id(p) for p in shard} for shard in layer_wise.dp_cp_params_list]
             expert_owned = [{id(p) for p in shard} for shard in (layer_wise.expt_dp_params_list or [])]
             component = model.language_model if module_name == "language" else model.modality_submodules[module_name]
@@ -215,17 +225,27 @@ def build(
             matrices = {
                 identity for identity in trainable if original[identity].endswith((".linear.weight", ".second.weight"))
             }
-            assert set.union(*owned, *expert_owned) == (trainable if mode == "compact" else matrices)
+            managed = matrices
+            if modern_core and optimizer_name != "muon":
+                managed = matrices | {
+                    identity for identity in trainable if original[identity].endswith(".excluded.weight")
+                }
+            assert set.union(*owned, *expert_owned) == (
+                trainable if mode == "compact" and not modern_core else managed
+            )
             assert not owned[0].intersection(owned[1])
-            # Expert fallback groups change the compact packing order; they need
-            # complete/disjoint ownership, not a matrix on every dense-DP shard.
-            if matrices and fallback_case is None:
-                assert all(shard.intersection(matrices) for shard in owned)
+            # Packing order differs across Core versions; every rank must agree on ownership.
+            owners = [sorted(original[identity] for identity in shard) for shard in owned]
+            all_owners = [None] * dist.get_world_size()
+            dist.all_gather_object(all_owners, owners)
+            assert all(other == owners for other in all_owners)
             if expert_owned:
                 assert not expert_owned[0].intersection(expert_owned[1])
                 assert set[int]().union(*owned).isdisjoint(set[int]().union(*expert_owned))
                 assert set.union(*expert_owned) == {
-                    id(p) for p in component.parameters() if p.requires_grad and not getattr(p, "allreduce", True)
+                    id(p)
+                    for p in component.parameters()
+                    if p.requires_grad and not getattr(p, "allreduce", True) and (not modern_core or id(p) in matrices)
                 }
     logger.info("%s %s optimizers: %s", optimizer_name, mode, [type(o).__name__ for o in optimizer.chained_optimizers])
     return model, optimizer

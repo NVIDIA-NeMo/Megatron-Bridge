@@ -231,3 +231,35 @@ class TestCompareResults:
             parity.main()
 
         assert exited.value.code == exit_code
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+def test_pop_mtp_losses_uses_core_normalization_and_clears_step(parity, monkeypatch, per_token):
+    from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+
+    monkeypatch.setattr(MTPLossLoggingHelper, "tracker", {})
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    # More than ten depths also checks numeric depth ordering, not lexicographic sorting.
+    for step in range(2):
+        for depth in range(12):
+            mean = float(depth + step + 1)
+            for count, offset in ((2.0, 0.0), (6.0, 2.0)):
+                loss = (mean + offset) * count if per_token else mean + offset
+                MTPLossLoggingHelper.save_metrics_to_tracker(
+                    loss=torch.tensor(loss),
+                    correct=torch.tensor(1.0),
+                    total=torch.tensor(count),
+                    layer_number=depth,
+                    num_layers=12,
+                    num_tokens=torch.tensor(count) if per_token else None,
+                )
+        expected = [depth + step + 2.5 if per_token else 2.0 * (depth + step + 2) for depth in range(12)]
+        assert parity._pop_mtp_losses(12) == pytest.approx(expected)
+
+
+def test_pop_mtp_losses_rejects_missing_depths(parity, monkeypatch):
+    from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+
+    monkeypatch.setattr(MTPLossLoggingHelper, "tracker", {})
+    with pytest.raises(KeyError, match="mtp_1 loss"):
+        parity._pop_mtp_losses(1)
