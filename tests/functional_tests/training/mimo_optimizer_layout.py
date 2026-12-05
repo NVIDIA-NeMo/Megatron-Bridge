@@ -381,6 +381,15 @@ def main() -> None:
                 ("muon", "expert_bias"),
                 ("muon", "scalar_only"),
             ]:
+                # r0.8.0 release exception: distributed Lion/SOAP are known unsupported
+                # with the pinned Core's Muon-specific buffer routing. Re-enable after
+                # the upstream fix: https://github.com/NVIDIA/Megatron-LM/pull/10095
+                if name in ("lion", "soap"):
+                    logger.warning(
+                        "SKIP %s: known unsupported distributed optimizer in r0.8.0; see NVIDIA/Megatron-LM#10095",
+                        name,
+                    )
+                    continue
                 # Omit the layout option. These domains fail with full layout:
                 # non-Muon excluded matrices, expert scalars, and all-fallback domains.
                 model, optimizer = build(name, "default", fallback_case=fallback_case)
