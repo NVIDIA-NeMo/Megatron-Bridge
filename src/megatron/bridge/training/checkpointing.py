@@ -30,6 +30,7 @@ from functools import partial
 from logging import getLogger
 from pathlib import Path
 from time import time
+from types import SimpleNamespace
 from typing import Any, Callable, Literal, Optional, Protocol, Union, runtime_checkable
 
 import numpy as np
@@ -99,6 +100,7 @@ from megatron.bridge.training.gtp import (
     _get_dataloader_process_group,
     _validate_checkpoint_weight_topology,
     get_data_distribution_group,
+    get_transformer_config,
 )
 from megatron.bridge.training.optim import (
     hybrid_optimizer_state_loading,
@@ -2758,10 +2760,8 @@ def _process_state_dict_for_glu_interleaving(
     return processed_state_dict
 
 
-def _get_model_glu_interleave_sizes(
-    model: list[MegatronModule], cfg: ConfigContainer
-) -> tuple[Optional[int], Optional[int]]:
-    """Return routed/dense and shared-expert GLU interleave sizes for this model."""
+def _get_model_glu_config(model: list[MegatronModule], cfg: ConfigContainer) -> Any:
+    """Return the configuration that decides this model's runtime GLU FC1 layout."""
     from megatron.core.utils import get_model_config
 
     model_config = getattr(cfg, "model", None)
@@ -2770,10 +2770,85 @@ def _get_model_glu_interleave_sizes(
             model_config = get_model_config(model[0])
     except Exception:
         pass
+    return model_config
 
+
+def _get_model_glu_interleave_sizes(
+    model: list[MegatronModule], cfg: ConfigContainer
+) -> tuple[Optional[int], Optional[int]]:
+    """Return routed/dense and shared-expert GLU interleave sizes for this model."""
+    model_config = _get_model_glu_config(model, cfg)
     routed_interleave_size = get_glu_interleave_size(model_config, "mlp.experts.linear_fc1.weight")
     shared_interleave_size = get_glu_interleave_size(model_config, "mlp.shared_experts.linear_fc1.weight")
     return routed_interleave_size, shared_interleave_size
+
+
+def _get_glu_optimizer_layout(model_config: Any) -> dict[str, tuple[int | None, int]]:
+    """Return the runtime row layout of each GLU FC1 kind as (interleave size, row partitioning).
+
+    Checkpoints store model FC1 weights contiguously, but distributed optimizer state
+    (FP32 main weights and moments) keeps the rows in the runtime layout of the run that
+    saved it. Routed expert rows are partitioned by expert TP; shared and dense rows by TP.
+    """
+    model_config = get_transformer_config(model_config)
+    tp = getattr(model_config, "tensor_model_parallel_size", None) or 1
+    etp = getattr(model_config, "expert_tensor_parallel_size", None) or tp
+    # Only grouped experts interleave FC1 rows; SequentialMLP stays contiguous even with the interleave
+    # setting present. MCore defaults moe_grouped_gemm to True, so a run config without it used grouped experts.
+    routed_size = (
+        get_glu_interleave_size(model_config, "mlp.experts.linear_fc1.weight")
+        if getattr(model_config, "moe_grouped_gemm", True)
+        else None
+    )
+    return {
+        "routed expert": (routed_size, etp),
+        "shared expert": (get_glu_interleave_size(model_config, "mlp.shared_experts.linear_fc1.weight"), tp),
+        "dense": (get_glu_interleave_size(model_config, "mlp.linear_fc1.weight"), tp),
+    }
+
+
+def _restores_optimizer_state(optimizer: MegatronOptimizer | None, skip_load_to_model_and_opt: bool) -> bool:
+    """Return whether the final optimizer load will apply checkpoint state to ``optimizer``."""
+    return (
+        not skip_load_to_model_and_opt and optimizer is not None and not getattr(optimizer, "is_stub_optimizer", False)
+    )
+
+
+def _validate_glu_optimizer_layout(
+    saved_model_config: Mapping[str, Any], model: list[MegatronModule], cfg: ConfigContainer
+) -> None:
+    """Reject restoring optimizer state whose GLU FC1 rows use a different runtime layout.
+
+    Loading converts model FC1 weights to the current layout, but not the optimizer's FP32
+    main weights and moments. Restoring them across a layout change would put them in the
+    wrong row order; the next optimizer step would then overwrite the converted weights.
+
+    Args:
+        saved_model_config: The ``model`` section of the checkpoint's run config.
+        model: The model being loaded.
+        cfg: The current run configuration.
+
+    Raises:
+        ValueError: If a GLU interleave size differs, or an interleaved layout's TP or expert
+            TP partitioning differs, between the checkpoint and the current run.
+    """
+    transformer_config = saved_model_config.get("transformer")
+    saved = transformer_config if isinstance(transformer_config, Mapping) else saved_model_config
+    # Minimal run configs (local checkpoints, legacy Megatron-LM args) do not record the GLU layout.
+    if "gated_linear_unit" not in saved:
+        return
+    saved_layout = _get_glu_optimizer_layout(SimpleNamespace(**saved))
+    current_layout = _get_glu_optimizer_layout(_get_model_glu_config(model, cfg))
+    for kind, (saved_size, saved_partitions) in saved_layout.items():
+        current_size, current_partitions = current_layout[kind]
+        if saved_size != current_size or (saved_size is not None and saved_partitions != current_partitions):
+            raise ValueError(
+                f"Cannot restore {kind} GLU optimizer state: the checkpoint was saved with interleave size "
+                f"{saved_size} and {saved_partitions}-way row partitioning, but this run uses interleave size "
+                f"{current_size} and {current_partitions}-way partitioning. Model weights are converted on load, "
+                "but FP32 main weights and optimizer moments keep the saved layout. Keep the saved configuration, "
+                "or set checkpoint.finetune=True or checkpoint.load_optim=False to start a fresh optimizer."
+            )
 
 
 def _process_state_dict_for_model_glu_interleaving(
@@ -3079,6 +3154,8 @@ def _load_checkpoint_from_path(
             and cfg.checkpoint.load_optim
             and run_config["checkpoint"]["save_optim"]
         ):
+            if _restores_optimizer_state(optimizer, skip_load_to_model_and_opt):
+                _validate_glu_optimizer_layout(run_config["model"], model, cfg)
             gen_sd_optim = optimizer
             gen_sd_opt_param_scheduler = opt_param_scheduler
 
@@ -3223,6 +3300,13 @@ def _load_checkpoint_from_path(
                 )
             checkpoint_saved_optimizer = run_config is None or run_config.get("checkpoint", {}).get("save_optim", True)
             if cfg.checkpoint.load_optim and checkpoint_saved_optimizer:
+                # Release checkpoints never restore optimizer state (see the final optimizer load).
+                if (
+                    run_config is not None
+                    and not release
+                    and _restores_optimizer_state(optimizer, skip_load_to_model_and_opt)
+                ):
+                    _validate_glu_optimizer_layout(run_config["model"], model, cfg)
                 gen_sd_optim = optimizer
                 gen_sd_opt_param_scheduler = opt_param_scheduler
             elif cfg.checkpoint.load_optim:
