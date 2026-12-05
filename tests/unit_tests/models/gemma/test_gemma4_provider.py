@@ -142,10 +142,30 @@ class TestGemma4DenseProviderDefaults:
         with pytest.raises(NotImplementedError, match="PP=1"):
             provider.provide()
 
-    def test_provide_rejects_context_parallel(self, provider):
+    def test_provide_rejects_context_parallel_without_te(self, provider):
+        """CP > 1 needs TE attention: the local DotProductAttention asserts CP == 1."""
         provider.context_parallel_size = 2
-        with pytest.raises(NotImplementedError, match="CP=1"):
-            provider.provide()
+        with patch("megatron.bridge.models.gemma.gemma4_provider.HAVE_TE", False):
+            with pytest.raises(NotImplementedError, match="Transformer Engine is not available"):
+                provider.provide()
+
+    def test_provide_allows_context_parallel_with_te(self, provider):
+        provider.context_parallel_size = 2
+        with (
+            patch("megatron.bridge.models.gemma.gemma4_provider.HAVE_TE", True),
+            patch.object(Gemma4DenseProvider, "build", return_value="model") as build,
+        ):
+            assert provider.provide() == "model"
+        build.assert_called_once()
+
+    def test_build_asks_for_the_te_layer_spec_when_te_is_available(self, provider):
+        with (
+            patch("megatron.bridge.models.gemma.gemma4_provider.HAVE_TE", True),
+            patch("megatron.bridge.models.gemma.gemma4_provider.get_gemma4_layer_spec") as layer_spec,
+        ):
+            _build_dense_model(provider, _ModelWithOutputLayer(provider))
+
+        layer_spec.assert_called_once_with(provider, use_transformer_engine=True)
 
     def test_provide_rejects_virtual_pipeline_stage(self, provider):
         with pytest.raises(NotImplementedError, match="PP=1"):
@@ -285,6 +305,8 @@ class TestGemma4DenseDistributedCheckpoint:
                 patch("torch.cuda.is_available", return_value=False),
                 patch("torch.cuda.current_device", return_value="cpu"),
                 patch("torch.cuda.synchronize"),
+                # Build the local spec even when TE is installed: TE layers need CUDA.
+                patch("megatron.bridge.models.gemma.gemma4_provider.HAVE_TE", False),
             ):
                 source = make_provider().provide()
                 source_state = {
