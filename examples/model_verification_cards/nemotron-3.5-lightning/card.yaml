@@ -19,12 +19,13 @@ summary: >
   the public 26.08 base container at the card's default bridge_commit, with
   the H100 long-context SFT leaf on four eight-GPU nodes; the GB200
   long-context SFT leaf was measured in that container at its own
-  bridge_commit. The GB200 pretrain, sft, sft_export_inference, peft, and
+  bridge_commit. The GB200 pretrain, sft_export_inference, peft, and
   checkpoint_resume leaves were re-measured in the public
   NeMo 26.10.01 release container at that same leaf-level
   bridge_commit, with pretrain and checkpoint_resume in the same runtime,
   because the default bridge_commit cannot load distributed checkpoints with
-  PyTorch 2.15 and later.
+  PyTorch 2.15 and later. The GB200 sft leaf was re-verified on NCCL EP in a
+  NeMo nightly container at its own bridge_commit.
 verification_index:
   model_level:
     verified:
@@ -360,10 +361,10 @@ items:
     GB200:
       status: verified
       precision: bf16
-      bridge_commit: a5abd32c092f989eef3bd633e6274fd2240d353f  # pragma: allowlist secret
+      bridge_commit: 6d9fdede29f6baad1a37b3502d35deac2770b5ee  # pragma: allowlist secret
       enabled_features:
         sequence_packing: offline
-        moe_dispatcher: hybridep
+        moe_dispatcher: ncclep
       command: >
         ./scripts/training/train.sh --nodes 2 --gpus-per-node 4
         --additional-slurm-params segment=2
@@ -371,25 +372,25 @@ items:
         --mode sft --max_steps 100
         --pretrained_checkpoint work/model-verification/nemotron-3.5-lightning/imported-megatron/iter_0000000
         --save_dir work/model-verification/nemotron-3.5-lightning-gb200/sft-checkpoints
-      last_verified: 2026-11-21
+      last_verified: 2026-12-03
       metrics:
-        initial_loss: 0.4408245
-        final_loss: 0.2758881
-        last_10_steps_step_time_ms_avg: 7855.790
-        last_10_steps_model_tflops_per_gpu_avg: 222.340
-        last_10_steps_tokens_per_second_per_gpu_avg: 8342.382
-        peak_allocated_memory_gib: 101.420
-        peak_reserved_memory_gib: 105.010
+        initial_loss: 0.4408119
+        final_loss: 0.2759641
+        last_10_steps_step_time_ms_avg: 6257.230
+        last_10_steps_model_tflops_per_gpu_avg: 279.120
+        last_10_steps_tokens_per_second_per_gpu_avg: 10473.644
+        peak_allocated_memory_gib: 99.782
+        peak_reserved_memory_gib: 100.360
       expected_result: >
         On two complete four-GPU GB200 nodes in one segment-2 NVLink domain,
         packed OpenMathInstruct-2 full SFT completes exactly 100 finite-loss
-        optimizer steps with active MTP gradients. LM loss is 0.4408245 ->
-        0.2758881, MTP-1 loss is 0.5187955 -> 0.3258408, and MTP-2 loss is
-        0.6007083 -> 0.3771348. Steps 91-100 average 7,855.790 ms / 222.340
-        TFLOP/s/GPU with 101.420 GiB peak allocated and 105.010 GiB peak
-        reserved memory. No iteration is skipped or NaN, and the complete
+        optimizer steps with active MTP gradients and NCCL EP dispatch. LM loss
+        is 0.4408119 -> 0.2759641, MTP-1 loss is 0.5188276 -> 0.3257883, and
+        MTP-2 loss is 0.6006900 -> 0.3771277. Steps 91-100 average 6,257.230 ms
+        / 279.120 TFLOP/s/GPU with 99.782 GiB peak allocated and 100.360 GiB
+        peak reserved memory. No iteration is skipped or NaN, and the complete
         12-file reloadable full-model checkpoint is written at step 100.
-        Measured in the public NeMo 26.10.01 release container at
+        Measured in a NeMo nightly base container (2026-12-03) at
         this item's Bridge commit; MTP losses cover completion tokens only
         (SFT loss mask), as in the GB200 long-context SFT leaf.
 
@@ -437,7 +438,7 @@ items:
           --prompt "Solve briefly: If 3x + 5 = 20, what is x?"
           --max-new-tokens 45 --chat-template --disable-thinking
       last_verified: 2026-11-21
-      expected_result: "The step-100 SFT checkpoint exports 6,513 tensors, including all 270 MTP tensors, to native Hugging Face format with architecture NemotronHForCausalLM. The deterministic verifier reloads the export with Hugging Face Transformers, failing on any missing, unexpected, or mismatched weight, and one greedy generation produces exactly 45 new tokens. The literal completion is: \"To solve for \u0024x\u0024, follow these steps:\n\n1. Subtract 5 from both sides of the equation:\n\\[ 3x + 5 - 5 = 20 - 5 \\Rightarrow 3x\". Measured in the public NeMo 26.10.01 release container at this item's Bridge commit."
+      expected_result: "The step-100 SFT checkpoint exports 6,513 tensors, including all 270 MTP tensors, to native Hugging Face format with architecture NemotronHForCausalLM. The deterministic verifier reloads the export with Hugging Face Transformers, failing on any missing, unexpected, or mismatched weight, and one greedy generation produces exactly 45 new tokens. The literal completion is: \"To solve for \u0024x\u0024, follow these steps:\n\n1. Subtract 5 from both sides of the equation:\n\\[ 3x + 5 - 5 = 20 - 5 \\Rightarrow 3x\". Measured in the public NeMo 26.10.01 release container at this item's Bridge commit, on the step-100 checkpoint of the HybridEP GB200 SFT run at that commit."
 
   sft_long_context:
     H100:
