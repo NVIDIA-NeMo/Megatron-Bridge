@@ -20,15 +20,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from megatron.bridge.training import inprocess_restart as restart_module
 from megatron.bridge.training.config import InProcessRestartConfig
 from megatron.bridge.training.inprocess_restart import inprocess_restart, maybe_wrap_for_inprocess_restart
 from megatron.bridge.training.state import GlobalState
 
 
+requires_inprocess = pytest.mark.skipif(
+    restart_module.inprocess is None,
+    reason="Requires nvidia_resiliency_ext.inprocess, removed in NVRx 0.7.1",
+)
+
+
 @pytest.mark.unit
 def test_training_without_inprocess_module(monkeypatch):
     """NVRx 0.7.1 removed the restart module used by earlier releases."""
-    from megatron.bridge.training import inprocess_restart as restart_module
     from megatron.bridge.training import pretrain as pretrain_module
 
     monkeypatch.setitem(sys.modules, "nvidia_resiliency_ext.inprocess", None)
@@ -44,9 +50,12 @@ def test_training_without_inprocess_module(monkeypatch):
         config.enabled = True
         with pytest.raises(RuntimeError, match="nvidia-resiliency-ext 0.7.1"):
             maybe_wrap(train_fn, config, state)
+        with pytest.raises(RuntimeError, match="nvidia-resiliency-ext 0.7.1"):
+            restart["inprocess_restart"](train_fn, config, state)
         store.assert_not_called()
 
 
+@requires_inprocess
 class TestInProcessRestart:
     """Test cases for the inprocess_restart function."""
 
@@ -457,6 +466,7 @@ class TestInProcessRestart:
             mock_warn.assert_not_called()
 
 
+@requires_inprocess
 class TestAbortCheckpoint:
     """Test cases for the AbortCheckpoint class functionality."""
 
@@ -620,6 +630,7 @@ class TestAbortCheckpoint:
         assert result == mock_frozen_state
 
 
+@requires_inprocess
 class TestAdapterFunction:
     """Test cases for the _adapter function behavior."""
 
@@ -732,6 +743,7 @@ class TestMaybeWrapForInProcessRestart:
         assert result_fn == mock_train_fn
         assert result_store is None
 
+    @requires_inprocess
     def test_maybe_wrap_enabled(self):
         """Test maybe_wrap_for_inprocess_restart when enabled."""
         mock_train_fn = MagicMock()
@@ -771,6 +783,7 @@ class TestMaybeWrapForInProcessRestart:
             assert result_fn == mock_wrapped_fn
             assert result_store == mock_store_instance
 
+    @requires_inprocess
     def test_maybe_wrap_enabled_non_master(self):
         """Test maybe_wrap_for_inprocess_restart when enabled but not master rank."""
         mock_train_fn = MagicMock()
@@ -807,6 +820,7 @@ class TestMaybeWrapForInProcessRestart:
             assert result_fn == mock_wrapped_fn
             assert result_store == mock_store_instance
 
+    @requires_inprocess
     def test_maybe_wrap_enabled_default_env_values(self):
         """Test maybe_wrap_for_inprocess_restart with default environment values."""
         mock_train_fn = MagicMock()
