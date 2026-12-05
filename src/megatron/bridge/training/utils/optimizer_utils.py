@@ -23,6 +23,26 @@ def uses_layer_wise_optimizer(config: OptimizerConfig) -> bool:
     return config.use_layer_wise_distributed_optimizer or config.optimizer.startswith("dist_")
 
 
+def mcore_layer_wise_layout_kwargs(use_layer_wise_param_layout: bool) -> dict[str, str | bool]:
+    """Return the layout keyword accepted by the installed MCore revision.
+
+    MCore changed its builder and DDP APIs together with OptimizerConfig from a
+    boolean to ``layer_wise_param_layout`` in Megatron-LM PR #8919. Bridge's main
+    and release pins currently straddle that change. Keep the public Bridge
+    boolean option, translating only when calling MCore.
+    """
+    if "layer_wise_param_layout" in OptimizerConfig.__dataclass_fields__:
+        return {"layer_wise_param_layout": "padded" if use_layer_wise_param_layout else "compact"}
+    return {"use_layer_wise_param_layout": use_layer_wise_param_layout}
+
+
+def uses_padded_layer_wise_layout(config: OptimizerConfig) -> bool:
+    """Read Bridge's boolean option or a native MCore config's layout choice."""
+    if hasattr(config, "use_layer_wise_param_layout"):
+        return config.use_layer_wise_param_layout
+    return getattr(config, "layer_wise_param_layout", "compact") == "padded"
+
+
 def uses_distributed_optimizer(config: OptimizerConfig) -> bool:
     """Return whether either distributed optimizer implementation is requested."""
     return config.use_distributed_optimizer or uses_layer_wise_optimizer(config)

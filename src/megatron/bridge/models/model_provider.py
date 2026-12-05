@@ -20,7 +20,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Generic, Mapping, Self, TypedDict, TypeVar, Union
 
-from megatron.bridge.models.common.optimizer_layout import mcore_layer_wise_layout_kwargs
 from megatron.bridge.models.common.unimodal import _ddp_wrap, _print_num_params
 
 
@@ -52,6 +51,7 @@ from megatron.core.utils import get_model_config
 from megatron.training.models.base import ModelConfig
 
 from megatron.bridge.models.config import from_hf_pretrained, save_hf_pretrained
+from megatron.bridge.training.utils.optimizer_utils import mcore_layer_wise_layout_kwargs
 from megatron.bridge.utils.common_utils import get_local_rank_preinit
 from megatron.bridge.utils.instantiate_utils import InstantiationMode
 
