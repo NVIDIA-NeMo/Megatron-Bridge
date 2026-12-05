@@ -63,10 +63,7 @@ def wrap_megatron_mimo_model_distributed(
         The same megatron_mimo_model with wrapped submodules.
     """
     from megatron.core.distributed import DistributedDataParallel
-    from megatron.core.optimizer.layer_wise_optimizer import (
-        LayerWiseDistributedOptimizer,
-        tag_params_for_buffer_routing,
-    )
+    from megatron.core.optimizer import layer_wise_optimizer
 
     # Lazy import to avoid circular dependency (models layer loads before training layer)
     from megatron.bridge.training.megatron_mimo_parallel_utils import is_current_rank_in_grid
@@ -93,6 +90,7 @@ def wrap_megatron_mimo_model_distributed(
         log_rank: int,
     ) -> "DistributedDataParallel":
         layout = None
+        compute_layout = None
         if (
             getattr(config, "calculate_per_token_loss", False) is True
             and module_ddp_config.average_in_collective is True
@@ -109,12 +107,20 @@ def wrap_megatron_mimo_model_distributed(
             )
             module_ddp_config = dataclasses.replace(module_ddp_config, average_in_collective=False)
         if use_layer_wise_distributed_optimizer:
-            module_ddp_config = dataclasses.replace(
-                module_ddp_config,
-                use_distributed_optimizer=use_layer_wise_param_layout,
-            )
-        if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
-            tag_params_for_buffer_routing([module])
+            module_ddp_config = dataclasses.replace(module_ddp_config)
+            if hasattr(layer_wise_optimizer, "configure_ddp_for_layer_wise_optimizer"):
+                compute_layout = layer_wise_optimizer.configure_ddp_for_layer_wise_optimizer(
+                    [module],
+                    module_ddp_config,
+                    use_layer_wise_distributed_optimizer=True,
+                    layer_wise_param_layout="padded" if use_layer_wise_param_layout else "compact",
+                )
+            else:
+                module_ddp_config.use_distributed_optimizer = use_layer_wise_param_layout
+                if use_layer_wise_param_layout:
+                    layer_wise_optimizer.tag_params_for_buffer_routing([module])
+                    compute_layout = layer_wise_optimizer.LayerWiseDistributedOptimizer.compute_full_param_layout
+        if compute_layout is not None:
             groups = pg.setup_process_groups_for_ddp(pg, config, module_ddp_config)
             bucket_size = module_ddp_config.bucket_size
             if module_ddp_config.num_buckets is not None:
@@ -123,7 +129,7 @@ def wrap_megatron_mimo_model_distributed(
                 bucket_size = max(40000000, 1000000 * groups["dp_group"].size())
             if not module_ddp_config.overlap_grad_reduce or groups["pp_group"].rank() > 0:
                 bucket_size = None
-            layout = LayerWiseDistributedOptimizer.compute_full_param_layout(
+            layout = compute_layout(
                 [p for p in module.parameters() if p.requires_grad],
                 bucket_size,
                 groups["intra_dp_cp_group"].size(),
