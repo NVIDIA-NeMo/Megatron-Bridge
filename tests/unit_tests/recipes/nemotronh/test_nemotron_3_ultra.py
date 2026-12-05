@@ -20,6 +20,7 @@ import torch
 import megatron.bridge.recipes as recipes
 from megatron.bridge.perf_recipes.environment import HYBRID_EP_ENV_NAMES
 from megatron.bridge.perf_recipes.nemotronh import (
+    nemotron_3_ultra_pretrain_256gpu_gb200_fp8mx_config,
     nemotron_3_ultra_pretrain_256gpu_gb200_nvfp4_config,
     nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config,
     nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config,
@@ -217,22 +218,27 @@ def test_vrnvl72_perf_recipe_uses_nvl72_ultra_topology() -> None:
     assert cfg.env_vars["NCCL_SYM_CE_THRESHOLD"] == 1 << 40
 
 
-_GB300_AND_VRNVL72_GTP_RECIPES = pytest.mark.parametrize(
+_ULTRA_FP8MX_GTP_RECIPES = {
+    "gb200_fp8mx": nemotron_3_ultra_pretrain_256gpu_gb200_fp8mx_config,
+    "gb300_fp8mx": nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config,
+    "vrnvl72_fp8mx": nemotron_3_ultra_pretrain_256gpu_vrnvl72_fp8mx_config,
+}
+_ULTRA_NVFP4_GTP_RECIPES = {
+    "gb200_nvfp4": nemotron_3_ultra_pretrain_256gpu_gb200_nvfp4_config,
+    "gb300_nvfp4": nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config,
+    "vrnvl72_nvfp4": nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config,
+}
+_ULTRA_GTP_RECIPES = pytest.mark.parametrize(
     "recipe_factory",
-    [
-        nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config,
-        nemotron_3_ultra_pretrain_256gpu_vrnvl72_fp8mx_config,
-        nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config,
-        nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config,
-    ],
-    ids=["gb300_fp8mx", "vrnvl72_fp8mx", "gb300_nvfp4", "vrnvl72_nvfp4"],
+    [*_ULTRA_FP8MX_GTP_RECIPES.values(), *_ULTRA_NVFP4_GTP_RECIPES.values()],
+    ids=[*_ULTRA_FP8MX_GTP_RECIPES, *_ULTRA_NVFP4_GTP_RECIPES],
 )
 
 
 @pytest.mark.unit
-@_GB300_AND_VRNVL72_GTP_RECIPES
-def test_gb300_and_vrnvl72_perf_recipes_run_gtp_collectives_on_symmetric_memory(recipe_factory) -> None:
-    """GB300 and VRNVL72 Ultra run the GTP all-gather and reduce-scatter on NCCL symmetric memory over NVLS."""
+@_ULTRA_GTP_RECIPES
+def test_ultra_gtp_perf_recipes_run_gtp_collectives_on_symmetric_memory(recipe_factory) -> None:
+    """GB200, GB300 and VRNVL72 Ultra run the GTP all-gather and reduce-scatter on NCCL symmetric memory over NVLS."""
     cfg = recipe_factory()
 
     assert cfg.dist.gtp_remat_nccl_ub is True
@@ -241,10 +247,21 @@ def test_gb300_and_vrnvl72_perf_recipes_run_gtp_collectives_on_symmetric_memory(
 
 
 @pytest.mark.unit
-@_GB300_AND_VRNVL72_GTP_RECIPES
-def test_gb300_and_vrnvl72_perf_recipes_run_mamba_on_cudnn(recipe_factory) -> None:
-    """GB300 and VRNVL72 Ultra run the Mamba-2 training conv + SSD on the cuDNN backend."""
+@_ULTRA_GTP_RECIPES
+def test_ultra_gtp_perf_recipes_run_mamba_on_cudnn(recipe_factory) -> None:
+    """GB200, GB300 and VRNVL72 Ultra run the Mamba-2 training conv + SSD on the cuDNN backend."""
     assert recipe_factory().model.mamba_kernel_backend == "cudnn"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe_factory", list(_ULTRA_FP8MX_GTP_RECIPES.values()), ids=list(_ULTRA_FP8MX_GTP_RECIPES))
+def test_ultra_fp8mx_perf_recipes_send_moe_dispatch_and_combine_in_mxfp8(recipe_factory) -> None:
+    """MXFP8 Ultra recipes send the MoE dispatch forward and combine backward as MXFP8 over NCCL EP."""
+    cfg = recipe_factory()
+
+    assert cfg.model.moe_flex_dispatcher_backend == "ncclep"
+    assert cfg.model.moe_dispatch_fwd_dtype == "mxfp8"
+    assert cfg.model.moe_combine_bwd_dtype == "mxfp8"
 
 
 @pytest.mark.unit
