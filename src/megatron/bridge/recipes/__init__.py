@@ -28,6 +28,7 @@ from megatron.bridge.recipes.beam.h200 import *
 from megatron.bridge.recipes.deepseek import *
 from megatron.bridge.recipes.deepseek.h100 import *
 from megatron.bridge.recipes.diffusion_gemma import *
+from megatron.bridge.recipes.ergo import *
 from megatron.bridge.recipes.ernie import *
 from megatron.bridge.recipes.ernie.h100 import *
 from megatron.bridge.recipes.exaone import *

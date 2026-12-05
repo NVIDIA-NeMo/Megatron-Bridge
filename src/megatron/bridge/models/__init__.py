@@ -62,6 +62,17 @@ from megatron.bridge.models.diffusion_gemma import (
     DiffusionGemmaModel,
     DiffusionGemmaModelProvider,
 )
+from megatron.bridge.models.ergo import (
+    ErgoBridge,
+    ErgoExpertNormScaleMapping,
+    ErgoExpertSlabMapping,
+    ErgoHFConfig,
+    ErgoModelBuilder,
+    ErgoModelConfig,
+    ErgoModelProvider,
+    ErgoTransformerConfig,
+    ErgoTransposedMapping,
+)
 from megatron.bridge.models.ernie import (
     Ernie45Bridge,
     Ernie55Bridge,
@@ -287,6 +298,16 @@ __all__ = [
     "BertModelProvider",
     # DeepSeek Models
     "DeepSeekV3Bridge",
+    # Ergo Models
+    "ErgoBridge",
+    "ErgoExpertNormScaleMapping",
+    "ErgoExpertSlabMapping",
+    "ErgoHFConfig",
+    "ErgoModelBuilder",
+    "ErgoModelConfig",
+    "ErgoModelProvider",
+    "ErgoTransformerConfig",
+    "ErgoTransposedMapping",
     # ERNIE Text-Only Models
     "Ernie45Bridge",
     "Ernie55Bridge",
