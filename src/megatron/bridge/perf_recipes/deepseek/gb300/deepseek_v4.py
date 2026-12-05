@@ -22,9 +22,10 @@ from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
 from megatron.bridge.models.deepseek.deepseek_v4_data import FixedTHDMockDatasetConfig
 from megatron.bridge.models.deepseek.deepseek_v4_hybrid_provider import DeepSeekV4HybridModelProvider
 from megatron.bridge.models.hybrid.hybrid_provider import transformer_engine_hybrid_stack_spec
-from megatron.bridge.perf_recipes._common import _benchmark_common, _perf_precision
+from megatron.bridge.perf_recipes._common import _benchmark_common, _enable_ncclep, _perf_precision
 from megatron.bridge.perf_recipes.deepseek.gb200.deepseek_v4 import (
     _build_deepseek_v4_flash_gb200_fp8mx,
+    _enable_deepseek_v4_flash_mok,  # noqa: F401 - kept for the MoK call disabled below
 )
 from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
 from megatron.bridge.recipes.common import _pretrain_common
@@ -43,8 +44,8 @@ _DSV4_PRO_MAIN_PATTERN = "HEHECE" + "HECE" * 29
 _DSV4_PRO_MTP_PATTERN = "WE"
 
 
-def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
-    """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8."""
+def _build_deepseek_v4_flash_gb300_fp8mx() -> ConfigContainer:
+    """Native-expert GB300 Flash base, shared with the B300 recipe, which does not use MoK."""
     cfg = _build_deepseek_v4_flash_gb200_fp8mx()
 
     cfg.model.expert_model_parallel_size = 32
@@ -61,6 +62,32 @@ def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
         "NUM_OF_TOKENS_PER_CHUNK_COMBINE_API": 128,
         "NVLINK_DOMAIN_SIZE": 72,
         "USE_MNNVL": 1,
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_NORM_BWD_USE_CUDNN": 1,
+        "NVTE_NORM_FWD_USE_CUDNN": 1,
+        "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 0,
+    }
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
+    """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8, full-iteration CUDA graph, native experts on NCCL EP."""
+    cfg = _build_deepseek_v4_flash_gb300_fp8mx()
+    _enable_ncclep(cfg)
+    # MoK is disabled temporarily to measure NCCL EP against HybridEP on the native expert path.
+    # _enable_deepseek_v4_flash_mok(cfg)
+
+    # The shared base declares the HybridEP launch environment; this recipe uses NCCL EP.
+    cfg.env_vars = {
+        **COMMON_PERF_ENV_VARS,
+        "CUDA_DEVICE_MAX_CONNECTIONS": 32,
+        "NCCL_GRAPH_REGISTER": 0,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 0,
+        "NCCL_NVLS_ENABLE": 0,
+        "NCCL_EP_HT_EM_PULL_PUSH": 1,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
         "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
