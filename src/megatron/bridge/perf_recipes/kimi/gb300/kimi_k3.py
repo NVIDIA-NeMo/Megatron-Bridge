@@ -232,4 +232,5 @@ def kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer:
         # Select the legacy backend until the image carries the upstream fix.
         "TORCH_DIST_USE_NCCL2": 0,
     }
+    cfg.forward_step = "megatron.bridge.training.gpt_step:forward_step"
     return cfg
