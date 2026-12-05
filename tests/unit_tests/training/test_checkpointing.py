@@ -6222,7 +6222,9 @@ class TestLayerWiseOptimizerCheckpointing:
         """
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
-        mock_layer_wise_optim = Mock(spec=LayerWiseDistributedOptimizer)
+        mock_layer_wise_optim = Mock(
+            spec=list(dir(LayerWiseDistributedOptimizer)) + ["save_state_dict_to_file", "load_state_dict_from_file"]
+        )
         mock_layer_wise_optim.__class__ = LayerWiseDistributedOptimizer
         mock_layer_wise_optim.is_stub_optimizer = False
 
@@ -6269,8 +6271,9 @@ class TestLayerWiseOptimizerCheckpointing:
         # For torch_dist format, save_state_dict_to_file must NOT be called.
         mock_layer_wise_optim.save_state_dict_to_file.assert_not_called()
 
-    def test_save_local_checkpoint_uses_gtp_data_distribution_rank(self, save_checkpoint_fixtures):
-        """Local LayerWise checkpoint filenames include the GTP-remat rank."""
+    @pytest.mark.parametrize("file_api", [False, True])
+    def test_save_local_checkpoint_uses_gtp_data_distribution_rank(self, save_checkpoint_fixtures, file_api):
+        """Old Core writes per-rank files; modern Core uses normal state generation."""
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
         class StopAfterLayerWiseSave(Exception):
@@ -6290,10 +6293,16 @@ class TestLayerWiseOptimizerCheckpointing:
         local_checkpoint_manager.local_ckpt_dir = "/ckpts/local_nonpersistent"
         checkpointing_context = {"local_checkpoint_manager": local_checkpoint_manager}
 
-        optimizer = Mock(spec=LayerWiseDistributedOptimizer)
+        optimizer = Mock(
+            spec=list(dir(LayerWiseDistributedOptimizer)) + ["save_state_dict_to_file", "load_state_dict_from_file"]
+        )
         optimizer.__class__ = LayerWiseDistributedOptimizer
         optimizer.is_stub_optimizer = False
-        optimizer.save_state_dict_to_file.side_effect = StopAfterLayerWiseSave
+        if file_api:
+            optimizer.save_state_dict_to_file.side_effect = StopAfterLayerWiseSave
+        else:
+            del optimizer.save_state_dict_to_file
+            del optimizer.load_state_dict_from_file
 
         rerun_state_machine = Mock()
         rerun_state_machine.state_dict.return_value = {}
@@ -6314,6 +6323,14 @@ class TestLayerWiseOptimizerCheckpointing:
                 "megatron.bridge.training.checkpointing.get_data_distribution_group",
                 return_value=data_distribution_group,
             ) as mock_get_data_distribution_group,
+            patch(
+                "megatron.bridge.training.checkpointing._build_sharded_state_dict_metadata",
+                return_value={"distrib_optim_sharding_type": "fully_sharded_model_space"},
+            ),
+            patch("megatron.bridge.training.checkpointing.print_rank_0"),
+            patch(
+                "megatron.bridge.training.checkpointing.generate_state_dict", side_effect=StopAfterLayerWiseSave
+            ) as generate_state,
             pytest.raises(StopAfterLayerWiseSave),
         ):
             save_checkpoint(
@@ -6327,10 +6344,15 @@ class TestLayerWiseOptimizerCheckpointing:
                 pg_collection=pg_collection,
             )
 
-        mock_get_data_distribution_group.assert_called_once_with(pg_collection, cfg.model)
-        optimizer.save_state_dict_to_file.assert_called_once_with(
-            "/ckpts/local_nonpersistent/layer_wise_optimizer_5.pt"
-        )
+        if file_api:
+            mock_get_data_distribution_group.assert_called_once_with(pg_collection, cfg.model)
+            optimizer.save_state_dict_to_file.assert_called_once_with(
+                "/ckpts/local_nonpersistent/layer_wise_optimizer_5.pt"
+            )
+            generate_state.assert_not_called()
+        else:
+            generate_state.assert_called_once()
+            assert generate_state.call_args.args[2] is optimizer
 
     # -----------------------------------------------------------------------
     # Load-side tests
@@ -6353,7 +6375,8 @@ class TestLayerWiseOptimizerCheckpointing:
     @patch("megatron.bridge.training.checkpointing._build_sharded_state_dict_metadata")
     @patch("os.path.exists")
     @patch("torch.distributed.is_initialized")
-    def test_load_local_checkpoint_calls_load_state_dict_from_file(
+    @pytest.mark.parametrize("file_api", [False, True])
+    def test_load_local_checkpoint_uses_supported_optimizer_state_api(
         self,
         mock_dist_init,
         mock_exists_os,
@@ -6373,18 +6396,19 @@ class TestLayerWiseOptimizerCheckpointing:
         mock_load_base,
         mock_is_hf_checkpoint_dir,
         load_checkpoint_fixtures,
+        file_api,
     ):
-        """load_checkpoint must call load_state_dict_from_file for LOCAL checkpoints.
-
-        For local (non-persistent) checkpoints the LayerWiseDistributedOptimizer state is
-        saved to a separate per-rank file in the local checkpoint base directory.
-        The load path must read that file back from local_checkpoint_manager.local_ckpt_dir.
-        """
+        """Restore old per-rank files or embedded optimizer state according to Core's API."""
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
-        mock_layer_wise_optim = Mock(spec=LayerWiseDistributedOptimizer)
+        mock_layer_wise_optim = Mock(
+            spec=list(dir(LayerWiseDistributedOptimizer)) + ["save_state_dict_to_file", "load_state_dict_from_file"]
+        )
         mock_layer_wise_optim.__class__ = LayerWiseDistributedOptimizer
         mock_layer_wise_optim.is_stub_optimizer = False
+        if not file_api:
+            del mock_layer_wise_optim.load_state_dict_from_file
+            del mock_layer_wise_optim.save_state_dict_to_file
 
         mock_dist_init.return_value = False
         mock_exists.return_value = True
@@ -6427,6 +6451,7 @@ class TestLayerWiseOptimizerCheckpointing:
         mock_state_dict = {
             "checkpoint_version": 3.0,
             "model": {"param": "value"},
+            "optimizer": {"param_groups": []},
             "opt_param_scheduler": {"max_lr": 0.001},
         }
         # Return CheckpointType.LOCAL to trigger the LayerWise load path
@@ -6460,11 +6485,15 @@ class TestLayerWiseOptimizerCheckpointing:
                 pg_collection=mock_pg_collection,
             )
 
-        mock_get_data_distribution_group.assert_called_once_with(
-            mock_pg_collection, load_checkpoint_fixtures["mock_cfg"].model
-        )
-        expected_path = f"{local_ckpt_dir}/layer_wise_optimizer_5.pt"
-        mock_layer_wise_optim.load_state_dict_from_file.assert_called_once_with(expected_path)
+        if file_api:
+            mock_get_data_distribution_group.assert_called_once_with(
+                mock_pg_collection, load_checkpoint_fixtures["mock_cfg"].model
+            )
+            expected_path = f"{local_ckpt_dir}/layer_wise_optimizer_5.pt"
+            mock_layer_wise_optim.load_state_dict_from_file.assert_called_once_with(expected_path)
+            mock_layer_wise_optim.load_state_dict.assert_not_called()
+        else:
+            mock_layer_wise_optim.load_state_dict.assert_called_once_with(mock_state_dict["optimizer"])
 
     @patch("megatron.bridge.training.checkpointing.is_hf_checkpoint_dir", return_value=False)
     @patch("megatron.bridge.training.checkpointing._load_base_checkpoint")
@@ -6512,7 +6541,9 @@ class TestLayerWiseOptimizerCheckpointing:
         """
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
-        mock_layer_wise_optim = Mock(spec=LayerWiseDistributedOptimizer)
+        mock_layer_wise_optim = Mock(
+            spec=list(dir(LayerWiseDistributedOptimizer)) + ["save_state_dict_to_file", "load_state_dict_from_file"]
+        )
         mock_layer_wise_optim.__class__ = LayerWiseDistributedOptimizer
         mock_layer_wise_optim.is_stub_optimizer = False
 
