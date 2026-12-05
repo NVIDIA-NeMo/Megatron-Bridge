@@ -1689,6 +1689,9 @@ class Gemma4OutputLayer(torch.nn.Module):
 
     def forward(self, *args, **kwargs):
         output, bias = super().forward(*args, **kwargs)
+        if self.config.final_logit_softcapping and getattr(self.config, "final_logit_softcapping_in_fp32", False):
+            # HF DiffusionGemma softcaps float32 logits; HF Gemma 4 softcaps in the model dtype.
+            output = output.float()
         output = _logit_softcapping(output, self.config.final_logit_softcapping)
         return output, bias
 
