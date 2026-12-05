@@ -23,6 +23,7 @@ from megatron.core.models.mimo import MimoModel
 from megatron.core.models.mimo.config import MimoModelConfig
 from megatron.core.models.mimo.optimizer import MimoOptimizer, get_mimo_optimizer
 from megatron.core.models.mimo.submodules.vision import VisionModalitySubmodules
+from megatron.core.optimizer import layer_wise_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
@@ -49,6 +50,7 @@ from megatron.bridge.training.train import force_param_sync
 
 
 logger = logging.getLogger(__name__)
+SPLIT_LAYER_WISE_BUFFERS = hasattr(layer_wise_optimizer, "configure_ddp_for_layer_wise_optimizer")
 
 
 class TinyComponent(MegatronModule):
@@ -187,45 +189,64 @@ def build(
             logger.info("%s %s layout: %s", optimizer_name, mode, {original[k]: v for k, v in entries.items()})
         else:
             logger.info("%s %s: no full layout", optimizer_name, mode)
-    # Deliberately construct before asserting the expected layout mode: the old
-    # normalization must fail in Core's real _shard_params_from_layout assertion.
+    # Construct through Core's factory before checking ownership; this must expose
+    # real wrapping/routing failures rather than accepting a mocked optimizer.
     optimizer = get_mimo_optimizer(model, _to_mcore_optimizer_config(optimizer_config))
     for component in components(model):
         if optimizer_name != "adam" and mode == "compact":
-            assert component.full_param_layout is None
-            assert not component.ddp_config.use_distributed_optimizer
+            if SPLIT_LAYER_WISE_BUFFERS:
+                assert component.full_param_layout is not None
+                assert component.ddp_config.use_distributed_optimizer
+                for key, layout in component.full_param_layout.layouts.items():
+                    if key.is_managed_by_layer_wise_optimizer:
+                        assert layout.num_optimizer_shards is None
+            else:
+                assert component.full_param_layout is None
+                assert not component.ddp_config.use_distributed_optimizer
     for module_name, info in optimizer.module_infos.items():
         opt = info.optimizer
         if optimizer_name == "adam" and mode != "replicated":
             children = getattr(opt, "chained_optimizers", [opt])
             assert children and all(isinstance(child, DistributedOptimizer) for child in children)
-        elif optimizer_name != "adam" and mode == "compact":
+        elif optimizer_name != "adam" and mode == "compact" and not SPLIT_LAYER_WISE_BUFFERS:
             assert isinstance(opt, LayerWiseDistributedOptimizer)
             assert not opt.use_buffer_param_sync
-        elif optimizer_name == "muon" and mode == "full":
-            assert isinstance(opt.chained_optimizers[0], LayerWiseDistributedOptimizer)
-            assert opt.chained_optimizers[0].use_buffer_param_sync
-            assert any(isinstance(child, DistributedOptimizer) for child in opt.chained_optimizers)
         if optimizer_name != "adam" and mode != "replicated":
-            layer_wise = opt if mode == "compact" else opt.chained_optimizers[0]
-            owned = [{id(p) for p in shard} for shard in layer_wise.dp_cp_params_list]
+            children = [opt] if isinstance(opt, LayerWiseDistributedOptimizer) else opt.chained_optimizers
+            layer_wise_children = [child for child in children if isinstance(child, LayerWiseDistributedOptimizer)]
+            assert len(layer_wise_children) == 1
+            layer_wise = layer_wise_children[0]
+            if SPLIT_LAYER_WISE_BUFFERS:
+                assert layer_wise.param_layout == ("padded" if mode == "full" else "compact")
+            if optimizer_name == "muon" and mode == "full":
+                if SPLIT_LAYER_WISE_BUFFERS:
+                    assert layer_wise.layerwise_param_sync_via_bucket_group
+                else:
+                    assert layer_wise.use_buffer_param_sync
+                assert any(isinstance(child, DistributedOptimizer) for child in children)
+            owned = [{id(p) for p in shard} for shard in (layer_wise.dp_cp_params_list or [])]
             expert_owned = [{id(p) for p in shard} for shard in (layer_wise.expt_dp_params_list or [])]
             component = model.language_model if module_name == "language" else model.modality_submodules[module_name]
             trainable = {id(p) for p in component.parameters() if p.requires_grad}
             matrices = {
                 identity for identity in trainable if original[identity].endswith((".linear.weight", ".second.weight"))
             }
-            assert set.union(*owned, *expert_owned) == (trainable if mode == "compact" else matrices)
-            assert not owned[0].intersection(owned[1])
+            expected_owned = (
+                matrices if optimizer_name == "muon" and (SPLIT_LAYER_WISE_BUFFERS or mode == "full") else trainable
+            )
+            assert set().union(*owned, *expert_owned) == expected_owned
+            assert sum(map(len, owned)) == len(set().union(*owned))
             # Expert fallback groups change the compact packing order; they need
             # complete/disjoint ownership, not a matrix on every dense-DP shard.
             if matrices and fallback_case is None:
                 assert all(shard.intersection(matrices) for shard in owned)
             if expert_owned:
-                assert not expert_owned[0].intersection(expert_owned[1])
+                assert sum(map(len, expert_owned)) == len(set().union(*expert_owned))
                 assert set[int]().union(*owned).isdisjoint(set[int]().union(*expert_owned))
                 assert set.union(*expert_owned) == {
-                    id(p) for p in component.parameters() if p.requires_grad and not getattr(p, "allreduce", True)
+                    id(p)
+                    for p in component.parameters()
+                    if id(p) in expected_owned and not getattr(p, "allreduce", True)
                 }
     logger.info("%s %s optimizers: %s", optimizer_name, mode, [type(o).__name__ for o in optimizer.chained_optimizers])
     return model, optimizer

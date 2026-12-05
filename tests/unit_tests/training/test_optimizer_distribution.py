@@ -26,6 +26,29 @@ from megatron.bridge.training.utils.optimizer_utils import (
 pytestmark = pytest.mark.unit
 
 
+def test_training_record_callback_syncs_without_removed_ddp_config_field(tmp_path):
+    import torch
+
+    from tests.functional_tests.training import muon_distributed_checkpoint as checkpoint_test
+
+    callback = checkpoint_test.RecordTraining(tmp_path)
+    parameter = torch.tensor([1.0])
+    chunk = Mock()
+    chunk.ddp_config = SimpleNamespace()  # No param_sync_via_bucket_group on modern Core.
+    chunk.named_parameters.return_value = [("weight", parameter)]
+    context = SimpleNamespace(
+        model=[chunk], optimizer=Mock(), state=SimpleNamespace(train_state=SimpleNamespace(step=6))
+    )
+    with (
+        patch.object(checkpoint_test, "force_param_sync") as sync,
+        patch("torch.distributed.get_rank", return_value=0),
+    ):
+        callback.on_train_end(context)
+    sync.assert_called_once_with(context.model, context.optimizer)
+    weights = torch.load(tmp_path / "weights-rank0.pt", weights_only=True)
+    torch.testing.assert_close(weights["0.weight"], parameter, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("name", ["muon", "dist_muon", "adaptive_muon", "soap", "lion"])
 @pytest.mark.parametrize("source", ["optimizer", "ddp", "layerwise"])
 def test_distributed_emerging_optimizer_normalization(name, source):

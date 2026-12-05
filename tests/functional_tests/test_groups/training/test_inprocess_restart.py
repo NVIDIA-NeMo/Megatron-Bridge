@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from megatron.core.distributed import DistributedDataParallelConfig
 
 from megatron.bridge.models.gpt_provider import GPTModelProvider
+from megatron.bridge.training import inprocess_restart as restart_module
 from megatron.bridge.training.config import (
     CheckpointConfig,
     ConfigContainer,
@@ -210,6 +211,10 @@ def build_test_config(
     )
 
 
+@pytest.mark.skipif(
+    restart_module.inprocess is None,
+    reason="Requires nvidia_resiliency_ext.inprocess, removed in NVRx 0.7.1",
+)
 class TestInProcessRestartIntegration:
     """Integration tests for in-process restart functionality."""
 

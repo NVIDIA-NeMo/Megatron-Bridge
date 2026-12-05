@@ -53,11 +53,9 @@ class RecordTraining(Callback):
         torch.testing.assert_close(before, after, rtol=0, atol=0)
 
     def on_train_end(self, context: CallbackContext) -> None:
-        # Non-overlapped compact LayerWise synchronizes in optimizer.step(); its
-        # DDP buckets do not implement parameter synchronization.
-        sync_chunks = [chunk for chunk in context.model if chunk.ddp_config.param_sync_via_bucket_group]
-        if sync_chunks:
-            force_param_sync(sync_chunks, context.optimizer)
+        # Core dispatches sync per bucket group, including mixed LayerWise/DistOpt
+        # chunks. Use the same synchronization path as the checkpoint assertion.
+        force_param_sync(context.model, context.optimizer)
         rank = torch.distributed.get_rank()
         self.output.mkdir(parents=True, exist_ok=True)
         tensors = {
