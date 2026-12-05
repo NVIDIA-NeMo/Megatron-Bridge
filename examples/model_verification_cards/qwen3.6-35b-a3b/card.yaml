@@ -11,11 +11,11 @@ summary: >
   RedPajama2 pretraining through the early, unoptimized Qwen3.5 text
   35B-A3B library recipe, warm-started from this model's language weights,
   reaches 240.070 model TFLOP/s/GPU against a roughly 400 TFLOP/s/GPU BF16
-  readiness target. Checkpoint resume is explicitly
-  unverified pending a full-model rerun. This card otherwise verifies conversion,
+  readiness target. Checkpoint resume is verified on GB300 only; on H100
+  it is explicitly unverified pending a full-model rerun. This card otherwise verifies conversion,
   inference, SFT, long-context SFT, and PEFT.
 
-  Supplementary Qwen3.5-35B-A3B validation of the shared Hybrid implementation is retained below: conversion, forward correlation, inference, 100-step training and checkpoint resume on GB300 with NeMo 26.10. Qwen3.6 statuses and its NeMo 26.06 verification provenance are unchanged by that validation; on GB300, Qwen3.6 SFT, SFT export and inference, long-context SFT and PEFT are verified and its pretrain and checkpoint resume remain pending. Canonical performance after the rotary graph fix remains unverified.
+  Supplementary Qwen3.5-35B-A3B validation of the shared Hybrid implementation is retained below: conversion, forward correlation, inference, 100-step training and checkpoint resume on GB300 with NeMo 26.10. Qwen3.6 statuses and its NeMo 26.06 verification provenance are unchanged by that validation; on GB300, Qwen3.6 pretrain, checkpoint resume, SFT, SFT export and inference, long-context SFT and PEFT are verified. Canonical performance after the rotary graph fix remains unverified.
 verification_index:
   model_level:
     verified:
@@ -46,12 +46,11 @@ verification_index:
         - checkpoint_resume
     GB300:
       verified:
+        - pretrain
         - sft
         - sft_export_inference
         - sft_long_context
         - peft
-      unverified:
-        - pretrain
         - checkpoint_resume
 model:
   hf_id: Qwen/Qwen3.6-35B-A3B
@@ -312,11 +311,11 @@ items:
         exits successfully.
 
     GB300:
-      status: unverified
-      last_verified: null
+      status: verified
+      last_verified: 2026-12-01
       precision: bf16
+      bridge_commit: 0912fa4720385f0275f9a31bdd4fbfbcb69669e0  # pragma: allowlist secret
       enabled_features:
-        moe_dispatcher: hybridep
         cuda_graph:
           implementation: transformer_engine
           scopes:
@@ -326,13 +325,13 @@ items:
       command: |
         ./scripts/training/train.sh --nodes 4 --gpus-per-node 4 --wait --recipe qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config --mode pretrain --dataset energon --pretrained_checkpoint work/model-verification/qwen3.6-35b-a3b/imported-megatron/iter_0000000 --max_steps 100 --warmup_iters 40 --lr 3e-4 --min_lr 3e-5 dataset.path=work/data/medpix/energon-pinned dataset.task_encoder.hf_processor_path=Qwen/Qwen3.6-35B-A3B dataset.task_encoder.hf_processor_revision=995ad96eacd98c81ed38be0c5b274b04031597b0 dataset.task_encoder.max_pixels=200704 dataset.do_validation=false dataset.pad_to_max_length=true scheduler.lr_decay_iters=100 checkpoint.load=null --save_dir work/model-verification/qwen3.6-35b-a3b/pretrain/checkpoints --save_interval 50 validation.eval_iters=0 validation.eval_interval=0 logger.log_interval=1 logger.log_throughput=true logger.save_config_filepath=work/model-verification/qwen3.6-35b-a3b/pretrain/resolved-config.yaml
       metrics:
-        initial_loss: null
-        final_loss: null
-        last_10_steps_step_time_ms_avg: null
-        last_10_steps_model_tflops_per_gpu_avg: null
-        last_10_steps_tokens_per_second_per_gpu_avg: null
+        initial_loss: 2.028771
+        final_loss: 0.03174543
+        last_10_steps_step_time_ms_avg: 20066.880
+        last_10_steps_model_tflops_per_gpu_avg: 599.680
+        last_10_steps_tokens_per_second_per_gpu_avg: 26127.031
       expected_result: |-
-        Qwen3.6 on GB300 is unverified; the command above has not been executed for its pinned weights. Build its Energon input first with uv run python tutorials/data/energon/prepare_medpix_data.py --output-dir work/data/medpix/energon-pinned --revision 69eb219d477ab8699296da1fd6b89beb768042d3 --train-rows all, which packages every training row of mmoukouba/MedPix-VQA at that revision; checkpoint_resume reuses it.
+        Qwen3.6 on 16 GB300 GPUs at this item's Bridge commit: the command above, warm-started from the card's imported-megatron checkpoint, completed all 100 MedPix-VQA continuation steps with finite losses and zero skipped or NaN iterations, and saved checkpoints at steps 50 and 100. The persisted runtime config records TP1/PP1/CP1/EP4/ETP1, sequence length 4096 and MBS4/GBS2048. Metrics average steps 91-100; token-slot throughput uses 4096 times GBS2048 per step. The imported-megatron checkpoint was produced by the hf_to_megatron_gpu command at this same Bridge commit. At this commit the recipe dispatches MoE tokens with NCCL EP, so no HybridEP dispatcher is recorded. Build its Energon input first with uv run python tutorials/data/energon/prepare_medpix_data.py --output-dir work/data/medpix/energon-pinned --revision 69eb219d477ab8699296da1fd6b89beb768042d3 --train-rows all, which packages every training row of mmoukouba/MedPix-VQA at that revision; checkpoint_resume reuses it. Run on a NeMo nightly base container (2026-12-01). This is a bounded VQA continuation, not the RedPajama2 or DataComp pretraining cohorts and not full convergence.
 
         Supplementary shared-Hybrid-implementation validation only: Qwen/Qwen3.5-35B-A3B, revision 59d61f3ce65a6d9863b86d2e96597125219dc754, NeMo 26.10. These observations do not verify the Qwen3.6 checkpoint. Bridge commit: ad196b9a6d14ef62979fc8532af62a7d6ea0fe66. Verified on 2026-11-04.
         Executed Qwen3.5 command(s):
@@ -711,26 +710,27 @@ items:
         run saves a middle checkpoint and a fresh continuation restores its
         model, optimizer, scheduler, RNG, and Energon data-order state.
     GB300:
-      status: unverified
-      last_verified: null
+      status: verified
+      last_verified: 2026-12-01
       precision: bf16
+      bridge_commit: 0912fa4720385f0275f9a31bdd4fbfbcb69669e0  # pragma: allowlist secret
       depends_on: pretrain
       command: |
         ./scripts/training/train.sh --nodes 4 --gpus-per-node 4 --wait --recipe qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config --mode pretrain --dataset energon --max_steps 100 --warmup_iters 40 --lr 3e-4 --min_lr 3e-5 dataset.path=work/data/medpix/energon-pinned dataset.task_encoder.hf_processor_path=Qwen/Qwen3.6-35B-A3B dataset.task_encoder.hf_processor_revision=995ad96eacd98c81ed38be0c5b274b04031597b0 dataset.task_encoder.max_pixels=200704 dataset.do_validation=false dataset.pad_to_max_length=true scheduler.lr_decay_iters=100 --load_dir work/model-verification/qwen3.6-35b-a3b/pretrain/checkpoints checkpoint.ckpt_step=50 --save_dir work/model-verification/qwen3.6-35b-a3b/resume/checkpoints --save_interval 50 validation.eval_iters=0 validation.eval_interval=0 logger.log_interval=1 logger.log_throughput=true logger.save_config_filepath=work/model-verification/qwen3.6-35b-a3b/resume/resolved-config.yaml
       metrics:
-        initial_loss: null
-        final_loss: null
-        last_10_steps_step_time_ms_avg: null
-        last_10_steps_model_tflops_per_gpu_avg: null
-        last_10_steps_tokens_per_second_per_gpu_avg: null
+        initial_loss: 0.1842192
+        final_loss: 0.03169198
+        last_10_steps_step_time_ms_avg: 20588.570
+        last_10_steps_model_tflops_per_gpu_avg: 585.520
+        last_10_steps_tokens_per_second_per_gpu_avg: 25465.003
       resume_comparison:
         reference_item: pretrain
         sentinel_steps: [51, 100]
         loss_relative_tolerance: 1.0e-2
         loss_absolute_tolerance: 1.0e-6
-        sentinels_match: null
+        sentinels_match: true
       expected_result: |-
-        Qwen3.6 on GB300 is unverified; the command above has not been executed for its pinned weights.
+        Qwen3.6 on 16 GB300 GPUs at this item's Bridge commit, the same commit and base container as the GB300 pretrain reference: the command above restored the pretrain step-50 model, optimizer and RNG state and completed steps 51-100 with finite losses and zero skipped or NaN iterations, and step 100 saved the final checkpoint to the separate resume root. At step 51 the resumed LM and MTP losses equal the reference at logged precision, and at step 100 both are within the declared relative-plus-absolute tolerance, so both sentinels pass. One LM and six MTP values among the 50 shared steps exceed that bound; this does not establish step-by-step numerical parity. Metrics average steps 91-100. Run on a NeMo nightly base container (2026-12-01).
 
         Supplementary shared-Hybrid-implementation validation only: Qwen/Qwen3.5-35B-A3B, revision 59d61f3ce65a6d9863b86d2e96597125219dc754, NeMo 26.10. These observations do not verify the Qwen3.6 checkpoint. Bridge commit: ad196b9a6d14ef62979fc8532af62a7d6ea0fe66. Verified on 2026-11-04.
         Executed Qwen3.5 command(s):

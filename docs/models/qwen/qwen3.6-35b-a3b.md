@@ -128,10 +128,10 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </span>
       <span class="verification-combination-meta">BF16</span>
     </button>
-    <button type="button" class="verification-combination" data-capability="pretrain" data-precision="bf16" data-hardware="GB300" data-status="unverified" data-entry="qwen3-6-35b-a3b-pretrain-gb300" aria-controls="qwen3-6-35b-a3b-pretrain-gb300" aria-pressed="false">
+    <button type="button" class="verification-combination" data-capability="pretrain" data-precision="bf16" data-hardware="GB300" data-status="verified" data-entry="qwen3-6-35b-a3b-pretrain-gb300" aria-controls="qwen3-6-35b-a3b-pretrain-gb300" aria-pressed="false">
       <span class="verification-combination-heading">
         <strong>Pretrain · GB300</strong>
-        <span class="verification-status verification-status--unverified" title="Unverified">○ Unverified</span>
+        <span class="verification-status verification-status--verified" title="Verified">✓ Verified</span>
       </span>
       <span class="verification-combination-meta">BF16</span>
     </button>
@@ -438,35 +438,35 @@ GPU export completed on four GB300 GPUs at TP1/PP1/EP4/ETP1. All 1,811 keys and 
     <article id="qwen3-6-35b-a3b-pretrain-gb300" class="verification-model-detail" data-entry-detail="qwen3-6-35b-a3b-pretrain-gb300" tabindex="-1">
       <header class="verification-model-detail-heading">
         <h4>Pretrain · GB300</h4>
-        <span class="verification-status verification-status--unverified" title="Unverified">○ Unverified</span>
+        <span class="verification-status verification-status--verified" title="Verified">✓ Verified</span>
       </header>
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>GB300</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>—</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-01</dd></div>
       </dl>
       <section class="verification-recorded-metrics">
         <h5>Recorded metrics</h5>
         <dl class="verification-metric-list">
           <div>
             <dt>Initial loss</dt>
-            <dd>None</dd>
+            <dd>2.028771</dd>
           </div>
           <div>
             <dt>Final loss</dt>
-            <dd>None</dd>
+            <dd>0.03174543</dd>
           </div>
           <div>
             <dt>Step time · last 10 avg</dt>
-            <dd>None ms</dd>
+            <dd>20,066.880 ms</dd>
           </div>
           <div>
             <dt>Model throughput · last 10 avg</dt>
-            <dd>None TFLOP/s/GPU</dd>
+            <dd>599.680 TFLOP/s/GPU</dd>
           </div>
           <div>
             <dt>Token throughput · last 10 avg</dt>
-            <dd>None tokens/s/GPU</dd>
+            <dd>26,127.031 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -482,7 +482,7 @@ GPU export completed on four GB300 GPUs at TP1/PP1/EP4/ETP1. All 1,811 keys and 
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>Qwen3.6 on GB300 is unverified; the command above has not been executed for its pinned weights. Build its Energon input first with uv run python tutorials/data/energon/prepare_medpix_data.py --output-dir work/data/medpix/energon-pinned --revision 69eb219d477ab8699296da1fd6b89beb768042d3 --train-rows all, which packages every training row of mmoukouba/MedPix-VQA at that revision; checkpoint_resume reuses it.
+        <p>Qwen3.6 on 16 GB300 GPUs at this item&#x27;s Bridge commit: the command above, warm-started from the card&#x27;s imported-megatron checkpoint, completed all 100 MedPix-VQA continuation steps with finite losses and zero skipped or NaN iterations, and saved checkpoints at steps 50 and 100. The persisted runtime config records TP1/PP1/CP1/EP4/ETP1, sequence length 4096 and MBS4/GBS2048. Metrics average steps 91-100; token-slot throughput uses 4096 times GBS2048 per step. The imported-megatron checkpoint was produced by the hf_to_megatron_gpu command at this same Bridge commit. At this commit the recipe dispatches MoE tokens with NCCL EP, so no HybridEP dispatcher is recorded. Build its Energon input first with uv run python tutorials/data/energon/prepare_medpix_data.py --output-dir work/data/medpix/energon-pinned --revision 69eb219d477ab8699296da1fd6b89beb768042d3 --train-rows all, which packages every training row of mmoukouba/MedPix-VQA at that revision; checkpoint_resume reuses it. Run on a NeMo nightly base container (2026-12-01). This is a bounded VQA continuation, not the RedPajama2 or DataComp pretraining cohorts and not full convergence.
 
 Supplementary shared-Hybrid-implementation validation only: Qwen/Qwen3.5-35B-A3B, revision 59d61f3ce65a6d9863b86d2e96597125219dc754, NeMo 26.10. These observations do not verify the Qwen3.6 checkpoint. Bridge commit: ad196b9a6d14ef62979fc8532af62a7d6ea0fe66. Verified on 2026-11-04.
 Executed Qwen3.5 command(s):
