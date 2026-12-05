@@ -380,7 +380,7 @@ class TestGetModel:
     @patch("megatron.bridge.models.model_provider._create_model")
     @patch("megatron.bridge.models.model_provider._print_num_params")
     @patch("megatron.bridge.models.model_provider.correct_amax_history_if_needed")
-    @patch("megatron.bridge.models.model_provider._ddp_wrap")
+    @patch("megatron.bridge.models.model_provider._ddp_wrap", autospec=True)
     @patch("megatron.bridge.models.model_provider.get_model_config")
     def test_get_model_basic(
         self,

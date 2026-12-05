@@ -1398,7 +1398,8 @@ def save_checkpoint(
     # Checkpoint name.
     checkpoint_name = get_checkpoint_name(save_dir, train_state.step, release=False)
 
-    # Save LayerWiseDistributedOptimizer state - only for 'torch' (local) checkpoints.
+    # Older Core versions save LayerWise optimizer state in separate per-rank files
+    # for 'torch' (local) checkpoints. Newer Core embeds it in the normal state dict.
     # For torch_dist/fsdp_dtensor formats, optimizer state is already included in the
     # distributed checkpoint via optimizer.sharded_state_dict(), so writing separate
     # per-rank files is unnecessary and the files would never be loaded on resume.
@@ -3402,7 +3403,7 @@ def _load_checkpoint_from_path(
                     and hasattr(optimizer, "load_state_dict_from_file")
                     and ckpt_type == CheckpointType.LOCAL
                 ):
-                    # Local checkpoints save LayerWiseDistributedOptimizer state to a
+                    # Older Core saves local LayerWiseDistributedOptimizer state to a
                     # separate per-rank file at the base local checkpoint directory rather
                     # than embedding it in the sharded distributed checkpoint.
                     # Load it back from that file here.
