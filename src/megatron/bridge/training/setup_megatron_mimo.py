@@ -21,7 +21,6 @@ from megatron.core.optimizer.optimizer_config import OptimizerConfig as MCoreOpt
 from megatron.core.pipeline_parallel.multimodule_communicator import MultiModulePipelineCommunicator
 from megatron.core.utils import get_model_config
 
-from megatron.bridge.models.common.optimizer_layout import uses_padded_layer_wise_layout
 from megatron.bridge.training.checkpointing import CheckpointLoadContext, CheckpointManager, create_checkpoint_manager
 from megatron.bridge.training.megatron_mimo_parallel_utils import (
     build_pg_collection_for_schedule,
@@ -31,7 +30,7 @@ from megatron.bridge.training.megatron_mimo_parallel_utils import (
 )
 from megatron.bridge.training.state import GlobalState
 from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists, is_hf_checkpoint_dir
-from megatron.bridge.training.utils.optimizer_utils import uses_layer_wise_optimizer
+from megatron.bridge.training.utils.optimizer_utils import uses_layer_wise_optimizer, uses_padded_layer_wise_layout
 
 
 if TYPE_CHECKING:

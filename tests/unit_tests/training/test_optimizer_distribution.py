@@ -7,7 +7,6 @@ from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 
-from megatron.bridge.models.common.optimizer_layout import uses_padded_layer_wise_layout
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.bridge.training.comm_overlap import CommOverlapConfig
 from megatron.bridge.training.config import (
@@ -20,6 +19,7 @@ from megatron.bridge.training.utils.optimizer_utils import (
     normalize_optimizer_config,
     uses_distributed_optimizer,
     uses_layer_wise_optimizer,
+    uses_padded_layer_wise_layout,
 )
 
 

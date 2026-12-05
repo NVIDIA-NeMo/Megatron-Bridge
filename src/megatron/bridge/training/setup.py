@@ -42,7 +42,6 @@ from megatron.core.utils import get_model_config
 from megatron.training.models.base import ModelConfig
 
 from megatron.bridge.data.loaders import build_train_valid_test_datasets_for_num_epochs, setup_data_iterators
-from megatron.bridge.models.common.optimizer_layout import uses_padded_layer_wise_layout
 from megatron.bridge.models.gpt.gpt_builder import GPTModelConfig
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.bridge.models.hybrid.hybrid_builder import HybridModelConfig
@@ -83,7 +82,7 @@ from megatron.bridge.training.tensor_inspect import (
 from megatron.bridge.training.tokenizers.tokenizer import build_tokenizer
 from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists, is_hf_checkpoint_dir
 from megatron.bridge.training.utils.log_utils import append_to_progress_log, barrier_and_log, setup_logging
-from megatron.bridge.training.utils.optimizer_utils import uses_layer_wise_optimizer
+from megatron.bridge.training.utils.optimizer_utils import uses_layer_wise_optimizer, uses_padded_layer_wise_layout
 from megatron.bridge.training.utils.train_utils import (
     initialize_dsa_indexer_metric_tracker,
     start_memory_history_recording,
