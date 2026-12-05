@@ -53,5 +53,9 @@ def normalize_optimizer_config(config: OptimizerConfig, *, ddp_use_distributed_o
         config.use_layer_wise_distributed_optimizer = True
     if config.use_layer_wise_distributed_optimizer:
         config.use_distributed_optimizer = False
+        if hasattr(config, "layer_wise_param_layout") and hasattr(config, "use_layer_wise_param_layout"):
+            # Bridge keeps its existing boolean option. Match the new MCore
+            # optimizer's layout to the translated builder/DDP argument.
+            config.layer_wise_param_layout = "padded" if config.use_layer_wise_param_layout else "compact"
         if config.overlap_param_gather_with_optimizer_step:
             raise ValueError("Layer-wise optimizers do not support overlap_param_gather_with_optimizer_step.")

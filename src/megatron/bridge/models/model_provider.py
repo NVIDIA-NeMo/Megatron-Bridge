@@ -20,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Generic, Mapping, Self, TypedDict, TypeVar, Union
 
+from megatron.bridge.models.common.optimizer_layout import mcore_layer_wise_layout_kwargs
 from megatron.bridge.models.common.unimodal import _ddp_wrap, _print_num_params
 
 
@@ -143,6 +144,8 @@ def build_distributed_models(
     if mixed_precision_wrapper is not None:
         kwargs["mixed_precision_wrapper"] = partial(_wrap_keeping_float32_tensors, mixed_precision_wrapper)
     builder = model_config.get_builder_cls()(model_config)
+    if "use_layer_wise_param_layout" in kwargs:
+        kwargs.update(mcore_layer_wise_layout_kwargs(kwargs.pop("use_layer_wise_param_layout")))
     return builder.build_distributed_models(pg_collection=pg_collection, **kwargs)
 
 
@@ -801,8 +804,8 @@ def get_model(
             use_megatron_fsdp=use_megatron_fsdp,
             use_torch_fsdp2=use_torch_fsdp2,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            use_layer_wise_param_layout=use_layer_wise_param_layout,
             pg_collection=pg_collection,
+            **mcore_layer_wise_layout_kwargs(use_layer_wise_param_layout),
         )
 
     return model

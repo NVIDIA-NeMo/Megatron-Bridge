@@ -21,6 +21,7 @@ from megatron.core.optimizer.optimizer_config import OptimizerConfig as MCoreOpt
 from megatron.core.pipeline_parallel.multimodule_communicator import MultiModulePipelineCommunicator
 from megatron.core.utils import get_model_config
 
+from megatron.bridge.models.common.optimizer_layout import uses_padded_layer_wise_layout
 from megatron.bridge.training.checkpointing import CheckpointLoadContext, CheckpointManager, create_checkpoint_manager
 from megatron.bridge.training.megatron_mimo_parallel_utils import (
     build_pg_collection_for_schedule,
@@ -192,7 +193,7 @@ def setup_megatron_mimo(
 
     megatron_mimo_provider = cfg.model
     if use_layer_wise_param_layout is None:
-        use_layer_wise_param_layout = getattr(cfg.optimizer, "use_layer_wise_param_layout", False)
+        use_layer_wise_param_layout = uses_padded_layer_wise_layout(cfg.optimizer)
     model, megatron_mimo_infra = build_megatron_mimo_model(
         megatron_mimo_provider,
         ddp_config=cfg.ddp,
