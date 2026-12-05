@@ -70,7 +70,8 @@ def initialize_megatron(
     get_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]] = None,
     get_position_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]] = None,
     restart_store: Optional[torch.distributed.Store] = None,
-) -> Callable[[], None] | ProcessGroupCollection | None:
+    pg_collection: ProcessGroupCollection | None = None,
+) -> Callable[[], ProcessGroupCollection] | ProcessGroupCollection | None:
     """Initialize Megatron core components and distributed setup.
 
     Sets up logging, initializes distributed environment (torch.distributed),
@@ -83,10 +84,11 @@ def initialize_megatron(
         get_embedding_ranks: Optional function to determine embedding layer ranks.
         get_position_embedding_ranks: Optional function to determine position embedding ranks.
         restart_store: Optional store for in-process restart.
+        pg_collection: Retained collection when reusing an initialized standard Core grid.
 
     Returns:
-        An optional callable to finish MPU initialization if lazy_mpu_init is True,
-        otherwise None.
+        The initialized process-group collection, a callable returning it when
+        lazy_mpu_init is True, or None when skip_mpu_initialization is True.
     """
 
     if not allow_no_cuda:
@@ -145,6 +147,7 @@ def initialize_megatron(
         skip_mpu_initialization=skip_mpu_initialization,
         restart_store=restart_store,
         use_inprocess_restart=use_inprocess_restart,
+        pg_collection=pg_collection,
     )
 
     # Compile dataset helpers after distributed initialization
@@ -176,7 +179,8 @@ def torch_dist_init(
     skip_mpu_initialization: bool,
     restart_store: Optional[torch.distributed.Store] = None,
     use_inprocess_restart: bool = False,
-) -> Callable[[], None] | ProcessGroupCollection | None:
+    pg_collection: ProcessGroupCollection | None = None,
+) -> Callable[[], ProcessGroupCollection] | ProcessGroupCollection | None:
     """Initialize torch.distributed and dependent components.
 
     Handles the core distributed setup, including process group initialization,
@@ -191,11 +195,14 @@ def torch_dist_init(
         num_distributed_optimizer_instances: Number of parallel optimizer instances.
         get_embedding_ranks: Optional function to determine embedding layer ranks.
         get_position_embedding_ranks: Optional function to determine position embedding ranks.
-        skip_mpu_initialization: If True, returns a function to finish MPU setup later.
+        skip_mpu_initialization: If True, skip model-parallel initialization.
+        restart_store: Optional store for in-process restart.
+        use_inprocess_restart: Whether in-process restart is enabled.
+        pg_collection: Retained collection when reusing an initialized standard Core grid.
 
     Returns:
-        An optional callable to finish MPU initialization if skip_mpu_initialization
-        or lazy_mpu_init is True, otherwise None.
+        The initialized process-group collection, a callable returning it when
+        lazy_mpu_init is True, or None when skip_mpu_initialization is True.
     """
 
     # Reset process-wide logging selection when initializing another training run.
@@ -203,7 +210,7 @@ def torch_dist_init(
 
     def finish_mpu_init() -> ProcessGroupCollection:
         # Pytorch distributed.
-        pg_collection = _initialize_distributed(
+        initialized_pg_collection = _initialize_distributed(
             model_config=model_config.transformer
             if isinstance(model_config, (GPTModelConfig, HybridModelConfig))
             else model_config,
@@ -213,6 +220,7 @@ def torch_dist_init(
             get_position_embedding_ranks=get_position_embedding_ranks,
             restart_store=restart_store,
             use_inprocess_restart=use_inprocess_restart,
+            pg_collection=pg_collection,
         )
         _bind_cuda_context_on_autograd_worker()
 
@@ -225,12 +233,12 @@ def torch_dist_init(
             rng_config.te_rng_tracker,
             rng_config.inference_rng_tracker,
             use_cudagraphable_rng=(model_config.cuda_graph_impl != "none"),
-            pg_collection=pg_collection,
+            pg_collection=initialized_pg_collection,
         )
 
         if model_config.num_moe_experts is not None:
             MoEAuxLossAutoScaler.set_loss_scale(torch.ones(1, device=torch.cuda.current_device()))
-        return pg_collection
+        return initialized_pg_collection
 
     if skip_mpu_initialization:
         return None
@@ -414,6 +422,7 @@ def _create_pg_collection(
     num_distributed_optimizer_instances: int,
     get_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]] = None,
     get_position_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]] = None,
+    create_separate_param_all_gather_groups: bool = False,
     world_size: int = None,
     rank_offset: int = None,
     save_grid: bool = False,
@@ -506,7 +515,7 @@ def _create_pg_collection(
     embd_pg = None
     pos_embd_pg = None
     # Enumerate ranks per PP group
-    pp_rank_lists = grid._gen_rank_enum(["pp"])
+    pp_rank_lists = grid.get_rank_enum(["pp"])
     # Determine embedding ranks for each pp group
     embedding_rank_lists: list[list[int]] = []
     pos_embedding_rank_lists: list[list[int]] = []
@@ -541,6 +550,29 @@ def _create_pg_collection(
         # combine tp-ep-pp ranks across the intra-partial DP slice.
         intra_dist_opt_pg = expert_grid.create_pg(["tp", "ep", inner_dp_dim, "pp"])
 
+    # Separate communicators let parameter all-gather overlap gradient reduce-scatter.
+    dp_cp_ag_pg = None
+    expt_dp_ag_pg = None
+    if create_separate_param_all_gather_groups:
+        # create_pg rejects duplicate dimensions; use the public rank enumeration
+        # to create another communicator with the existing group's membership.
+        dp_cp_rank_lists = grid.get_rank_enum(["dp", "cp"])
+        if dp_cp_rank_lists:
+            dp_cp_ag_pg, _ = torch.distributed.new_subgroups_by_enumeration(
+                dp_cp_rank_lists,
+                backend="nccl",
+                group_desc="DATA_PARALLEL_GROUP_WITH_CP_AG",
+            )
+
+        if ep_size > 1:
+            expt_dp_rank_lists = expert_grid.get_rank_enum(dp_group_dims)
+            if expt_dp_rank_lists:
+                expt_dp_ag_pg, _ = torch.distributed.new_subgroups_by_enumeration(
+                    expt_dp_rank_lists,
+                    backend="nccl",
+                    group_desc="EXPERT_DATA_PARALLEL_GROUP_AG",
+                )
+
     # Build ProcessGroupCollection with available groups.
     pg_collection = ProcessGroupCollection(
         tp=tp_pg,
@@ -558,9 +590,11 @@ def _create_pg_collection(
         tp_dp_cp=tp_dp_cp_pg,
         dp=dp_pg,
         dp_cp=dp_cp_pg,
+        dp_cp_ag=dp_cp_ag_pg,
         # GTP is rejected with decentralized process groups, so gtp_remat_size is 1.
         dp_cp_gtp_remat=dp_cp_pg,
         expt_dp=expt_dp_pg,
+        expt_dp_ag=expt_dp_ag_pg,
         # Expert GTP is rejected as well. TE grouped-expert checkpointing reads this group for replica ids.
         expt_dp_gtp_remat=expt_dp_pg,
         intra_dp_cp=dp_cp_pg,
@@ -578,6 +612,7 @@ def _create_dist_train_pgs(
     num_distributed_optimizer_instances: int,
     get_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]],
     get_position_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]],
+    create_separate_param_all_gather_groups: bool = False,
 ) -> DistTrainProcessGroupCollection:
     """Create process group collections for vision and language models for dist train."""
     vision_model_config = copy(model_config)
@@ -600,6 +635,7 @@ def _create_dist_train_pgs(
         world_size=model_config.dist_train.vision_world_size,
         rank_offset=0,
         save_grid=True,
+        create_separate_param_all_gather_groups=create_separate_param_all_gather_groups,
     )
     language_pg_collection = _create_pg_collection(
         language_model_config,
@@ -609,6 +645,7 @@ def _create_dist_train_pgs(
         world_size=model_config.dist_train.language_world_size,
         rank_offset=model_config.dist_train.vision_world_size,
         save_grid=True,
+        create_separate_param_all_gather_groups=create_separate_param_all_gather_groups,
     )
     grid_dict = {"vision_module": vision_model_config.grid, "language_module": language_model_config.grid}
 
@@ -714,6 +751,7 @@ def _initialize_distributed(
     get_position_embedding_ranks: Optional[Callable[[list[int], Optional[int]], list[int]]],
     restart_store: Optional[torch.distributed.Store] = None,
     use_inprocess_restart: bool = False,
+    pg_collection: ProcessGroupCollection | None = None,
 ) -> ProcessGroupCollection:
     """Initialize torch.distributed and core model parallel."""
 
@@ -791,6 +829,8 @@ def _initialize_distributed(
             raise RuntimeError("GTP requires TransformerEngine >= 2.19.")
 
     if dist_config.use_decentralized_pg:
+        if pg_collection is not None:
+            raise ValueError("A retained pg_collection is only supported for the standard Core grid")
         # Use HyperCommGrid to create local parallel groups passed through functions
         # instead of relying on mcore's global parallel state (mpu) variables.
         parallel_state._set_global_memory_buffer()
@@ -800,6 +840,7 @@ def _initialize_distributed(
                 num_distributed_optimizer_instances,
                 get_embedding_ranks=get_embedding_ranks,
                 get_position_embedding_ranks=get_position_embedding_ranks,
+                create_separate_param_all_gather_groups=dist_config.create_separate_param_all_gather_groups,
             )
             return pg_collection
         pg_collection = _create_pg_collection(
@@ -807,6 +848,7 @@ def _initialize_distributed(
             num_distributed_optimizer_instances,
             get_embedding_ranks=get_embedding_ranks,
             get_position_embedding_ranks=get_position_embedding_ranks,
+            create_separate_param_all_gather_groups=dist_config.create_separate_param_all_gather_groups,
         )
         if get_rank_safe() == 0:
             tp = int(model_config.tensor_model_parallel_size)
@@ -819,6 +861,8 @@ def _initialize_distributed(
         # Use the original mcore parallel_state.initialize_model_parallel approach
         if parallel_state.model_parallel_is_initialized():
             print("model parallel is already initialized")
+            if pg_collection is None:
+                pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         else:
             # Guard for main/dev branch submodule compatibility while Bridge pins
             # MCore commits across the Dynamic CP rename.
@@ -839,7 +883,7 @@ def _initialize_distributed(
                 if parameter in _init_mp_params:
                     _optional_kwargs[parameter] = getattr(model_config, attribute, 1)
 
-            parallel_state.initialize_model_parallel(
+            pg_collection = parallel_state.initialize_model_parallel(
                 tensor_model_parallel_size=model_config.tensor_model_parallel_size,
                 pipeline_model_parallel_size=model_config.pipeline_model_parallel_size,
                 virtual_pipeline_model_parallel_size=model_config.virtual_pipeline_model_parallel_size,
@@ -856,6 +900,7 @@ def _initialize_distributed(
                 get_position_embedding_ranks=get_position_embedding_ranks,
                 create_gloo_process_groups=dist_config.use_gloo_process_groups,
                 use_sharp=dist_config.use_sharp,
+                create_separate_param_all_gather_groups=dist_config.create_separate_param_all_gather_groups,
                 high_priority_stream_groups=dist_config.high_priority_stream_groups,
                 sharp_enabled_group=dist_config.sharp_enabled_group,
                 **_optional_kwargs,
@@ -869,8 +914,15 @@ def _initialize_distributed(
                     f"> initialized pipeline model parallel with size "
                     f"{parallel_state.get_pipeline_model_parallel_world_size()}"
                 )
-        # Return a ProcessGroupCollection using mpu process groups
-        return ProcessGroupCollection.use_mpu_process_groups()
+
+        if dist_config.create_separate_param_all_gather_groups:
+            needs_expert_ag = (getattr(model_config, "expert_model_parallel_size", 1) or 1) > 1
+            if pg_collection.dp_cp_ag is None or (needs_expert_ag and pg_collection.expt_dp_ag is None):
+                raise RuntimeError(
+                    "All-gather groups were requested but are missing from the process-group collection. "
+                    "Pass the retained caller-owned pg_collection when reusing its parallel state."
+                )
+        return pg_collection
 
 
 def _set_random_seed(

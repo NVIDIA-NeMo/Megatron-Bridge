@@ -78,6 +78,28 @@ When Megatron FSDP is enabled, Bridge also adjusts some settings
 automatically, including disabling `average_in_collective` and several
 buffer-reuse optimizations that do not match the FSDP path.
 
+### Separate all-gather communicators
+
+For non-hybrid Megatron FSDP v1, request separate parameter all-gather
+communicators to allow overlap with gradient reduce-scatter:
+
+```python
+cfg.dist.create_separate_param_all_gather_groups = True
+```
+
+The standard Core initializer returns a `ProcessGroupCollection` containing the
+ordinary groups and the optional `dp_cp_ag` and `expt_dp_ag` groups. Bridge passes
+this collection to model setup. With `use_decentralized_pg=True`, Bridge creates
+the separate communicators from its explicit grid instead. Expert AG groups are
+created only when expert parallelism is greater than one.
+
+When reusing an initialized standard Core grid, pass the retained collection as
+`pg_collection` to `initialize_megatron`. AG handles have no MPU accessor;
+requesting them without the retained collection raises an error.
+
+Separate AG groups are unsupported with HSDP or HFSDP. To enable overlap,
+also set `cfg.ddp.overlap_param_gather = True`.
+
 ## Compatibility and Caveats
 
 At the configuration level, Megatron FSDP is intended to work with:
