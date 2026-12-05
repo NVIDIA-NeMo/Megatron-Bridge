@@ -156,6 +156,69 @@ def _select_gdn_kernel_backend(cfg: ConfigContainer, backend: Literal["transform
         model.gdn_kernel_backend = backend
 
 
+def _enable_mok_megakernel(cfg: ConfigContainer, backend_config: dict[str, int | float]) -> None:
+    """Run the MoE layers on the Mixture-of-Kittens (MoK) megakernel instead of the native token dispatcher.
+
+    MoK (``moe_megakernel_backend="mok"``, NVIDIA/Megatron-LM#8210 and #8654) runs the token dispatch, the routed
+    experts, the shared expert with Qwen3.5's output gate, and the combine of a MoE layer in one kernel. Megatron-Core
+    still runs the router before it, including the aux loss and forced load balancing. MoK builds no token
+    dispatcher, so the calling recipe's flex/HybridEP settings and HybridEP environment are unused while it runs.
+
+    Clearing ``moe_megakernel_backend`` alone does not return to the native path: Megatron-Core then rejects the
+    remaining ``moe_megakernel_backend_config``, and the ``moe`` graph scope of a dropless MoE layer. The native
+    MXFP8 recipes differ from the MoK recipes only in these settings: no megakernel backend or backend config;
+    ``cuda_graph_modules`` [attn, moe_router, moe_preprocess]; the op fuser with ``moe_mlp_glu_interleave_size`` 32
+    and per-expert weights (``moe_single_grouped_weight`` False); ``NVTE_CUTEDSL_FUSED_GROUPED_MLP=1`` in place of
+    ``NVTE_GROUPED_LINEAR_SINGLE_PARAM=1``; and Hybrid graph pairing where Megatron-Core provides it.
+
+    MUST be called AFTER :func:`_enable_partial_cuda_graphs`, on an MXFP8 or BF16 config whose experts do not use the
+    CuTe DSL fused grouped MLP. When it finalizes the config, Megatron-Core rejects MoK with the Transformer Engine op
+    fuser and with FP8 current scaling, and when it builds the model, with GLU-interleaved expert weights. MoK also
+    needs, and the GB300 recipes provide: TP = expert TP = 1; EP in {1, 4, 8, 16, 32, 64}, with each EP group inside
+    one NVLink domain (the launcher's Slurm segment); PP = 1 for the ``moe`` graph scope; and a multiple of 256 tokens
+    per rank, at least 512. The ``mok`` package must be QiZhangNV/mixture-of-kittens 7a8cfb7 or later, as installed
+    by Megatron-LM's development image and Bridge's ``docker/Dockerfile.ci``: Megatron-Core passes Qwen3.5's
+    shared-expert gate into the kernel, and older builds raise a TypeError at the first MoE forward.
+
+    The MoK fields are assigned without a guard. Bridge's model config rejects a field that its Megatron-Core
+    transformer config does not declare, so on a Megatron-Core without MoK the recipe fails when it is built instead
+    of running the native path.
+
+    Args:
+        cfg: Recipe config to update.
+        backend_config: ``mok.functional.MoKConfig`` options for the recipe's model and layout. The calling recipe
+            explains each value.
+    """
+    model = cfg.model
+    model.moe_megakernel_backend = "mok"
+    model.moe_megakernel_backend_config = dict(backend_config)
+
+    # One routed weight parameter per expert linear layer (Transformer Engine GroupedTensor) instead of one per
+    # expert. MoK's backward walks the routed parameters on the host on every call, and single grouped weights halve
+    # that host time: +7.9% throughput at 35B-A3B on 8 GB300 GPUs with real data. Transformer Engine uses this
+    # layout only with NVTE_GROUPED_LINEAR_SINGLE_PARAM=1 in the recipe environment. Without it, it falls back to
+    # per-expert weights, and MoK refuses them when the model is built. MXFP8 single grouped weights also need
+    # reuse_grad_buf_for_mxfp8_param_ag, which the MXFP8 precision config sets.
+    model.moe_use_grouped_tensor = True
+    model.moe_single_grouped_weight = True
+
+    # Capture each MoE layer's router and MoK in one Transformer Engine graph (the "moe" module), next to the
+    # attention graphs. MoK rejects the moe_router and moe_preprocess modules, whose graphs end between the router and
+    # the megakernel. Megatron-Core captures MoK only if a padding_mask reached the layer in the eager warm-up steps,
+    # because the capture warm-up's identical inputs would otherwise route every token to the same experts, past MoK's
+    # schedule capacity. The GB300 recipes ask their mock VLM data for that mask (dataset.return_padding_mask), which
+    # also keeps the padding positions out of MoE routing; forced load balancing, which these benchmarks use, replaces
+    # the router logits with random ones and is exempt as well. With neither, keep the MoE layers out of the graph
+    # with cuda_graph_modules=[attn].
+    set_cuda_graph_modules(model, ["attn", "moe"])
+    # One graph per Hybrid position. cuda_graph_pair_hybrid_layers, which _enable_partial_cuda_graphs turns on where
+    # Megatron-Core has it, never pairs a MoE layer whose graph contains the megakernel; with MoK it would only start
+    # graphing the Hybrid MTP block, which has not been validated with MoK. Guarded like
+    # enable_hybrid_cuda_graph_pairs, so the field is never invented on a Megatron-Core without it.
+    if hasattr(type(model), "cuda_graph_pair_hybrid_layers") or hasattr(model, "cuda_graph_pair_hybrid_layers"):
+        model.cuda_graph_pair_hybrid_layers = False
+
+
 def _qwen35_vl_post_clear_scope(cfg: ConfigContainer) -> None:
     """Apply Qwen3.5/Qwen3.6-VL post-overrides and clear graph scope."""
     _qwen35_vl_post(cfg)
