@@ -49,6 +49,30 @@ from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
 logger = logging.getLogger(__name__)
 
 
+def te_activation_func_for_layer_spec(*, use_te_activation_func: bool, use_te_op_fuser: bool) -> bool:
+    """Return the ``use_te_activation_func`` value to pass to the Transformer Engine layer spec.
+
+    Megatron-Core's ``MLP.forward`` takes its TE-activation branch whenever
+    ``config.use_te_activation_func`` is set, but ``MLP.__init__`` only builds the TE activation
+    module when the layer spec supplies one. If the spec is built without the flag, a gated MLP
+    applies plain ``F.silu`` to the whole ``linear_fc1`` output without the GLU split, and
+    ``linear_fc2`` receives twice ``ffn_hidden_size`` input features. The flag therefore has to
+    reach the spec builder.
+
+    ``TEFusedMLP`` (``use_transformer_engine_op_fuser``) already builds its TE activation op from
+    ``config.activation_func`` and does not accept a TE activation module in its place, so the
+    spec does not request one in that case.
+
+    Args:
+        use_te_activation_func: Value of ``TransformerConfig.use_te_activation_func``.
+        use_te_op_fuser: Value of ``TransformerConfig.use_transformer_engine_op_fuser``.
+
+    Returns:
+        bool: Whether the layer spec should include a TE activation submodule.
+    """
+    return bool(use_te_activation_func) and not bool(use_te_op_fuser)
+
+
 def transformer_engine_layer_spec(config: "GPTModelProvider") -> ModuleSpec:
     """Create a Transformer Engine layer specification based on the provided config."""
     spec_params = inspect.signature(get_gpt_layer_with_transformer_engine_spec).parameters
@@ -58,6 +82,11 @@ def transformer_engine_layer_spec(config: "GPTModelProvider") -> ModuleSpec:
         kwargs = {}
     if "use_grouped_gemm_for_dense_mlp" in spec_params:
         kwargs["use_grouped_gemm_for_dense_mlp"] = config.dense_grouped_gemm
+    if "use_te_activation_func" in spec_params:
+        kwargs["use_te_activation_func"] = te_activation_func_for_layer_spec(
+            use_te_activation_func=config.use_te_activation_func,
+            use_te_op_fuser=config.use_transformer_engine_op_fuser,
+        )
     return get_gpt_layer_with_transformer_engine_spec(
         num_experts=config.num_moe_experts,
         moe_grouped_gemm=config.moe_grouped_gemm,

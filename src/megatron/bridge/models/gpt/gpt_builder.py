@@ -32,6 +32,7 @@ from megatron.training.models.gpt import GPTModelConfig as MCoreGPTModelConfig
 from megatron.training.models.gpt import default_layer_spec as mcore_default_layer_spec
 from megatron.training.models.gpt import mtp_block_spec
 
+from megatron.bridge.models.gpt_provider import te_activation_func_for_layer_spec
 from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
 from megatron.bridge.models.transformer_config import TransformerConfig
 
@@ -101,10 +102,16 @@ class GPTModelBuilder(MCoreGPTModelBuilder):
 
 def transformer_engine_layer_spec(config: "GPTModelConfig") -> ModuleSpec:
     """Create a Transformer Engine layer specification based on the provided config."""
-    if "use_te_op_fuser" in inspect.signature(get_gpt_layer_with_transformer_engine_spec).parameters:
+    spec_params = inspect.signature(get_gpt_layer_with_transformer_engine_spec).parameters
+    if "use_te_op_fuser" in spec_params:
         kwargs = {"use_te_op_fuser": config.use_transformer_engine_op_fuser}
     else:
         kwargs = {}
+    if "use_te_activation_func" in spec_params:
+        kwargs["use_te_activation_func"] = te_activation_func_for_layer_spec(
+            use_te_activation_func=config.transformer.use_te_activation_func,
+            use_te_op_fuser=config.use_transformer_engine_op_fuser,
+        )
     return get_gpt_layer_with_transformer_engine_spec(
         num_experts=config.transformer.num_moe_experts,
         moe_grouped_gemm=config.transformer.moe_grouped_gemm,

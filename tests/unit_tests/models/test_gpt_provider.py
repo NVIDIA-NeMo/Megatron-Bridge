@@ -642,6 +642,116 @@ class TestGPTModelProvider:
         assert result == "te_spec_unsupported"
         assert "use_grouped_gemm_for_dense_mlp" not in captured
 
+    @pytest.mark.parametrize(
+        ("use_te_activation_func", "use_te_op_fuser", "expected"),
+        [
+            (True, False, True),
+            (False, False, False),
+            # TEFusedMLP builds its own TE activation op and does not accept a TE activation module.
+            (True, True, False),
+            (False, True, False),
+        ],
+    )
+    def test_transformer_engine_layer_spec_forwards_use_te_activation_func(
+        self, use_te_activation_func, use_te_op_fuser, expected
+    ):
+        """The spec builder must receive use_te_activation_func.
+
+        MLP.forward takes its TE-activation branch whenever config.use_te_activation_func is set.
+        Without a TE activation submodule in the spec, a gated MLP then applies plain F.silu to
+        the whole fc1 output and fc2 fails with "GEMM not possible".
+        """
+        from megatron.bridge.models.gpt_provider import transformer_engine_layer_spec
+
+        captured: dict = {}
+
+        def fake_spec(
+            num_experts=None,
+            moe_grouped_gemm=False,
+            qk_layernorm=False,
+            fp8=False,
+            use_te_op_fuser=False,
+            use_te_activation_func=False,
+        ):
+            captured["use_te_op_fuser"] = use_te_op_fuser
+            captured["use_te_activation_func"] = use_te_activation_func
+            return "te_spec"
+
+        provider = GPTModelProvider(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            use_te_activation_func=use_te_activation_func,
+            use_transformer_engine_op_fuser=use_te_op_fuser,
+            bias_activation_fusion=False,
+        )
+
+        with patch(
+            "megatron.bridge.models.gpt_provider.get_gpt_layer_with_transformer_engine_spec",
+            new=fake_spec,
+        ):
+            result = transformer_engine_layer_spec(provider)
+
+        assert result == "te_spec"
+        assert captured["use_te_op_fuser"] is use_te_op_fuser
+        assert captured["use_te_activation_func"] is expected
+
+    def test_transformer_engine_layer_spec_omits_use_te_activation_func_when_unsupported(self):
+        """Older Megatron-Core spec builders without the parameter must not receive the kwarg."""
+        from megatron.bridge.models.gpt_provider import transformer_engine_layer_spec
+
+        captured: dict = {}
+
+        def fake_spec_unsupported(num_experts=None, moe_grouped_gemm=False, qk_layernorm=False, fp8=False):
+            captured["called"] = True
+            return "te_spec_unsupported"
+
+        provider = GPTModelProvider(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            use_te_activation_func=True,
+            bias_activation_fusion=False,
+        )
+
+        with patch(
+            "megatron.bridge.models.gpt_provider.get_gpt_layer_with_transformer_engine_spec",
+            new=fake_spec_unsupported,
+        ):
+            result = transformer_engine_layer_spec(provider)
+
+        assert result == "te_spec_unsupported"
+        assert captured == {"called": True}
+
+    @pytest.mark.parametrize("use_te_activation_func", [True, False])
+    def test_transformer_engine_layer_spec_builds_te_activation_submodule(self, use_te_activation_func):
+        """With the real Megatron-Core spec builder, the dense MLP gets a TE activation submodule
+        exactly when use_te_activation_func is set."""
+        from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+
+        from megatron.bridge.models.gpt_provider import transformer_engine_layer_spec
+
+        if "use_te_activation_func" not in inspect.signature(get_gpt_layer_with_transformer_engine_spec).parameters:
+            pytest.skip("Megatron-Core spec builder does not accept use_te_activation_func")
+
+        provider = GPTModelProvider(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            gated_linear_unit=True,
+            use_te_activation_func=use_te_activation_func,
+            bias_activation_fusion=False,
+        )
+
+        spec = transformer_engine_layer_spec(provider)
+
+        mlp = spec.submodules.mlp
+        mlp_submodules = mlp.keywords["submodules"] if hasattr(mlp, "keywords") else mlp.submodules
+        if use_te_activation_func:
+            assert mlp_submodules.activation_func is not None
+        else:
+            assert mlp_submodules.activation_func is None
+
 
 class TestCallableSpecPpRank:
     """Tests for forwarding pp_rank to callable transformer layer specs."""
