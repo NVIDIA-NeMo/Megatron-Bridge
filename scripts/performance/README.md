@@ -76,6 +76,21 @@ are not convergence-equivalent to the full model or a direct predictor of its en
 They are the only 64-GPU H100 DeepSeek V3 recipes: the full-depth model does not fit on 64 H100 GPUs,
 so use the 1024-GPU H100 recipes for full-depth runs.
 
+### Nemotron 3.5 Super VL GB300 MXFP8
+
+Select `--model_family_name nemotronh_multimodal --model_recipe_name nemotron_35_super_vl --task pretrain
+--gpu gb300 --compute_dtype fp8_mx --num_gpus 64 --domain nemotron_omni` in the performance launcher, together
+with your normal Slurm/container arguments. `--domain nemotron_omni` runs the Nemotron Omni forward step and
+keeps the recipe's dataset.
+
+This benchmark is the library recipe `nemotron_35_super_vl_pretrain_64gpu_gb300_fp8mx_config` on text-only mock
+rows, for 50 steps and without checkpoints. It reads every other setting from the library recipe when it is built,
+so a change to the library recipe changes the benchmark. It does not apply the `_benchmark_common` defaults:
+routing stays natural, the Transformer Engine op fuser stays on, and gradients are reduced in FP32. With text-only
+rows the vision tower does not run. The library recipe's docstring gives its measurements and launch requirements,
+including 16 nodes inside one NVL72 block. `scripts/training/train.sh --recipe` resolves the shared name to the
+library recipe.
+
 ## Setup Instructions
 
 Follow the steps below on a Slurm based login node to launch Megatron-Bridge experiments.
@@ -156,6 +171,7 @@ uv run python scripts/performance/setup_experiment.py \
 - `-m/--model_family_name`: Model family name to use for experiment. E.g. `llama` (not llama3).
 - `-mr/--model_recipe_name`: Model recipe name to use for experiment. E.g. `llama31_405b`.
 - `--use_recipes`: Use model recipes instead of flat performance recipes. Disabled by default.
+- `--domain`: Forward step of a flat performance recipe (`llm`, `vlm`, `qwen3vl`, `nemotron_omni`, `diffusion`). Default `llm`. Every domain except `llm` keeps the recipe's own dataset with `--data mock`.
 - `-nh/--nemo_home`: Directory to expose as `NEMO_HOME` on the compute node. Defaults to `~/.cache/nemo`.
 - `--detach`: Detach the experiment from the terminal. Pass `true` or `false`. Default `true`.
 - `--max_retries`: Maximum number of retries. Default `2`.

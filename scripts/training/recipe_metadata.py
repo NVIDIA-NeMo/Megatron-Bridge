@@ -34,6 +34,7 @@ BENCHMARK_RECIPE_FAMILY_PREFIXES = (
     ("deepseek_", "deepseek"),
     ("gpt_oss_", "gpt_oss"),
     ("muse_glimmer_", "muse_glimmer"),
+    ("nemotron_35_super_vl_", "nemotronh_multimodal"),
     ("nemotron", "nemotronh"),
     ("llama", "llama"),
     ("qwen", "qwen"),
@@ -73,10 +74,14 @@ BENCHMARK_RECIPE_PRECEDENCE_COLLISIONS = frozenset(
     }
 )
 
-# This flattened Qwen recipe is the real-data convergence entry point. The
-# same-named benchmark remains available through scripts/performance.
+# Bare recipe lookup selects the library definition of these names; the
+# same-named benchmarks remain available through scripts/performance. The
+# flattened Qwen recipe is the real-data convergence entry point. The Super VL
+# benchmark is its library recipe on text-only mock rows, so the library recipe
+# stays the training entry point.
 LIBRARY_RECIPE_PRECEDENCE_COLLISIONS: frozenset[str] = frozenset(
     {
+        "nemotron_35_super_vl_pretrain_64gpu_gb300_fp8mx_config",
         "qwen3_30b_a3b_pretrain_8gpu_gb200_fp8mx_config",
     }
 )

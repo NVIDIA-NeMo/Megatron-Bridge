@@ -184,8 +184,11 @@ def parse_cli_args():
     parser.add_argument(
         "--domain",
         type=lower_str,
-        choices=["llm", "vlm", "qwen3vl", "diffusion"],
-        help="Domain to use for experiment.",
+        choices=["llm", "vlm", "qwen3vl", "nemotron_omni", "diffusion"],
+        help=(
+            "Domain to use for experiment. It selects the forward step of a flat performance recipe; "
+            "every domain except `llm` keeps the recipe's own dataset with `--data mock`."
+        ),
         default="llm",
     )
     parser.add_argument(
