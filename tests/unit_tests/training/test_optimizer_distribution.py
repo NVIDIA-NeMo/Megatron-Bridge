@@ -26,6 +26,49 @@ from megatron.bridge.training.utils.optimizer_utils import (
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("tensor_sharded_child", [False, True])
+def test_compact_checkpoint_fixture_keeps_metadata_for_tensor_sharded_child(tmp_path, tensor_sharded_child):
+    from megatron.bridge.training import checkpointing
+    from tests.functional_tests.training import muon_distributed_checkpoint as checkpoint_test
+
+    original_uses_distributed_optimizer = checkpointing._uses_distributed_optimizer
+
+    def check_save_config(cfg, *args, **kwargs):
+        assert not cfg.optimizer.use_layer_wise_param_layout
+        uses_distopt = checkpointing._uses_distributed_optimizer(cfg.optimizer, Mock())
+        assert uses_distopt is tensor_sharded_child
+        metadata = checkpointing._build_sharded_state_dict_metadata(uses_distopt, cfg.checkpoint)
+        assert metadata.get("distrib_optim_sharding_type") == ("dp_reshardable" if tensor_sharded_child else None)
+
+    with (
+        patch.object(checkpoint_test, "_has_distributed_optimizer", return_value=tensor_sharded_child),
+        patch.object(checkpoint_test, "pretrain", side_effect=check_save_config) as pretrain,
+    ):
+        checkpoint_test.run_case(tmp_path, "muon_compact_on")
+    pretrain.assert_called_once()
+    assert checkpointing._uses_distributed_optimizer is original_uses_distributed_optimizer
+
+
+@pytest.mark.parametrize("case", ["muon_compact_resume", "muon_tp2_resume", "muon_pp2_resume"])
+def test_compact_checkpoint_topology_source_is_fully_reshardable(tmp_path, case):
+    from megatron.bridge.training import checkpointing
+    from tests.functional_tests.training import muon_distributed_checkpoint as checkpoint_test
+
+    original_uses_distributed_optimizer = checkpointing._uses_distributed_optimizer
+    with patch.object(checkpoint_test, "pretrain") as pretrain:
+        checkpoint_test.run_case(tmp_path, case)
+    cfg = pretrain.call_args.args[0]
+    assert not cfg.optimizer.use_layer_wise_param_layout
+    if case == "muon_compact_resume":
+        assert cfg.checkpoint.dist_ckpt_optim_fully_reshardable
+        metadata = checkpointing._build_sharded_state_dict_metadata(True, cfg.checkpoint)
+        assert metadata["distrib_optim_sharding_type"] == "fully_reshardable"
+        assert cfg.checkpoint.load == str(tmp_path / "muon_compact_on/checkpoints/iter_0000002")
+    else:
+        assert cfg.checkpoint.load == str(tmp_path / "muon_compact_resume/checkpoints/iter_0000004")
+    assert checkpointing._uses_distributed_optimizer is original_uses_distributed_optimizer
+
+
 def test_training_record_callback_syncs_without_removed_ddp_config_field(tmp_path):
     import torch
 
