@@ -38,7 +38,7 @@ def _model_config(**overrides):
     return SimpleNamespace(**fields)
 
 
-@pytest.mark.parametrize("backend", ["deepep", "hybridep", "ncclep"])
+@pytest.mark.parametrize("backend", ["deepep", "deepepv2", "hybridep", "ncclep"])
 @pytest.mark.parametrize("cuda_available", [False, True])
 def test_apply_preserves_requested_backend_without_cuda_probe(backend, cuda_available):
     config = _model_config(moe_token_dispatcher_type="allgather")
@@ -100,6 +100,11 @@ def test_non_moe_model_is_unchanged(experts):
         ("deepep", 9, "NVIDIA H100"),
         ("deepep", 10, "NVIDIA B200"),
         ("deepep", 10, "NVIDIA B300 SXM6 AC"),
+        ("deepepv2", 9, "NVIDIA H100"),
+        ("deepepv2", 10, "NVIDIA B200"),
+        ("deepepv2", 10, "NVIDIA B300 SXM6 AC"),
+        ("deepepv2", 10, "NVIDIA GB200"),
+        ("deepepv2", 10, "NVIDIA GB300"),
         ("hybridep", 8, "NVIDIA A100"),
         ("hybridep", 9, "NVIDIA H100"),
         ("hybridep", 10, "NVIDIA GB200"),
@@ -128,6 +133,10 @@ def test_supported_backend_validation_does_not_mutate_config(backend, major, dev
         ("deepep", 10, "NVIDIA GB200"),
         ("deepep", 10, "NVIDIA GB300"),
         ("deepep", 11, "NVIDIA Future GPU"),
+        ("deepepv2", 7, "NVIDIA V100"),
+        ("deepepv2", 8, "NVIDIA A100"),
+        ("deepepv2", 11, "NVIDIA Future GPU"),
+        ("deepepv2", 12, "NVIDIA RTX PRO 6000 Blackwell Server Edition"),
         ("hybridep", 11, "NVIDIA Future GPU"),
         ("ncclep", 8, "NVIDIA A100"),
     ],

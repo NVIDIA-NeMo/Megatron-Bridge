@@ -37,7 +37,7 @@ def apply_flex_dispatcher_backend(
 
     Args:
         model_config: Model configuration to update in place.
-        moe_flex_dispatcher_backend: ``deepep``, ``hybridep``, or ``ncclep`` to
+        moe_flex_dispatcher_backend: ``deepep``, ``deepepv2``, ``hybridep``, or ``ncclep`` to
             select flex dispatch; ``None`` explicitly selects alltoall.
 
     Raises:
@@ -47,10 +47,10 @@ def apply_flex_dispatcher_backend(
         model_config.moe_token_dispatcher_type = "alltoall"
         model_config.moe_flex_dispatcher_backend = None
         return
-    if moe_flex_dispatcher_backend not in ("deepep", "hybridep", "ncclep"):
+    if moe_flex_dispatcher_backend not in ("deepep", "deepepv2", "hybridep", "ncclep"):
         raise ValueError(
             f"Unknown flex dispatcher backend: {moe_flex_dispatcher_backend!r}. "
-            "Expected deepep, hybridep, ncclep, or None to explicitly select alltoall."
+            "Expected deepep, deepepv2, hybridep, ncclep, or None to explicitly select alltoall."
         )
 
     num_moe_experts = getattr(model_config, "num_moe_experts", None)
@@ -75,10 +75,10 @@ def validate_flex_dispatcher_backend(model_config: TransformerConfig) -> None:
         ValueError: If flex has no recognized backend or the GPU is unsupported.
     """
     if model_config.moe_token_dispatcher_type == "flex":
-        if model_config.moe_flex_dispatcher_backend not in ("deepep", "hybridep", "ncclep"):
+        if model_config.moe_flex_dispatcher_backend not in ("deepep", "deepepv2", "hybridep", "ncclep"):
             raise ValueError(
                 "moe_token_dispatcher_type='flex' requires moe_flex_dispatcher_backend "
-                f"to be deepep, hybridep, or ncclep; got {model_config.moe_flex_dispatcher_backend!r}. "
+                f"to be deepep, deepepv2, hybridep, or ncclep; got {model_config.moe_flex_dispatcher_backend!r}. "
                 "To use alltoall, explicitly set moe_token_dispatcher_type='alltoall' "
                 "and moe_flex_dispatcher_backend=None."
             )
@@ -97,6 +97,13 @@ def validate_flex_dispatcher_backend(model_config: TransformerConfig) -> None:
                 raise ValueError(
                     f"DeepEP is supported for Ampere, Hopper, and Blackwell (B200/B300) GPUs. "
                     f"Current GPU: {device_properties.name}." + migration_message
+                )
+
+        if model_config.moe_flex_dispatcher_backend == "deepepv2":
+            if device_properties.major not in [9, 10]:
+                raise ValueError(
+                    f"DeepEP v2 is supported for Hopper and Blackwell GPUs. Current GPU: {device_properties.name}."
+                    + migration_message
                 )
 
         if model_config.moe_flex_dispatcher_backend == "hybridep":
