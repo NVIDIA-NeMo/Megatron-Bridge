@@ -350,7 +350,7 @@ class TestPretrainMegatronMIMOSetup:
                 "megatron.bridge.models.megatron_mimo.build_megatron_mimo_model", return_value=(model, infra)
             ) as mock_build_model,
             patch(
-                "megatron.core.models.mimo.optimizer.get_mimo_optimizer",
+                "megatron.bridge.training.setup_megatron_mimo.get_mimo_optimizer",
                 return_value=mock_optimizer,
             ) as mock_get_mimo_optimizer,
             patch("megatron.core.num_microbatches_calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR", None),
@@ -1359,7 +1359,7 @@ class TestSetupMegatronMIMOCheckpointLoading:
             m_create_mgr.return_value = checkpoint_manager
 
             stack.enter_context(
-                patch("megatron.core.models.mimo.optimizer.get_mimo_optimizer", return_value=mock_optimizer)
+                patch("megatron.bridge.training.setup_megatron_mimo.get_mimo_optimizer", return_value=mock_optimizer)
             )
             stack.enter_context(
                 patch("megatron.bridge.models.megatron_mimo.build_megatron_mimo_model", return_value=(model, infra))
@@ -1512,7 +1512,7 @@ class TestSetupMegatronMIMOResumeIterators:
                 return_value=MagicMock(checkpointing_context={}),
             ),
             patch("megatron.bridge.training.setup_megatron_mimo.checkpoint_exists", return_value=False),
-            patch("megatron.core.models.mimo.optimizer.get_mimo_optimizer", return_value=mock_optimizer),
+            patch("megatron.bridge.training.setup_megatron_mimo.get_mimo_optimizer", return_value=mock_optimizer),
             patch("megatron.core.num_microbatches_calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR", None),
             patch("megatron.core.num_microbatches_calculator.init_num_microbatches_calculator"),
             patch("megatron.core.parallel_state._TENSOR_MODEL_PARALLEL_GROUP", None),
@@ -1594,7 +1594,7 @@ class TestSetupMegatronMIMOResumeIterators:
                 return_value=MagicMock(checkpointing_context={}),
             ),
             patch("megatron.bridge.training.setup_megatron_mimo.checkpoint_exists", return_value=False),
-            patch("megatron.core.models.mimo.optimizer.get_mimo_optimizer", return_value=mock_optimizer),
+            patch("megatron.bridge.training.setup_megatron_mimo.get_mimo_optimizer", return_value=mock_optimizer),
             patch("megatron.core.num_microbatches_calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR", None),
             patch("megatron.core.num_microbatches_calculator.init_num_microbatches_calculator"),
             patch("megatron.core.parallel_state._TENSOR_MODEL_PARALLEL_GROUP", None),
@@ -1679,7 +1679,7 @@ class TestSetupMegatronMIMOResumeIterators:
                 return_value=MagicMock(checkpointing_context={}),
             ),
             patch("megatron.bridge.training.setup_megatron_mimo.checkpoint_exists", return_value=False),
-            patch("megatron.core.models.mimo.optimizer.get_mimo_optimizer", return_value=mock_optimizer),
+            patch("megatron.bridge.training.setup_megatron_mimo.get_mimo_optimizer", return_value=mock_optimizer),
             patch("megatron.core.num_microbatches_calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR", None),
             patch("megatron.core.num_microbatches_calculator.init_num_microbatches_calculator"),
             patch("megatron.core.parallel_state._TENSOR_MODEL_PARALLEL_GROUP", None),

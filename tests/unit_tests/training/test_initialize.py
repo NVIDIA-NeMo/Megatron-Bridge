@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 import yaml
 
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
@@ -46,6 +47,40 @@ _FR_ENV_VARS = [
     "TORCH_INCLUDE_ONLY_ACTIVE",
     "TORCH_NCCL_EXTRA_DUMP_ON_EXEC",
 ]
+
+
+def test_destroy_global_state_discards_moe_metric_groups_and_shapes():
+    from megatron.core.transformer.moe.moe_logging import (
+        destroy_moe_metrics_tracker,
+        get_moe_metrics_tracker,
+    )
+
+    destroy_moe_metrics_tracker()
+    try:
+        previous = get_moe_metrics_tracker()
+        previous.record("load_balancing_loss", torch.tensor(1.0), 1, 3, reduce_group=object(), avg_group=object())
+        # Per-step clearing intentionally retains group references. Teardown must not.
+        previous.clear()
+        assert previous.metrics["load_balancing_loss"].reduce_group is not None
+        with (
+            patch("megatron.bridge.training.initialize.reset_dsa_metric_tracker"),
+            patch("megatron.bridge.training.initialize.destroy_num_microbatches_calculator"),
+            patch("megatron.bridge.training.initialize.parallel_state"),
+            patch("megatron.core.rerun_state_machine.destroy_rerun_state_machine"),
+        ):
+            destroy_global_state()
+            current = get_moe_metrics_tracker()
+            assert current is not previous
+            assert not current.metrics
+            # A subsequent model can use a different depth without stale entries.
+            current.record("load_balancing_loss", torch.tensor(2.0), 5, 5)
+            assert current.metrics["load_balancing_loss"].values.shape == (5,)
+            assert current.metrics["load_balancing_loss"].reduce_group is None
+            assert current.metrics["load_balancing_loss"].avg_group is None
+            destroy_global_state()
+            assert not get_moe_metrics_tracker().metrics
+    finally:
+        destroy_moe_metrics_tracker()
 
 
 @pytest.mark.parametrize("has_initializer", [False, True])

@@ -328,11 +328,15 @@ def destroy_global_state() -> None:
     """Destroy Megatron global states.
 
     Cleans up resources used by microbatch calculator, global memory buffer,
-    model parallel groups, and the rerun state machine.
+    model parallel groups, metric trackers, and the rerun state machine.
     """
     from megatron.core.rerun_state_machine import destroy_rerun_state_machine
+    from megatron.core.transformer.moe.moe_logging import destroy_moe_metrics_tracker
 
     reset_dsa_metric_tracker()
+    # Clearing values is insufficient: entries retain shapes and process groups
+    # belonging to the previous model, including metrics the next model never records.
+    destroy_moe_metrics_tracker()
     destroy_num_microbatches_calculator()
     parallel_state.destroy_global_memory_buffer()
     parallel_state.destroy_model_parallel()
