@@ -454,19 +454,21 @@ def test_nemotron_3_super_64gpu_b200_bf16_uses_selective_recompute_with_scoped_g
 
 
 @pytest.mark.parametrize(
-    "recipe_name",
+    ("recipe_name", "expected_recompute_granularity", "expected_recompute_modules"),
     [
-        "nemotron_3_super_pretrain_64gpu_b200_fp8mx_config",
-        "nemotron_3_super_pretrain_64gpu_b200_nvfp4_config",
+        ("nemotron_3_super_pretrain_64gpu_b200_fp8mx_config", None, None),
+        ("nemotron_3_super_pretrain_64gpu_b200_nvfp4_config", "selective", ["moe_act", "layernorm"]),
     ],
 )
-def test_nemotron_3_super_64gpu_b200_low_precision_uses_full_iteration_graphs(recipe_name):
-    """B200 MXFP8 and NVFP4 TP2/EP8 use full-iteration CUDA graphs without recompute."""
+def test_nemotron_3_super_64gpu_b200_low_precision_uses_full_iteration_graphs(
+    recipe_name, expected_recompute_granularity, expected_recompute_modules
+):
+    """B200 MXFP8 and NVFP4 TP2/EP8 use full-iteration CUDA graphs (NVFP4 keeps selective recompute)."""
     module = importlib.import_module("megatron.bridge.perf_recipes.nemotronh.b200.nemotronh")
     cfg = getattr(module, recipe_name)()
 
-    assert cfg.model.recompute_granularity is None
-    assert cfg.model.recompute_modules is None
+    assert cfg.model.recompute_granularity == expected_recompute_granularity
+    assert cfg.model.recompute_modules == expected_recompute_modules
     assert cfg.model.cuda_graph_impl == "full_iteration"
     assert cfg.model.cuda_graph_scope == []
     assert cfg.model.tensor_model_parallel_size == 2

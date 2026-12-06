@@ -169,6 +169,14 @@ def nemotron_3_super_pretrain_64gpu_b200_nvfp4_config() -> ConfigContainer:
 
     _apply_nemotron_3_super_perf_defaults(cfg)
     _enable_nemotron_3_super_full_iteration(cfg)
+    # NVFP4 keeps the final 14 layers, MTP layers, attention, and latent projections in BF16,
+    # adding ~24 GB of non-paged activations relative to MXFP8. Keep EP8 inside one NVL8 domain
+    # (avoiding un-overlapped inter-node IB A2A) and recover headroom via low-cost selective
+    # recompute plus tighter capacity/stash factors (safe with forced load balancing).
+    cfg.model.recompute_granularity = "selective"
+    cfg.model.recompute_modules = ["moe_act", "layernorm"]
+    cfg.model.moe_expert_rank_capacity_factor = 1.2
+    cfg.model.moe_paged_stash_buffer_size_factor_cuda = 1.05
     cfg.mixed_precision.fp8_dot_product_attention = False
     _enable_ncclep(cfg)
     # Keep expert token counts on device to avoid a host synchronization in each MoE layer.
