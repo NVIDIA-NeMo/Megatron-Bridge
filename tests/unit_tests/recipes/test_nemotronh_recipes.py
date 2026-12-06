@@ -457,7 +457,7 @@ def test_nemotron_3_super_64gpu_b200_bf16_uses_selective_recompute_with_scoped_g
     ("recipe_name", "expected_recompute_granularity", "expected_recompute_modules"),
     [
         ("nemotron_3_super_pretrain_64gpu_b200_fp8mx_config", None, None),
-        ("nemotron_3_super_pretrain_64gpu_b200_nvfp4_config", "selective", ["moe_act", "layernorm", "shared_experts"]),
+        ("nemotron_3_super_pretrain_64gpu_b200_nvfp4_config", "selective", ["moe_act", "layernorm"]),
     ],
 )
 def test_nemotron_3_super_64gpu_b200_low_precision_uses_full_iteration_graphs(

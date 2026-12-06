@@ -175,6 +175,7 @@ def test_nemotron_3_super_mxfp8_uses_full_iteration_stack(
         "expected_recompute_modules",
         "expected_capacity_factor",
         "expected_stash_cuda_factor",
+        "expected_fp4_param_gather",
     ),
     [
         (
@@ -182,14 +183,15 @@ def test_nemotron_3_super_mxfp8_uses_full_iteration_stack(
             2,
             8,
             "selective",
-            ["moe_act", "layernorm", "shared_experts"],
+            ["moe_act", "layernorm"],
             1.2,
-            1.05,
+            1.2,
+            True,
         ),
-        (nemotron_3_super_pretrain_64gpu_b300_nvfp4_config, 1, 8, None, None, 1.5, 1.2),
-        (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, None, None, 1.5, 1.2),
-        (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, None, None, 1.5, 1.2),
-        (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16, None, None, 1.5, 1.2),
+        (nemotron_3_super_pretrain_64gpu_b300_nvfp4_config, 1, 8, None, None, 1.5, 1.2, False),
+        (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, None, None, 1.5, 1.2, False),
+        (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, None, None, 1.5, 1.2, False),
+        (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16, None, None, 1.5, 1.2, False),
     ],
 )
 def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
@@ -200,6 +202,7 @@ def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
     expected_recompute_modules: list[str] | None,
     expected_capacity_factor: float,
     expected_stash_cuda_factor: float,
+    expected_fp4_param_gather: bool,
 ) -> None:
     cfg = recipe()
 
@@ -209,7 +212,7 @@ def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
         expected_stash_cuda_factor=expected_stash_cuda_factor,
     )
     assert cfg.mixed_precision.fp4 == "e2m1"
-    assert cfg.mixed_precision.fp4_param_gather is False
+    assert cfg.mixed_precision.fp4_param_gather is expected_fp4_param_gather
     assert cfg.mixed_precision.fp8_dot_product_attention is False
     assert cfg.model.quant_recipe is not None
     assert cfg.model.moe_router_padding_for_quantization is True
