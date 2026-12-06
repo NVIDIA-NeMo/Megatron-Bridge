@@ -726,6 +726,7 @@ class RefitSender:
         self._nccl_id: bytes = nccl_id[0]
         self._ticket = _encode_ticket(plan, self._nccl_id)
         self._channel: _Channel | None = None
+        self._first_refit_timeout_s: float | None = None
 
     @property
     def ticket(self) -> bytes:
@@ -743,11 +744,11 @@ class RefitSender:
         return self._channel is not None
 
     def connect(self, *, timeout_s: float = 1800) -> RefitPlan:
-        """Build the M+N NCCL communicator and run the warm-up refit; collective with the rollout."""
+        """Build the M+N communicator. The first send uses timeout_s unless it supplies its own timeout."""
         if self._channel is not None:
             raise RuntimeError("connect_rollout was already called on this engine.")
         self._channel = _Channel.connect(self._plan, self._nccl_id, self._rank, is_source=True)
-        self.send(timeout_s).synchronize()  # warm-up: registers NCCL M2N windows before real refits
+        self._first_refit_timeout_s = timeout_s
         return self._plan
 
     def _export(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -769,8 +770,9 @@ class RefitSender:
         if self._channel is None:
             raise RuntimeError("refit needs connect_rollout first.")
         channel = self._channel
-        with channel.guarded(timeout_s) as watchdog:
+        with channel.guarded(self._first_refit_timeout_s if timeout_s is None else timeout_s) as watchdog:
             self._issue()
+        self._first_refit_timeout_s = None
         return channel.fence(watchdog)
 
     def _issue(self) -> None:
@@ -815,7 +817,7 @@ Destination = Callable[[RefitSpec, tuple[int, ...]], "torch.Tensor | None"]
 
 
 class RefitReceiver:
-    """One rollout rank's end of the refit channel; construct it on every rollout rank."""
+    """Connect one rollout rank. timeout_s is the default timeout for its first receive."""
 
     def __init__(self, ticket: bytes, rank: int, layout: RolloutLayout, *, timeout_s: float = 1800) -> None:
         plan, nccl_id = _decode_ticket(ticket)
@@ -826,10 +828,8 @@ class RefitReceiver:
 
         self._channel = _Channel.connect(plan, nccl_id, rank, is_source=False)
 
-        # Warm-up registers NCCL M2N windows (uninterruptible cuMemMap) and pre-warms the allocator.
-        warm_up = list(self.receive(timeout_s=timeout_s))
-        self.synchronize()
-        del warm_up
+        self._first_refit_timeout_s: float | None = timeout_s
+        self._last: RefitHandle | None = None
 
     @property
     def plan(self) -> RefitPlan:
@@ -845,7 +845,7 @@ class RefitReceiver:
     ) -> Iterator[tuple[RefitSpec, torch.Tensor]]:
         """Receive one refit batch by batch, overlapping batch k+1 transfer with batch k loading."""
         channel, current = self._channel, torch.cuda.current_stream()
-        with channel.guarded(timeout_s) as watchdog:
+        with channel.guarded(self._first_refit_timeout_s if timeout_s is None else timeout_s) as watchdog:
             pending: tuple[torch.cuda.Event, list[tuple[RefitSpec, torch.Tensor]]] | None = None
             for batch, compiled in enumerate(channel.batches):
                 buffers: dict[str, torch.Tensor] = {}
@@ -870,11 +870,13 @@ class RefitReceiver:
             if pending is not None:
                 current.wait_event(pending[0])
                 yield from pending[1]
+        self._first_refit_timeout_s = None
         self._last = channel.fence(watchdog)
 
     def synchronize(self) -> None:
         """Block the host until the last drained ``receive`` has landed."""
-        self._last.synchronize()
+        if self._last is not None:
+            self._last.synchronize()
 
     def close(self) -> None:
         """Destroy the communicator."""

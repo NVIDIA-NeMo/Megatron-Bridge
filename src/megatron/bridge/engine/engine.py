@@ -234,7 +234,7 @@ class TrainingEngine:
     """
 
     normalization: NormalizationPolicy = NormalizationPolicy.TOKEN_MEAN
-    # Unset until connect_rollout(); every weight update waits on _pending_refit.
+    # Unset until prepare_rollout(); every weight update waits on _pending_refit.
     _refit_sender: RefitSender | None = None
     _pending_refit: RefitHandle | None = None
 
@@ -1131,13 +1131,13 @@ class TrainingEngine:
         return self._refit_sender.ticket
 
     def connect_rollout(self, *, timeout_s: float = 1800) -> RefitPlan:
-        """Establish the NCCL M2N communicator prepared by ``prepare_rollout`` and run the warm-up refit.
+        """Establish the NCCL M2N communicator prepared by ``prepare_rollout``.
 
         Collective over the trainer ranks and the ``layout.world_size`` rollout ranks (each constructing
         ``RefitReceiver(ticket, rank, layout)`` with the ticket returned by ``prepare_rollout``).
 
         Args:
-            timeout_s: Timeout for the warm-up refit.
+            timeout_s: Default timeout for the first refit, which also initializes the M2N data path.
 
         Returns:
             The plan, also decoded by the rollout.
@@ -1146,7 +1146,6 @@ class TrainingEngine:
         self._require_resident("connect_rollout")
         if self._refit_sender is None:
             raise RuntimeError("connect_rollout needs prepare_rollout first.")
-        self._prepare_weights_for_read("connect_rollout")
         return self._refit_sender.connect(timeout_s=timeout_s)
 
     def refit(self, *, timeout_s: float | None = None) -> RefitHandle:
