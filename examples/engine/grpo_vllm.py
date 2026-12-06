@@ -21,7 +21,7 @@ DAPO rule, normalize rewards within each group, bring the policy back, record it
 truncated importance weight ``min(exp(old - rollout), tis_coef)`` corrects for vllm's sampling
 distribution. Everything runs on every rank; vllm generates per rank and the samples are gathered.
 
-With ``--rollout-world N`` vllm runs instead on N GPUs of its own (``vllm_remote_rollout.py``, one
+With ``--rollout-world N`` vllm runs instead on N GPUs of its own (``vllm_rollout_remote.py``, one
 process per GPU, started separately): the refresh is a refit through ``TrainingEngine.refit`` and the
 policy is never offloaded. The rest of the round is the same.
 """
@@ -34,8 +34,8 @@ import time
 import torch
 from dapo_math import Sample, group_advantages, load_prompts, response_slice, score, to_datum, without_routing
 from transformers import AutoTokenizer
-from vllm_remote_rollout import RemoteVllmRollout
 from vllm_rollout import VllmRollout
+from vllm_rollout_remote import RemoteVllmRollout
 
 import megatron.bridge.engine.recipes as recipes
 from megatron.bridge.engine import AdamParams, Datum, LoraConfig, TrainingEngine
@@ -477,7 +477,7 @@ def _placement_arguments(parser: argparse.ArgumentParser) -> None:
         "--rollout-world",
         type=int,
         default=0,
-        help="Run vllm on this many GPUs of its own (vllm_remote_rollout.py) instead of colocated (0: colocated)",
+        help="Run vllm on this many GPUs of its own (vllm_rollout_remote.py) instead of colocated (0: colocated)",
     )
     parser.add_argument("--rollout-address", default="127.0.0.1", help="Host of rank 0, reachable from the rollout")
     parser.add_argument("--rollout-port", type=int, default=29600, help="Refit rendezvous port; commands use +1")

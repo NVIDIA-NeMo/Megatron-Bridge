@@ -43,7 +43,7 @@ from megatron.bridge.engine.refit import RefitReceiver, RolloutLayout
 from megatron.bridge.utils.common_utils import print_rank_0
 
 
-logger = logging.getLogger("vllm_remote_rollout")
+logger = logging.getLogger("vllm_rollout_remote")
 
 
 def _open_store(address: str, port: int, timeout_s: float, *, is_master: bool) -> torch.distributed.TCPStore:

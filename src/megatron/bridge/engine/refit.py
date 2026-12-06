@@ -276,10 +276,17 @@ class RefitHandle:
 
 @dataclass(frozen=True)
 class _CompiledSide:
-    mesh: Any  # nccl.m2n.Mesh
+    """Pre-compiled, rank-local NCCL M2N descriptor state for one side (src or dst) of a ``RefitSpec``."""
+
+    # Pre-built nccl.m2n.Mesh (1-D rank tuple or 2-D replicated TP grid) for this side.
+    mesh: Any
+    # Placement tuple matching ``mesh`` dims: ``(Shard/Replicate,)`` or ``(Replicate, Shard/Replicate)``.
     placements: tuple[Any, ...]
+    # Shape passed to nccl.m2n.DistTensor (flattened to 1-D when ``spec.wire_flat`` is True).
     wire_shape: tuple[int, ...]
+    # Expected logical local tensor shape on this side (used to validate caller buffers before view).
     shape: tuple[int, ...]
+    # Whether the current communicator rank participates on this side and supplies a local buffer.
     member: bool
 
 

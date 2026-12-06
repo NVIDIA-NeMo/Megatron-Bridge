@@ -183,7 +183,7 @@ Knobs:
   jobs append to one run.
 
 - `--rollout-world N` runs vllm on N GPUs of its own instead of colocated: start
-  `vllm_remote_rollout.py` once per rollout GPU next to the trainer. The weight refresh is a refit through
+  `vllm_rollout_remote.py` once per rollout GPU next to the trainer. The weight refresh is a refit through
   the refit API (`connect_rollout` once, `refit()` every round, enqueued so the policy's scoring overlaps
   the transfer), the policy stays resident, and prompts and samples go through a TCP store on rank 0
   (`--rollout-port + 1`). The rollout's `--max-model-len` must cover `--max-prompt-tokens` plus
@@ -193,7 +193,7 @@ Knobs:
   ```bash
   CUDA_VISIBLE_DEVICES=0,1,2,3 ... -m torch.distributed.run --nproc-per-node 4 grpo_vllm.py \
       <arguments above> --rollout-world 4 --rollout-port 29600 &
-  for r in 0 1 2 3; do CUDA_VISIBLE_DEVICES=$((r + 4)) python vllm_remote_rollout.py --rank $r \
+  for r in 0 1 2 3; do CUDA_VISIBLE_DEVICES=$((r + 4)) python vllm_rollout_remote.py --rank $r \
       --rollout-world 4 --port 29600 --hf-path <hf path> --max-model-len 128064 & done; wait
   ```
 
@@ -229,7 +229,7 @@ the reference with `forward_only(disable_adapters=True)`, after the critic's upd
   `without_routing` strips the field for engines that should route natively).
 - `dapo_math_reward.py`: verl's DAPO scorer, copied unchanged (Minerva-style `Answer:` extraction
   first, then the last `\boxed{}`).
-- `vllm_remote_rollout.py`: vllm on its own GPUs. `RemoteVllmRollout` is the trainer's drop-in for
+- `vllm_rollout_remote.py`: vllm on its own GPUs. `RemoteVllmRollout` is the trainer's drop-in for
   `VllmRollout` (refresh by refit, generation through a TCP store on rank 0); run as a script, it is one
   rollout rank (a TP-1 vllm engine that loads each refit with `reload_weights`).
 - `vllm_rollout.py`: vllm 0.29 in the training process (`distributed_executor_backend="external_launcher"`,

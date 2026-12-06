@@ -42,7 +42,7 @@ import zlib
 import torch
 import vllm_weights
 from dapo_math import MathPrompt, Sample, response_slice, to_datum
-from vllm_remote_rollout import _generate, _get, _open_store, _post
+from vllm_rollout_remote import _generate, _get, _open_store, _post
 
 from megatron.bridge.engine.refit import RefitReceiver, RolloutLayout
 
