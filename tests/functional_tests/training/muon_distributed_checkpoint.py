@@ -18,6 +18,7 @@ import torch
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.bridge.recipes.gpt.vanilla_gpt import vanilla_gpt_pretrain_config
 from megatron.bridge.training.callbacks import Callback, CallbackContext
+from megatron.bridge.training.checkpointing import _has_distributed_optimizer
 from megatron.bridge.training.comm_overlap import CommOverlapConfig
 from megatron.bridge.training.config import OptimizerConfig
 from megatron.bridge.training.gpt_step import forward_step
@@ -53,11 +54,9 @@ class RecordTraining(Callback):
         torch.testing.assert_close(before, after, rtol=0, atol=0)
 
     def on_train_end(self, context: CallbackContext) -> None:
-        # Non-overlapped compact LayerWise synchronizes in optimizer.step(); its
-        # DDP buckets do not implement parameter synchronization.
-        sync_chunks = [chunk for chunk in context.model if chunk.ddp_config.param_sync_via_bucket_group]
-        if sync_chunks:
-            force_param_sync(sync_chunks, context.optimizer)
+        # Core dispatches sync per bucket group, including mixed LayerWise/DistOpt
+        # chunks. Use the same synchronization path as the checkpoint assertion.
+        force_param_sync(context.model, context.optimizer)
         rank = torch.distributed.get_rank()
         self.output.mkdir(parents=True, exist_ok=True)
         tensors = {
@@ -142,7 +141,7 @@ def run_case(root: Path, case: str) -> None:
     cfg.checkpoint.save_interval = 2
     cfg.checkpoint.async_save = False
     cfg.checkpoint.fully_parallel_save = True
-    cfg.checkpoint.dist_ckpt_optim_fully_reshardable = "reshard" in case
+    cfg.checkpoint.dist_ckpt_optim_fully_reshardable = "reshard" in case or case == "muon_compact_resume"
     cfg.checkpoint.load_optim = True
     cfg.checkpoint.save_optim = True
     cfg.checkpoint.load_rng = True
@@ -161,10 +160,10 @@ def run_case(root: Path, case: str) -> None:
         use_distributed_optimizer=cfg.ddp.use_distributed_optimizer,
         use_layer_wise_distributed_optimizer=case not in ("muon_alias", "muon_inherited") and name == "muon",
     )
-    if case == "muon_legacy_on":
-        # Recreate the compact optimizer representation used before the layout option.
+    if case == "muon_compact_on":
+        # Save compact state explicitly, then resume with the untouched layout default.
         cfg.optimizer.use_layer_wise_param_layout = False
-    elif case != "muon_legacy_resume" and not topology_resume:
+    elif case != "muon_compact_resume" and not topology_resume:
         # Keep the existing full-layout matrix as explicit opt-in coverage.
         cfg.optimizer.use_layer_wise_param_layout = True
     cfg.comm_overlap = CommOverlapConfig(
@@ -178,9 +177,9 @@ def run_case(root: Path, case: str) -> None:
         cfg.ddp.overlap_param_gather = True
         cfg.optimizer.overlap_param_gather = True
     if topology_resume:
-        # This source was written by the current compact path with dp_reshardable
-        # metadata, not the emulated historical save path. Its state is model-space.
-        cfg.checkpoint.load = str(root / "muon_legacy_resume" / "checkpoints" / "iter_0000004")
+        # Current compact optimizers include tensor-sharded fallback state. The
+        # resume above saves fully_reshardable metadata so TP/PP may change too.
+        cfg.checkpoint.load = str(root / "muon_compact_resume" / "checkpoints" / "iter_0000004")
         cfg.checkpoint.save = None
         cfg.checkpoint.load_rng = False
         cfg.validation.eval_iters = 0
@@ -192,14 +191,17 @@ def run_case(root: Path, case: str) -> None:
     elif case.endswith("_resume"):
         source = case.removesuffix("_resume") + "_on"
         cfg.checkpoint.load = str(root / source / "checkpoints" / "iter_0000002")
-    # Older compact checkpoints omitted distributed-optimizer sharding metadata.
-    # Save that exact representation, then resume using today's untouched default.
+    # Older compact optimizers had no tensor-sharded child and omitted sharding
+    # metadata. Retain that compatibility check only for that optimizer tree.
+    # Modern compact layouts include a sibling DistributedOptimizer: omitting its
+    # metadata would force an unsupported flattened_range checkpoint format, not
+    # reproduce a historical compact checkpoint. Do not hide that child.
     legacy_metadata = (
         patch(
             "megatron.bridge.training.checkpointing._uses_distributed_optimizer",
-            return_value=False,
+            side_effect=lambda config, optimizer: _has_distributed_optimizer(optimizer),
         )
-        if case == "muon_legacy_on"
+        if case == "muon_compact_on"
         else nullcontext()
     )
     with legacy_metadata:
@@ -218,7 +220,7 @@ def compare(root: Path) -> None:
         ("muon_builder_on", "muon_builder_off"),
         ("muon_builder_on", "muon_builder_resume"),
         ("muon_reshard_on", "muon_reshard_resume"),
-        ("muon_legacy_on", "muon_legacy_resume"),
+        ("muon_compact_on", "muon_compact_resume"),
     ]
     for reference, candidate in pairs:
         for rank in range(2):
@@ -302,8 +304,8 @@ if __name__ == "__main__":
             "muon_reshard_resume",
             "muon_dp2_save",
             "muon_dp1_resume",
-            "muon_legacy_on",
-            "muon_legacy_resume",
+            "muon_compact_on",
+            "muon_compact_resume",
             "muon_tp2_resume",
             "muon_pp2_resume",
         ],

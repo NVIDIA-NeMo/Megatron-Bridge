@@ -21,8 +21,9 @@ from megatron.core.distributed import DistributedDataParallel, DistributedDataPa
 from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.models.mimo import MimoModel
 from megatron.core.models.mimo.config import MimoModelConfig
-from megatron.core.models.mimo.optimizer import MimoOptimizer, get_mimo_optimizer
+from megatron.core.models.mimo.optimizer import MimoOptimizer
 from megatron.core.models.mimo.submodules.vision import VisionModalitySubmodules
+from megatron.core.optimizer import layer_wise_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
@@ -44,11 +45,12 @@ from megatron.bridge.training.config import (
     OptimizerConfig,
     _validate_and_sync_distributed_optimizer_settings,
 )
-from megatron.bridge.training.setup_megatron_mimo import _to_mcore_optimizer_config
+from megatron.bridge.training.setup_megatron_mimo import get_mimo_optimizer
 from megatron.bridge.training.train import force_param_sync
 
 
 logger = logging.getLogger(__name__)
+SPLIT_LAYER_WISE_BUFFERS = hasattr(layer_wise_optimizer, "configure_ddp_for_layer_wise_optimizer")
 
 
 class TinyComponent(MegatronModule):
@@ -187,45 +189,70 @@ def build(
             logger.info("%s %s layout: %s", optimizer_name, mode, {original[k]: v for k, v in entries.items()})
         else:
             logger.info("%s %s: no full layout", optimizer_name, mode)
-    # Deliberately construct before asserting the expected layout mode: the old
-    # normalization must fail in Core's real _shard_params_from_layout assertion.
-    optimizer = get_mimo_optimizer(model, _to_mcore_optimizer_config(optimizer_config))
+    # Construct through Bridge's production factory before checking ownership; this must expose
+    # real wrapping/routing failures rather than accepting a mocked optimizer.
+    optimizer = get_mimo_optimizer(model, optimizer_config)
     for component in components(model):
         if optimizer_name != "adam" and mode == "compact":
-            assert component.full_param_layout is None
-            assert not component.ddp_config.use_distributed_optimizer
+            if SPLIT_LAYER_WISE_BUFFERS:
+                assert component.full_param_layout is not None
+                assert component.ddp_config.use_distributed_optimizer
+                for key, layout in component.full_param_layout.layouts.items():
+                    if key.is_managed_by_layer_wise_optimizer:
+                        assert layout.num_optimizer_shards is None
+            else:
+                assert component.full_param_layout is None
+                assert not component.ddp_config.use_distributed_optimizer
     for module_name, info in optimizer.module_infos.items():
         opt = info.optimizer
+        if fallback_case == "scalar_only" and SPLIT_LAYER_WISE_BUFFERS:
+            children = getattr(opt, "chained_optimizers", [opt])
+            assert children and all(isinstance(child, DistributedOptimizer) for child in children)
+            assert opt.config.optimizer == "adam"
+            assert optimizer.config.optimizer == optimizer_name
+            continue
         if optimizer_name == "adam" and mode != "replicated":
             children = getattr(opt, "chained_optimizers", [opt])
             assert children and all(isinstance(child, DistributedOptimizer) for child in children)
-        elif optimizer_name != "adam" and mode == "compact":
+        elif optimizer_name != "adam" and mode == "compact" and not SPLIT_LAYER_WISE_BUFFERS:
             assert isinstance(opt, LayerWiseDistributedOptimizer)
             assert not opt.use_buffer_param_sync
-        elif optimizer_name == "muon" and mode == "full":
-            assert isinstance(opt.chained_optimizers[0], LayerWiseDistributedOptimizer)
-            assert opt.chained_optimizers[0].use_buffer_param_sync
-            assert any(isinstance(child, DistributedOptimizer) for child in opt.chained_optimizers)
         if optimizer_name != "adam" and mode != "replicated":
-            layer_wise = opt if mode == "compact" else opt.chained_optimizers[0]
-            owned = [{id(p) for p in shard} for shard in layer_wise.dp_cp_params_list]
+            children = [opt] if isinstance(opt, LayerWiseDistributedOptimizer) else opt.chained_optimizers
+            layer_wise_children = [child for child in children if isinstance(child, LayerWiseDistributedOptimizer)]
+            assert len(layer_wise_children) == 1
+            layer_wise = layer_wise_children[0]
+            if SPLIT_LAYER_WISE_BUFFERS:
+                assert layer_wise.param_layout == ("padded" if mode == "full" else "compact")
+            if optimizer_name == "muon" and mode == "full":
+                if SPLIT_LAYER_WISE_BUFFERS:
+                    assert layer_wise.layerwise_param_sync_via_bucket_group
+                else:
+                    assert layer_wise.use_buffer_param_sync
+                assert any(isinstance(child, DistributedOptimizer) for child in children)
+            owned = [{id(p) for p in shard} for shard in (layer_wise.dp_cp_params_list or [])]
             expert_owned = [{id(p) for p in shard} for shard in (layer_wise.expt_dp_params_list or [])]
             component = model.language_model if module_name == "language" else model.modality_submodules[module_name]
             trainable = {id(p) for p in component.parameters() if p.requires_grad}
             matrices = {
                 identity for identity in trainable if original[identity].endswith((".linear.weight", ".second.weight"))
             }
-            assert set.union(*owned, *expert_owned) == (trainable if mode == "compact" else matrices)
-            assert not owned[0].intersection(owned[1])
+            expected_owned = (
+                matrices if optimizer_name == "muon" and (SPLIT_LAYER_WISE_BUFFERS or mode == "full") else trainable
+            )
+            assert set().union(*owned, *expert_owned) == expected_owned
+            assert sum(map(len, owned)) == len(set().union(*owned))
             # Expert fallback groups change the compact packing order; they need
             # complete/disjoint ownership, not a matrix on every dense-DP shard.
             if matrices and fallback_case is None:
                 assert all(shard.intersection(matrices) for shard in owned)
             if expert_owned:
-                assert not expert_owned[0].intersection(expert_owned[1])
+                assert sum(map(len, expert_owned)) == len(set().union(*expert_owned))
                 assert set[int]().union(*owned).isdisjoint(set[int]().union(*expert_owned))
                 assert set.union(*expert_owned) == {
-                    id(p) for p in component.parameters() if p.requires_grad and not getattr(p, "allreduce", True)
+                    id(p)
+                    for p in component.parameters()
+                    if id(p) in expected_owned and not getattr(p, "allreduce", True)
                 }
     logger.info("%s %s optimizers: %s", optimizer_name, mode, [type(o).__name__ for o in optimizer.chained_optimizers])
     return model, optimizer
@@ -360,6 +387,15 @@ def main() -> None:
                 ("muon", "expert_bias"),
                 ("muon", "scalar_only"),
             ]:
+                # r0.8.0 release exception: distributed Lion/SOAP are known unsupported
+                # with the pinned Core's Muon-specific buffer routing. Re-enable after
+                # the upstream fix: https://github.com/NVIDIA/Megatron-LM/pull/10095
+                if name in ("lion", "soap"):
+                    logger.warning(
+                        "SKIP %s: known unsupported distributed optimizer in r0.8.0; see NVIDIA/Megatron-LM#10095",
+                        name,
+                    )
+                    continue
                 # Omit the layout option. These domains fail with full layout:
                 # non-Muon excluded matrices, expert scalars, and all-fallback domains.
                 model, optimizer = build(name, "default", fallback_case=fallback_case)
@@ -370,10 +406,31 @@ def main() -> None:
                         if param.requires_grad:
                             param.main_grad.fill_(0.01)
                     component.finish_grad_sync()
+                # Independent FP32 AdamW oracle for the all-fallback domain.
+                # The production path must update every trainable bias, not
+                # merely avoid the empty-LayerWise construction assertion.
+                reference_params = []
+                if fallback_case == "scalar_only":
+                    trainable = [param for param in model.parameters() if param.requires_grad]
+                    reference_params = [param.detach().float().clone().requires_grad_() for param in trainable]
+                    config = optimizer.config
+                    reference_optimizer = torch.optim.AdamW(
+                        reference_params,
+                        lr=config.lr,
+                        betas=(config.adam_beta1, config.adam_beta2),
+                        eps=config.adam_eps,
+                        weight_decay=config.weight_decay,
+                    )
+                    for param, reference in zip(trainable, reference_params):
+                        reference.grad = param.main_grad.detach().float().clone()
+                    reference_optimizer.step()
                 success, norm, _ = optimizer.step()
                 assert success and norm is not None and torch.isfinite(torch.tensor(norm))
                 force_param_sync([model], optimizer)
                 assert all(torch.isfinite(param).all() for param in model.parameters())
+                if reference_params:
+                    for param, reference in zip(trainable, reference_params):
+                        torch.testing.assert_close(param, reference.to(param.dtype), rtol=0, atol=0)
                 logger.info(
                     "PASS default compact %s %s: real DDP construction, ownership, optimizer step", name, fallback_case
                 )
