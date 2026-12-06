@@ -21,7 +21,7 @@ from megatron.core.distributed import DistributedDataParallel, DistributedDataPa
 from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.models.mimo import MimoModel
 from megatron.core.models.mimo.config import MimoModelConfig
-from megatron.core.models.mimo.optimizer import MimoOptimizer, get_mimo_optimizer
+from megatron.core.models.mimo.optimizer import MimoOptimizer
 from megatron.core.models.mimo.submodules.vision import VisionModalitySubmodules
 from megatron.core.optimizer import layer_wise_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -45,7 +45,7 @@ from megatron.bridge.training.config import (
     OptimizerConfig,
     _validate_and_sync_distributed_optimizer_settings,
 )
-from megatron.bridge.training.setup_megatron_mimo import _to_mcore_optimizer_config
+from megatron.bridge.training.setup_megatron_mimo import get_mimo_optimizer
 from megatron.bridge.training.train import force_param_sync
 
 
@@ -189,9 +189,9 @@ def build(
             logger.info("%s %s layout: %s", optimizer_name, mode, {original[k]: v for k, v in entries.items()})
         else:
             logger.info("%s %s: no full layout", optimizer_name, mode)
-    # Construct through Core's factory before checking ownership; this must expose
+    # Construct through Bridge's production factory before checking ownership; this must expose
     # real wrapping/routing failures rather than accepting a mocked optimizer.
-    optimizer = get_mimo_optimizer(model, _to_mcore_optimizer_config(optimizer_config))
+    optimizer = get_mimo_optimizer(model, optimizer_config)
     for component in components(model):
         if optimizer_name != "adam" and mode == "compact":
             if SPLIT_LAYER_WISE_BUFFERS:
@@ -205,6 +205,12 @@ def build(
                 assert not component.ddp_config.use_distributed_optimizer
     for module_name, info in optimizer.module_infos.items():
         opt = info.optimizer
+        if fallback_case == "scalar_only" and SPLIT_LAYER_WISE_BUFFERS:
+            children = getattr(opt, "chained_optimizers", [opt])
+            assert children and all(isinstance(child, DistributedOptimizer) for child in children)
+            assert opt.config.optimizer == "adam"
+            assert optimizer.config.optimizer == optimizer_name
+            continue
         if optimizer_name == "adam" and mode != "replicated":
             children = getattr(opt, "chained_optimizers", [opt])
             assert children and all(isinstance(child, DistributedOptimizer) for child in children)
@@ -400,10 +406,31 @@ def main() -> None:
                         if param.requires_grad:
                             param.main_grad.fill_(0.01)
                     component.finish_grad_sync()
+                # Independent FP32 AdamW oracle for the all-fallback domain.
+                # The production path must update every trainable bias, not
+                # merely avoid the empty-LayerWise construction assertion.
+                reference_params = []
+                if fallback_case == "scalar_only":
+                    trainable = [param for param in model.parameters() if param.requires_grad]
+                    reference_params = [param.detach().float().clone().requires_grad_() for param in trainable]
+                    config = optimizer.config
+                    reference_optimizer = torch.optim.AdamW(
+                        reference_params,
+                        lr=config.lr,
+                        betas=(config.adam_beta1, config.adam_beta2),
+                        eps=config.adam_eps,
+                        weight_decay=config.weight_decay,
+                    )
+                    for param, reference in zip(trainable, reference_params):
+                        reference.grad = param.main_grad.detach().float().clone()
+                    reference_optimizer.step()
                 success, norm, _ = optimizer.step()
                 assert success and norm is not None and torch.isfinite(torch.tensor(norm))
                 force_param_sync([model], optimizer)
                 assert all(torch.isfinite(param).all() for param in model.parameters())
+                if reference_params:
+                    for param, reference in zip(trainable, reference_params):
+                        torch.testing.assert_close(param, reference.to(param.dtype), rtol=0, atol=0)
                 logger.info(
                     "PASS default compact %s %s: real DDP construction, ownership, optimizer step", name, fallback_case
                 )
