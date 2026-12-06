@@ -20,6 +20,10 @@ import pytest
 
 from megatron.bridge.perf_recipes.deepseek import deepseek_v3_pretrain_256gpu_vrnvl72_nvfp4_config
 from megatron.bridge.perf_recipes.nemotronh import (
+    nemotron_3_super_pretrain_64gpu_b200_fp8mx_config,
+    nemotron_3_super_pretrain_64gpu_b200_nvfp4_config,
+    nemotron_3_super_pretrain_64gpu_b300_fp8mx_config,
+    nemotron_3_super_pretrain_64gpu_b300_nvfp4_config,
     nemotron_3_super_pretrain_64gpu_gb200_fp8mx_config,
     nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config,
     nemotron_3_super_pretrain_64gpu_gb300_fp8mx_config,
@@ -120,6 +124,8 @@ def test_deepseek_v3_256gpu_vrnvl72_nvfp4_uses_full_iteration_stack() -> None:
 @pytest.mark.parametrize(
     ("recipe", "expected_tp", "expected_ep"),
     [
+        (nemotron_3_super_pretrain_64gpu_b200_fp8mx_config, 2, 8),
+        (nemotron_3_super_pretrain_64gpu_b300_fp8mx_config, 1, 8),
         (nemotron_3_super_pretrain_64gpu_gb200_fp8mx_config, 2, 16),
         (nemotron_3_super_pretrain_64gpu_gb300_fp8mx_config, 1, 8),
         (nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config, 1, 8),
@@ -158,6 +164,8 @@ def test_nemotron_3_super_mxfp8_uses_full_iteration_stack(
 @pytest.mark.parametrize(
     ("recipe", "expected_tp", "expected_ep"),
     [
+        (nemotron_3_super_pretrain_64gpu_b200_nvfp4_config, 2, 8),
+        (nemotron_3_super_pretrain_64gpu_b300_nvfp4_config, 1, 8),
         (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16),
         (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16),
         (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16),
