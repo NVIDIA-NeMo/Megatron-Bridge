@@ -95,9 +95,11 @@ def _mimo_module_optimizer_config(
     # fails when chaining it with Adam. With no Muon-owned parameters anywhere
     # in this domain, the ordinary distributed Adam factory owns the same DDP
     # buffers and implements exactly the requested fallback update.
-    return replace(
-        config, optimizer="adam", use_layer_wise_distributed_optimizer=False, use_distributed_optimizer=True
-    )
+    overrides = {"optimizer": "adam", "use_layer_wise_distributed_optimizer": False, "use_distributed_optimizer": True}
+    # Core rejects the compact layer-wise layout without the layer-wise optimizer.
+    if getattr(config, "layer_wise_param_layout", None) == "compact":
+        overrides["layer_wise_param_layout"] = "padded"
+    return replace(config, **overrides)
 
 
 def get_mimo_optimizer(model: MimoModel, config: MCoreOptimizerConfig) -> MimoOptimizer:
