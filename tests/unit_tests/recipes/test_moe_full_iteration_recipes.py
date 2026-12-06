@@ -177,7 +177,15 @@ def test_nemotron_3_super_mxfp8_uses_full_iteration_stack(
         "expected_stash_cuda_factor",
     ),
     [
-        (nemotron_3_super_pretrain_64gpu_b200_nvfp4_config, 2, 8, "selective", ["moe_act", "layernorm"], 1.2, 1.05),
+        (
+            nemotron_3_super_pretrain_64gpu_b200_nvfp4_config,
+            2,
+            8,
+            "selective",
+            ["moe_act", "layernorm", "shared_experts"],
+            1.2,
+            1.05,
+        ),
         (nemotron_3_super_pretrain_64gpu_b300_nvfp4_config, 1, 8, None, None, 1.5, 1.2),
         (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, None, None, 1.5, 1.2),
         (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, None, None, 1.5, 1.2),

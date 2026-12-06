@@ -174,7 +174,7 @@ def nemotron_3_super_pretrain_64gpu_b200_nvfp4_config() -> ConfigContainer:
     # (avoiding un-overlapped inter-node IB A2A) and recover headroom via low-cost selective
     # recompute plus tighter capacity/stash factors (safe with forced load balancing).
     cfg.model.recompute_granularity = "selective"
-    cfg.model.recompute_modules = ["moe_act", "layernorm"]
+    cfg.model.recompute_modules = ["moe_act", "layernorm", "shared_experts"]
     cfg.model.moe_expert_rank_capacity_factor = 1.2
     cfg.model.moe_paged_stash_buffer_size_factor_cuda = 1.05
     cfg.mixed_precision.fp8_dot_product_attention = False
