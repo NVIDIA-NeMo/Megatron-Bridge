@@ -310,6 +310,8 @@ def nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config(*, num_gpus: int = 256) 
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings. NVLS backs the symmetric-memory GTP collectives.
         "NCCL_NVLS_ENABLE": 1,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
         # Transformer Engine overlap settings for this model.
@@ -415,6 +417,8 @@ def nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config(*, num_gpus: int = 256) 
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings. NVLS backs the symmetric-memory GTP collectives.
         "NCCL_NVLS_ENABLE": 1,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
         # Transformer Engine overlap settings for this model.

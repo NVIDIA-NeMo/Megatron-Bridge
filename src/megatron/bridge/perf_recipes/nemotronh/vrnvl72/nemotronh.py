@@ -288,6 +288,8 @@ def nemotron_3_ultra_pretrain_256gpu_vrnvl72_fp8mx_config(*, num_gpus: int = 256
         "NCCL_NVLS_ENABLE": 1,
         "NCCL_NVLS_CHUNKSIZE": 131072,
         "NCCL_NVLS_NCHANNELS": 24,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
         # NCCL 2.31 moves registered all-gathers above 8M elements to the copy engines, which are
         # slower than the symmetric kernels on Rubin; keep every GTP all-gather on the symmetric kernels.
         "NCCL_SYM_CE_THRESHOLD": 1099511627776,
@@ -330,6 +332,8 @@ def nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config(*, num_gpus: int = 256
         "NCCL_NVLS_ENABLE": 1,
         "NCCL_NVLS_CHUNKSIZE": 131072,
         "NCCL_NVLS_NCHANNELS": 24,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
         # NCCL 2.31 moves registered all-gathers above 8M elements to the copy engines, which are
         # slower than the symmetric kernels on Rubin; keep every GTP all-gather on the symmetric kernels.
         "NCCL_SYM_CE_THRESHOLD": 1099511627776,
