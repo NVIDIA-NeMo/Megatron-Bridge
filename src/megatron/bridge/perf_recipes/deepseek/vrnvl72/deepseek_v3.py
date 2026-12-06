@@ -199,18 +199,17 @@ def deepseek_v3_pretrain_128gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
     _deepseek_v3_common(cfg)
 
     cfg.model.tensor_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_size = 2
-    cfg.model.virtual_pipeline_model_parallel_size = 8
+    # PP=4 x VP=4 keeps 16 virtual stages; EP=32 on 128 GPUs leaves expert DP=1.
+    cfg.model.pipeline_model_parallel_size = 4
+    cfg.model.virtual_pipeline_model_parallel_size = 4
     cfg.model.context_parallel_size = 1
-    cfg.model.expert_model_parallel_size = 64
+    cfg.model.expert_model_parallel_size = 32
     cfg.model.sequence_parallel = False
     cfg.train.global_batch_size = 2048
     cfg.train.micro_batch_size = 1
 
-    cfg.model.recompute_modules = ["mlp"]
-
-    cfg.model.cuda_graph_impl = "transformer_engine"
-    cfg.model.cuda_graph_scope = ["attn", "moe_router", "moe_preprocess"]
+    # Recompute only the MLA up projections; the full-iteration CUDA graph below replays the step.
+    cfg.model.recompute_modules = ["mla_up_proj"]
 
     cfg.ddp.overlap_grad_reduce = True
     cfg.comm_overlap.overlap_grad_reduce = True
@@ -218,6 +217,12 @@ def deepseek_v3_pretrain_128gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
     set_deepseek_v3_pipeline_model_parallel_layout(cfg.model)
 
     _benchmark_common(cfg)
+    # Same execution settings as the GB300 NVFP4 recipe: full-iteration CUDA graph with paged stash,
+    # FP8 dot-product attention and the fused MLA down projection.
+    _enable_deepseek_full_iteration(cfg)
+    cfg.mixed_precision.fp8_dot_product_attention = True
+    cfg.model.mla_down_proj_fusion = True
+    # NCCL EP replaces the HybridEP dispatcher that the full-iteration helper selects.
     _enable_ncclep(cfg)
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
@@ -229,7 +234,7 @@ def deepseek_v3_pretrain_128gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 32,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings.
         "NCCL_NVLS_ENABLE": 0,
@@ -242,6 +247,11 @@ def deepseek_v3_pretrain_128gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
         # NVFP4 fast-math path.
         "NVTE_USE_FAST_MATH": 1,
+        # NCCL EP with a rank capacity factor under NVFP4 requires the CuTe DSL grouped GEMM.
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
+        # Dot-product attention runs in MXFP8 (E4M3) under the NVFP4 recipe.
+        "NVTE_DPA_FP8_RECIPE": "MXFP8BlockScaling",
+        "NVTE_DPA_FP8_FORMAT": "E4M3",
     }
     return cfg
 
