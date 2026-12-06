@@ -726,7 +726,7 @@ class RefitSender:
         self._nccl_id: bytes = nccl_id[0]
         self._ticket = _encode_ticket(plan, self._nccl_id)
         self._channel: _Channel | None = None
-        self._first_refit_timeout_s: float | None = None
+        self._warmed_up = False
 
     @property
     def ticket(self) -> bytes:
@@ -743,12 +743,11 @@ class RefitSender:
         """Whether ``connect()`` has established the NCCL communicator."""
         return self._channel is not None
 
-    def connect(self, *, timeout_s: float = 1800) -> RefitPlan:
-        """Build the M+N communicator. The first send uses timeout_s unless it supplies its own timeout."""
+    def connect(self) -> RefitPlan:
+        """Build the M+N NCCL communicator; collective with the rollout."""
         if self._channel is not None:
             raise RuntimeError("connect_rollout was already called on this engine.")
         self._channel = _Channel.connect(self._plan, self._nccl_id, self._rank, is_source=True)
-        self._first_refit_timeout_s = timeout_s
         return self._plan
 
     def _export(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -766,13 +765,19 @@ class RefitSender:
         )
 
     def send(self, timeout_s: float | None = None) -> RefitHandle:
-        """Enqueue one refit of the current weights; collective over the trainer and the rollout."""
+        """Enqueue one refit of the current weights; collective over the trainer and the rollout.
+
+        The first send skips ``timeout_s`` because NCCL M2N's initial window registration performs
+        uninterruptible ``cuMemMap`` calls that cannot be aborted by ``comm.abort()``.
+        """
         if self._channel is None:
             raise RuntimeError("refit needs connect_rollout first.")
         channel = self._channel
-        with channel.guarded(self._first_refit_timeout_s if timeout_s is None else timeout_s) as watchdog:
+        # First refit registers M2N windows via uninterruptible cuMemMap; skip watchdog until warmed up.
+        effective_timeout = timeout_s if self._warmed_up else None
+        with channel.guarded(effective_timeout) as watchdog:
             self._issue()
-        self._first_refit_timeout_s = None
+        self._warmed_up = True
         return channel.fence(watchdog)
 
     def _issue(self) -> None:
@@ -817,9 +822,9 @@ Destination = Callable[[RefitSpec, tuple[int, ...]], "torch.Tensor | None"]
 
 
 class RefitReceiver:
-    """Connect one rollout rank. timeout_s is the default timeout for its first receive."""
+    """One rollout rank's end of the refit channel; construct it on every rollout rank."""
 
-    def __init__(self, ticket: bytes, rank: int, layout: RolloutLayout, *, timeout_s: float = 1800) -> None:
+    def __init__(self, ticket: bytes, rank: int, layout: RolloutLayout) -> None:
         plan, nccl_id = _decode_ticket(ticket)
         expected_layout = asdict(layout)
         actual_layout = plan.metadata.get("layout")
@@ -827,8 +832,7 @@ class RefitReceiver:
             raise ValueError(f"The trainer planned for {actual_layout}; this rollout is {expected_layout}.")
 
         self._channel = _Channel.connect(plan, nccl_id, rank, is_source=False)
-
-        self._first_refit_timeout_s: float | None = timeout_s
+        self._warmed_up = False
         self._last: RefitHandle | None = None
 
     @property
@@ -843,9 +847,15 @@ class RefitReceiver:
     def receive(
         self, destination: Destination | None = None, *, timeout_s: float | None = None
     ) -> Iterator[tuple[RefitSpec, torch.Tensor]]:
-        """Receive one refit batch by batch, overlapping batch k+1 transfer with batch k loading."""
+        """Receive one refit batch by batch, overlapping batch k+1 transfer with batch k loading.
+
+        The first receive skips ``timeout_s`` because NCCL M2N's initial window registration performs
+        uninterruptible ``cuMemMap`` calls that cannot be aborted by ``comm.abort()``.
+        """
         channel, current = self._channel, torch.cuda.current_stream()
-        with channel.guarded(self._first_refit_timeout_s if timeout_s is None else timeout_s) as watchdog:
+        # First refit registers M2N windows via uninterruptible cuMemMap; skip watchdog until warmed up.
+        effective_timeout = timeout_s if self._warmed_up else None
+        with channel.guarded(effective_timeout) as watchdog:
             pending: tuple[torch.cuda.Event, list[tuple[RefitSpec, torch.Tensor]]] | None = None
             for batch, compiled in enumerate(channel.batches):
                 buffers: dict[str, torch.Tensor] = {}
@@ -870,7 +880,7 @@ class RefitReceiver:
             if pending is not None:
                 current.wait_event(pending[0])
                 yield from pending[1]
-        self._first_refit_timeout_s = None
+        self._warmed_up = True
         self._last = channel.fence(watchdog)
 
     def synchronize(self) -> None:

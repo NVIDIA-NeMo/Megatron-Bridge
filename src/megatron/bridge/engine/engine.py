@@ -1130,14 +1130,11 @@ class TrainingEngine:
         )
         return self._refit_sender.ticket
 
-    def connect_rollout(self, *, timeout_s: float = 1800) -> RefitPlan:
+    def connect_rollout(self) -> RefitPlan:
         """Establish the NCCL M2N communicator prepared by ``prepare_rollout``.
 
         Collective over the trainer ranks and the ``layout.world_size`` rollout ranks (each constructing
         ``RefitReceiver(ticket, rank, layout)`` with the ticket returned by ``prepare_rollout``).
-
-        Args:
-            timeout_s: Default timeout for the first refit, which also initializes the M2N data path.
 
         Returns:
             The plan, also decoded by the rollout.
@@ -1146,7 +1143,7 @@ class TrainingEngine:
         self._require_resident("connect_rollout")
         if self._refit_sender is None:
             raise RuntimeError("connect_rollout needs prepare_rollout first.")
-        return self._refit_sender.connect(timeout_s=timeout_s)
+        return self._refit_sender.connect()
 
     def refit(self, *, timeout_s: float | None = None) -> RefitHandle:
         """Send the current weights to the connected rollout; returns once the transfer is enqueued.
@@ -1155,7 +1152,9 @@ class TrainingEngine:
         transfer runs on a side stream and reads the parameters in place: ``optim_step``, ``load_state``,
         ``cpu`` and ``close`` order themselves after it, so the weights cannot change underneath it.
         With ``timeout_s``, a refit not complete that long after it starts (a rollout rank died) aborts the
-        channel and raises ``TimeoutError`` from this call or from the handle's ``synchronize``.
+        channel and raises ``TimeoutError`` from this call or from the handle's ``synchronize``. The first
+        refit skips the watchdog regardless of ``timeout_s`` because NCCL M2N registers its transfer
+        windows via uninterruptible ``cuMemMap`` calls on first use.
         """
         self._require_open()
         self._require_resident("refit")
