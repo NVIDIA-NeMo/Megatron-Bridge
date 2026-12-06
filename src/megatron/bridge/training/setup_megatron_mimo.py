@@ -13,9 +13,10 @@ Key components:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional
 
+import torch
 import torch.distributed as dist
 from megatron.core.optimizer.optimizer_config import OptimizerConfig as MCoreOptimizerConfig
 from megatron.core.pipeline_parallel.multimodule_communicator import MultiModulePipelineCommunicator
@@ -58,6 +59,97 @@ def _to_mcore_optimizer_config(config: MCoreOptimizerConfig) -> MCoreOptimizerCo
     return MCoreOptimizerConfig(
         **{field.name: getattr(config, field.name) for field in fields(MCoreOptimizerConfig) if field.init}
     )
+
+
+def _mimo_module_optimizer_config(
+    config: MCoreOptimizerConfig, module: torch.nn.Module, pg_collection: ProcessGroupCollection
+) -> MCoreOptimizerConfig:
+    """Preserve module overlap settings and resolve an all-Adam Muon domain."""
+    from megatron.core.models.mimo.optimizer import _optimizer_config_for_module
+
+    config = _optimizer_config_for_module(config, module)
+    if (
+        config.optimizer not in ("muon", "adaptive_muon")
+        or not uses_layer_wise_optimizer(config)
+        or config.muon_scalar_optimizer != "adam"
+    ):
+        return config
+
+    # DDP has already applied Core's routing predicates. Do not duplicate them:
+    # embeddings and explicitly excluded matrices can also be Adam-only domains.
+    # Missing tags conservatively keep the original path (including older Core).
+    params = [param for param in module.parameters() if param.requires_grad]
+    has_layer_wise = torch.tensor(
+        any(getattr(param, "is_managed_by_layer_wise_optimizer", True) for param in params),
+        dtype=torch.int32,
+        device=params[0].device,
+    )
+    assert pg_collection.intra_dist_opt is not None, "MIMO optimizer requires a module-local optimizer group"
+    # All ranks that align parameter groups must choose the same factory path,
+    # even if a particular TP/PP rank only has Adam-managed parameters locally.
+    dist.all_reduce(has_layer_wise, op=dist.ReduceOp.MAX, group=pg_collection.intra_dist_opt)
+    if has_layer_wise.item():
+        return config
+
+    # Core r0.21 constructs an empty LayerWise optimizer without a config, then
+    # fails when chaining it with Adam. With no Muon-owned parameters anywhere
+    # in this domain, the ordinary distributed Adam factory owns the same DDP
+    # buffers and implements exactly the requested fallback update.
+    return replace(
+        config, optimizer="adam", use_layer_wise_distributed_optimizer=False, use_distributed_optimizer=True
+    )
+
+
+def get_mimo_optimizer(model: MimoModel, config: MCoreOptimizerConfig) -> MimoOptimizer:
+    """Build Core MIMO optimizers with Bridge's per-module config adaptation.
+
+    Core's MIMO factory has no per-module config hook. Keep its module/grid
+    traversal here, delegating optimizer construction, stepping, and checkpoint
+    handling to Core. This also supports Muon components whose trainable
+    parameters are all routed to Adam (for example, a bias-only encoder).
+
+    Args:
+        model: MIMO model with per-component DDP wrappers and process groups.
+        config: Finalized optimizer configuration shared by the components.
+
+    Returns:
+        Core MIMO optimizer retaining an optimizer for each active component.
+    """
+    from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+    from megatron.core.models.mimo.optimizer import MimoOptimizer, ModuleOptimizerInfo
+    from megatron.core.optimizer import get_megatron_optimizer
+    from megatron.core.utils import unwrap_model
+
+    config = _to_mcore_optimizer_config(config)
+    module_infos = {}
+    for name, grid in model.mimo_config.module_to_grid_map.items():
+        optimizer = None
+        pg_collection = None
+        is_active = False
+        if grid.is_current_rank_in_grid():
+            module = model.language_model if name == MIMO_LANGUAGE_MODULE_KEY else model.modality_submodules[name]
+            if module is not None and any(param.requires_grad for param in module.parameters()):
+                is_active = True
+                pg_collection = getattr(unwrap_model(module), "pg_collection", None)
+                assert pg_collection is not None, (
+                    f"Module '{name}' must own a ProcessGroupCollection for optimizer setup"
+                )
+                assert module.ddp_config.num_distributed_optimizer_instances == 1, (
+                    "MIMO optimizer does not yet support num_distributed_optimizer_instances > 1. "
+                    f"Module '{name}' has {module.ddp_config.num_distributed_optimizer_instances} instances."
+                )
+                module_config = _mimo_module_optimizer_config(config, module, pg_collection)
+                optimizer = get_megatron_optimizer(
+                    config=module_config,
+                    model_chunks=[module],
+                    pg_collection=pg_collection,
+                    use_gloo_process_groups=False,
+                    param_group_process_group=pg_collection.intra_dist_opt,
+                )
+        module_infos[name] = ModuleOptimizerInfo(
+            optimizer=optimizer, grid=grid, pg_collection=pg_collection, is_active=is_active
+        )
+    return MimoOptimizer(module_infos, config)
 
 
 @dataclass
@@ -245,11 +337,6 @@ def setup_megatron_mimo(
         )
 
     logger.info(f"Rank {dist.get_rank()}: Creating MimoOptimizer")
-    from megatron.core.models.mimo.optimizer import get_mimo_optimizer
-
-    # cfg.optimizer is finalized by megatron_mimo_runtime_config_update(), but it is a
-    # deferred-post-init Bridge subclass. MCore's MIMO optimizer copies the config per
-    # module with dataclasses.replace(), so normalize it to the native class first.
     optimizer = get_mimo_optimizer(unwrapped_model, _to_mcore_optimizer_config(cfg.optimizer))
 
     # Auto-create per-module LR schedulers
