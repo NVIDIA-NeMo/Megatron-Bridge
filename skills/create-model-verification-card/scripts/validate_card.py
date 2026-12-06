@@ -125,7 +125,7 @@ FEATURE_KEYS = frozenset(
 PACKING_VALUES = frozenset({"offline", "in_batch"})
 CUDA_GRAPH_IMPLEMENTATIONS = frozenset({"local", "transformer_engine"})
 CUDA_GRAPH_SCOPES = frozenset({"full_iteration", "attn", "mlp", "moe", "moe_router", "moe_preprocess", "mamba"})
-MOE_DISPATCHERS = frozenset({"deepep", "hybridep"})
+MOE_DISPATCHERS = frozenset({"deepep", "hybridep", "ncclep"})
 MEGATRON_FSDP_STRATEGIES = frozenset({"optim_grads_params"})
 MANUAL_FORWARD_COSINE_THRESHOLD = 0.99
 MANUAL_FORWARD_REVISION_PINNING_DATE = dt.date(2026, 7, 20)
@@ -697,7 +697,7 @@ def _validate_enabled_features(
 
     dispatcher = features.get("moe_dispatcher")
     if dispatcher is not None and (not isinstance(dispatcher, str) or dispatcher not in MOE_DISPATCHERS):
-        errors.append(f"{_pointer(*path, 'moe_dispatcher')}: expected deepep or hybridep")
+        errors.append(f"{_pointer(*path, 'moe_dispatcher')}: expected deepep, hybridep, or ncclep")
 
     megatron_fsdp = features.get("megatron_fsdp")
     if item_name == "pretrain_fsdp":
