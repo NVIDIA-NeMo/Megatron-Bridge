@@ -52,6 +52,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from megatron.core import activations, parallel_state
+from megatron.core.models.common.embeddings import rotary_pos_embedding
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.experimental_attention_variant import deepseek_v4_hybrid_attention as dsv4
@@ -89,6 +90,7 @@ from megatron.bridge.models.ernie.modeling_ernie55.hyper_connection import (
 )
 from tests.unit_tests.models.ernie.ernie55_test_utils import (
     CallRecorder,
+    CPURotaryTorch,
     cpu_current_device,
     isolate_fused_dispatch,
 )
@@ -289,6 +291,8 @@ def pg_collection(tmp_path_factory):
             # Router buffers, RoPE tables and the loss trackers are allocated on torch.cuda.current_device();
             # these tests run on CPU even when a GPU is present (torch's own callers still see the GPU).
             patch.setattr(torch.cuda, "current_device", cpu_current_device)
+            patch.setattr(rotary_pos_embedding, "torch", CPURotaryTorch())
+            patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
             patch.setattr(dsv4, "TELinear", _LocalLinear)
             patch.setattr(dsv4, "_q_rms_norm", lambda q, eps: q * torch.rsqrt(q.square().mean(-1, keepdim=True) + eps))
             patch.setattr(dsa, "rotate_activation", _hadamard)
@@ -1134,6 +1138,38 @@ class TestSharedMTP:
             "final_layernorm.weight",
         ):
             assert id(model.mtp.layers[0].get_parameter(name)) not in decoder_ids, name
+
+    def test_second_names_of_a_parameter_are_shared_too(self, pg_collection):
+        """MoK registers the routed experts' weights a second time (``megakernel_experts.routed_fc1_weight<i>``)
+        and computes with those names. Every name of an MTP parameter must take the decoder's parameter."""
+
+        class SecondNames(torch.nn.Module):
+            def __init__(self, experts: torch.nn.Module) -> None:
+                super().__init__()
+                for index, param in enumerate(experts.parameters()):
+                    self.register_parameter(f"routed_weight{index}", param)
+
+        model = _build_model(pg_collection, ernie_mtp_shared_last_layer=False)
+        body = model.mtp.layers[0].mtp_model_layer
+        decoder_moe, mtp_moe = model.decoder.layers[3].inner_layer.mlp, body.layers[1].inner_layer.mlp
+        for moe in (decoder_moe, mtp_moe):  # after the experts, as MoELayer builds its MoK backend
+            moe.megakernel_experts = SecondNames(moe.experts)
+        aliases = share_mtp_body_with_last_layer(model)
+        second = {alias: source for alias, source in aliases.items() if ".megakernel_experts." in alias}
+        assert len(second) == len(list(decoder_moe.experts.parameters())) > 0
+        for alias, source in second.items():
+            assert source.startswith("decoder.layers.3.inner_layer.mlp.megakernel_experts."), source
+            assert model.get_parameter(alias) is model.get_parameter(source)
+        for index, param in enumerate(decoder_moe.experts.parameters()):
+            assert getattr(mtp_moe.megakernel_experts, f"routed_weight{index}") is param
+        # Each tensor once, under its decoder name: no MTP copy left for the optimizer to train separately.
+        assert not [name for name, _ in model.named_parameters() if "mtp_model_layer" in name]
+        model.ernie55_mtp_aliases = aliases
+        assert check_ernie55_mtp_aliases(model) == len(aliases)
+        # PEFT leaves both sides of the second names alone too.
+        excluded = model.peft_excluded_module_paths()
+        assert "decoder.layers.3.inner_layer.mlp.megakernel_experts" in excluded
+        assert any(path.endswith("mtp_model_layer.layers.1.inner_layer.mlp.megakernel_experts") for path in excluded)
 
     def test_gradients_sum_both_uses(self, pg_collection):
         """Against an unshared twin with equal weights: shared grad = decoder-use grad + MTP-use grad."""

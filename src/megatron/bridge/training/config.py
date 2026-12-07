@@ -147,6 +147,10 @@ class OptimizerConfig(MCoreOptimizerConfig):
     for field modifications after construction but before computed fields are calculated.
     """
 
+    if hasattr(MCoreOptimizerConfig, "layer_wise_param_layout"):
+        # Resolve the default after selecting the optimizer. Only LayerWise can use compact buffers.
+        layer_wise_param_layout: str | None = None
+
     use_layer_wise_param_layout: bool = False
     """Use the precomputed shard-aligned layout for the LayerWise optimizer.
 
@@ -2519,6 +2523,7 @@ def megatron_mimo_runtime_config_update(cfg: ConfigContainer) -> None:
     # Finalize sub-configs that don't depend on model construction order.
     # NOTE: cfg.model.finalize() is NOT called here — it validates parallelism
     # config and is called inside setup_megatron_mimo() right before build_infra().
+    _validate_and_sync_distributed_optimizer_settings(cfg)
     if hasattr(cfg.dataset, "finalize"):
         cfg.dataset.finalize()
     if hasattr(cfg.optimizer, "finalize"):
@@ -2550,8 +2555,6 @@ def megatron_mimo_runtime_config_update(cfg: ConfigContainer) -> None:
 
             configure_nvtx_profiling(enabled=True)
 
-    _validate_and_sync_distributed_optimizer_settings(cfg)
-
     # The component training loop does not stage reused gradient buffers before
     # overlapped parameter gathering.
     if cfg.ddp.overlap_param_gather and (
@@ -2582,9 +2585,7 @@ def _validate_and_sync_distributed_optimizer_settings(config: ConfigContainer) -
     if uses_layer_wise_optimizer(config.optimizer):
         if config.ddp.num_distributed_optimizer_instances != 1:
             raise ValueError("Layer-wise optimizers require num_distributed_optimizer_instances=1.")
-        # This flag selects the ordinary DistributedOptimizer DDP layout. The
-        # model wrapper enables it only when a shard-aligned LayerWise layout is
-        # requested; compact LayerWise mode intentionally leaves it disabled.
+        # The model wrapper sets the DDP buffer flags for the selected LayerWise layout.
         config.ddp.use_distributed_optimizer = False
     elif ddp_setting or optimizer_setting:
         if ddp_setting != optimizer_setting:

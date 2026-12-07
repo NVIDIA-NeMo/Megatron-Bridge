@@ -18,6 +18,22 @@ from megatron.core.optimizer import OptimizerConfig
 from megatron.core.optimizer.emerging_optimizers import _EMERGING_OPTIMIZERS
 
 
+def uses_padded_layer_wise_layout(config: OptimizerConfig) -> bool:
+    """Read the Bridge boolean alias or Core's native padded/compact selection."""
+    legacy = getattr(config, "use_layer_wise_param_layout", None)
+    if legacy is not None and not uses_layer_wise_optimizer(config):
+        # Plain Adam/SGD carry Core's padded default for validation, but ignore the layout when wrapping.
+        return legacy
+    return bool(legacy) or getattr(config, "layer_wise_param_layout", None) == "padded"
+
+
+def core_layer_wise_layout_kwargs(padded: bool) -> dict:
+    """Translate the Bridge layout option at the boundary with Core."""
+    if hasattr(OptimizerConfig, "layer_wise_param_layout"):
+        return {"layer_wise_param_layout": "padded" if padded else "compact"}
+    return {"use_layer_wise_param_layout": padded}
+
+
 def uses_layer_wise_optimizer(config: OptimizerConfig) -> bool:
     """Return whether optimizer state is distributed by whole parameter tensors."""
     return config.use_layer_wise_distributed_optimizer or config.optimizer.startswith("dist_")
@@ -43,15 +59,21 @@ def normalize_optimizer_config(config: OptimizerConfig, *, ddp_use_distributed_o
     if optimizer_name in ("adam", "sgd"):
         if config.use_layer_wise_distributed_optimizer:
             raise ValueError("Layer-wise distribution requires an emerging optimizer such as muon, not Adam or SGD.")
-        return
-
-    if optimizer_name not in _EMERGING_OPTIMIZERS:
+    elif optimizer_name not in _EMERGING_OPTIMIZERS:
         supported = ", ".join(sorted(_EMERGING_OPTIMIZERS))
         raise ValueError(f"Unsupported optimizer {optimizer_name!r}. Supported emerging optimizers: {supported}.")
-
-    if config.use_distributed_optimizer or ddp_use_distributed_optimizer:
+    elif config.use_distributed_optimizer or ddp_use_distributed_optimizer:
         config.use_layer_wise_distributed_optimizer = True
     if config.use_layer_wise_distributed_optimizer:
         config.use_distributed_optimizer = False
         if config.overlap_param_gather_with_optimizer_step:
             raise ValueError("Layer-wise optimizers do not support overlap_param_gather_with_optimizer_step.")
+
+    if hasattr(config, "layer_wise_param_layout"):
+        padded = getattr(config, "use_layer_wise_param_layout", False)
+        if config.layer_wise_param_layout is None:
+            config.layer_wise_param_layout = (
+                "compact" if config.use_layer_wise_distributed_optimizer and not padded else "padded"
+            )
+        elif padded and config.layer_wise_param_layout != "padded":
+            raise ValueError("Conflicting layer_wise_param_layout and use_layer_wise_param_layout.")
