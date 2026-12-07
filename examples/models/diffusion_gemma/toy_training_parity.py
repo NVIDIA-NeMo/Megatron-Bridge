@@ -347,6 +347,12 @@ def main() -> None:
     parser.add_argument("--ep", type=int, default=1)
     parser.add_argument("--encoder-loss-weight", type=float, default=0.0)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--recompute",
+        choices=["none", "full", "core_attn"],
+        default="none",
+        help="Activation recomputation: none, the 26B recipe's full/uniform/1 setting, or selective core_attn",
+    )
     args = parser.parse_args()
 
     dist.init_process_group("nccl")
@@ -386,6 +392,13 @@ def main() -> None:
         provider.attention_backend = AttnBackend[args.attention_backend]
         provider.diffusion_loss_variant = args.variant
         provider.diffusion_encoder_loss_weight = args.encoder_loss_weight
+        if args.recompute == "full":
+            provider.recompute_granularity = "full"
+            provider.recompute_method = "uniform"
+            provider.recompute_num_layers = 1
+        elif args.recompute == "core_attn":
+            provider.recompute_granularity = "selective"
+            provider.recompute_modules = ["core_attn"]
         provider.finalize()
         provider.initialize_model_parallel(seed=0)
         megatron = provider.provide_distributed_model(wrap_with_ddp=False)[0].cuda().train()
@@ -543,6 +556,7 @@ def main() -> None:
             "ep": args.ep,
             "dtype": "float32",
             "attention_backend": args.attention_backend,
+            "recompute": args.recompute,
             "cases": results,
             "overfit": {
                 "variant": "base-sft",

@@ -154,6 +154,13 @@ def deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_config() -> ConfigContainer:
     # Each manual collection walks every tracked Python object; host RSS stays flat at this interval.
     cfg.train.manual_gc_interval = 500
 
+    # GB200 runs MoK with 40/40 communication SMs; the shared helper's 28/28 is the GB300 starting point.
+    cfg.model.moe_megakernel_backend_config = {
+        **cfg.model.moe_megakernel_backend_config,
+        "fwd_num_comm_sms": 40,
+        "bwd_num_comm_sms": 40,
+    }
+
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
         "CUDA_DEVICE_MAX_CONNECTIONS": 32,

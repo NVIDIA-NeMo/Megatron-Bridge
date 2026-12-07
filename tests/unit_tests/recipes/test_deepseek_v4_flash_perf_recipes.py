@@ -106,7 +106,8 @@ def test_deepseek_v4_flash_128gpu_gb200_fp8mx_config() -> None:
     assert cfg.train.manual_gc is True
     assert cfg.train.manual_gc_interval == 500
 
-    _assert_mok_experts(cfg, _FLASH_MOK_BACKEND_CONFIG)
+    # GB200 uses the shared MoK settings with 40/40 communication SMs.
+    _assert_mok_experts(cfg, {**_FLASH_MOK_BACKEND_CONFIG, "fwd_num_comm_sms": 40, "bwd_num_comm_sms": 40})
 
     assert cfg.model.csa_compress_rotary_base == 40_000
     assert cfg.model.rotary_scaling_factor == 4
@@ -162,10 +163,12 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     assert cfg.model.moe_flex_dispatcher_backend == "ncclep"
     assert cfg.model.moe_flex_dispatcher_num_sms == 32
     assert cfg.model.moe_hybridep_num_sms is None
+    assert is_full_iteration_cuda_graph(cfg.model)
     # MoK is disabled for now, so GB300 keeps the native expert path of the shared base.
     assert cfg.model.moe_megakernel_backend is None
     assert cfg.model.moe_megakernel_backend_config is None
     assert cfg.model.moe_paged_stash is True
+    assert cfg.model.moe_mlp_glu_interleave_size == 32
     assert cfg.model.use_transformer_engine_op_fuser is True
     # The GB200 entry point's manual GC interval is not part of the shared builder.
     assert cfg.train.manual_gc_interval == 10
