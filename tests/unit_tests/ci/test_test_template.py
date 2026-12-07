@@ -16,6 +16,16 @@ pytestmark = pytest.mark.unit
 ACTION = Path(__file__).resolve().parents[3] / ".github/actions/test-template/action.yml"
 
 
+def substitute(text: str, expressions: dict[str, str]) -> str:
+    """Replace each workflow expression with its test value."""
+    return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: expressions[match[1]], text)
+
+
+def step_env(step: dict, expressions: dict[str, str]) -> dict[str, str]:
+    """Evaluate a step's env block the way the runner passes it to the shell."""
+    return {key: substitute(value, expressions) for key, value in step.get("env", {}).items()}
+
+
 @pytest.mark.parametrize("runner", ["nemo-ci-gcp-gpu-x2", "nemo-ci-aws-gpu-x2", "nemo-ci-azure-gpu-x2"])
 @pytest.mark.parametrize("test_exit_code", [0, 7])
 @pytest.mark.parametrize("is_unit_test", [False, True])
@@ -24,14 +34,13 @@ def test_container_startup_cannot_override_gcp_test_environment(
     tmp_path: Path, runner: str, test_exit_code: int, is_unit_test: bool, script: str
 ) -> None:
     action = yaml.safe_load(ACTION.read_text())
-    create = next(step["run"] for step in action["runs"]["steps"] if step.get("id") == "create")
+    create_step = next(step for step in action["runs"]["steps"] if step.get("id") == "create")
     script_dir = "unit_tests" if is_unit_test else "functional_tests/launch_scripts/gb200/active"
     if is_unit_test and script == "L0_probe":
         script = "Launch_Unit_Tests"
     expressions = {
         "inputs.is_unit_test": str(is_unit_test).lower(),
         "github.run_id": "123",
-        "inputs.github-token": "test-token",
         "contains(inputs.runner, 'gcp')": str("gcp" in runner).lower(),
         "inputs.timeout": "1",
         "inputs.is_unit_test == 'true' && 'unit_tests' || format('functional_tests/launch_scripts/{0}', inputs.script_dir)": (
@@ -41,7 +50,7 @@ def test_container_startup_cannot_override_gcp_test_environment(
         "inputs.runner": runner,
         "inputs.container-image": "test-image",
     }
-    create = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: expressions[match[1]], create)
+    create = substitute(create_step["run"], expressions)
 
     startup = tmp_path / "container-startup.sh"
     # PyTorch 26.08 ARM sets BASH_ENV=/etc/bash.bashrc, which sources
@@ -78,11 +87,13 @@ def test_container_startup_cannot_override_gcp_test_environment(
         "NVTE_FLASH_ATTN_V3": "1",
         "NVTE_FLASH_ATTN_V4": "1",
     }
-    subprocess.run(["bash", "-c", create], cwd=tmp_path, env=env, check=True, capture_output=True, text=True)
+    create_env = {**env, **step_env(create_step, expressions)}
+    subprocess.run(["bash", "-c", create], cwd=tmp_path, env=create_env, check=True, capture_output=True, text=True)
     step = next(step for step in action["runs"]["steps"] if step.get("id") == "run-main-script")
     assert step["env"]["SCRIPT"] == "${{ inputs.script }}"
-    run = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: expressions[match[1]], step["run"])
-    result = subprocess.run(["bash", "-eu", "-c", run], cwd=tmp_path, env=env, capture_output=True, text=True)
+    run = substitute(step["run"], expressions)
+    run_env = {**env, **step_env(step, expressions)}
+    result = subprocess.run(["bash", "-eu", "-c", run], cwd=tmp_path, env=run_env, capture_output=True, text=True)
     assert result.returncode == test_exit_code, result.stderr
     assert not (tmp_path / "proof").exists()
     observed = json.loads((tmp_path / "observed.json").read_text())
@@ -105,13 +116,19 @@ def test_result_logging_keeps_script_names_literal(tmp_path: Path, script: str, 
     action = yaml.safe_load(ACTION.read_text())
     step = next(step for step in action["runs"]["steps"] if step.get("id") == "check")
     assert step["env"]["SCRIPT"] == "${{ inputs.script }}"
-    expressions = {"inputs.script": script, "steps.run-main-script.outputs.exit_code": str(exit_code)}
-    run = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: expressions.get(match[1], "false"), step["run"])
+    expressions = {
+        "inputs.script": script,
+        "steps.run-main-script.outputs.exit_code": str(exit_code),
+        "steps.create.outputs.coverage-prefix": "e2e",
+        "inputs.is-optional": "false",
+        "github.run_id": "123",
+    }
+    run = substitute(step["run"], expressions)
     for command in ("docker", "uuidgen"):
         stub = tmp_path / command
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "SCRIPT": script}
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", **step_env(step, expressions)}
     env["GITHUB_OUTPUT"] = str(tmp_path / "output")
     result = subprocess.run(["bash", "-e", "-c", run], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode == (0 if exit_code == 0 else 1), result.stderr
@@ -152,8 +169,9 @@ def test_matrix_preserves_literal_script_names(tmp_path: Path, hardware: str, di
 @pytest.mark.parametrize("mount_fs", [True, False])
 def test_mounted_cache_uses_container_local_config_locks(tmp_path: Path, mount_fs: bool) -> None:
     action = yaml.safe_load(ACTION.read_text())
-    start = next(step["run"] for step in action["runs"]["steps"] if step.get("name") == "Start container")
+    start_step = next(step for step in action["runs"]["steps"] if step.get("name") == "Start container")
     expressions = {
+        "inputs.is_unit_test == 'false'": str(mount_fs).lower(),
         "inputs.test-data-path": "/shared/test-data",
         "github.run_id": "123",
         "inputs.runner": "nemo-ci-gcp-gpu-x2",
@@ -162,11 +180,11 @@ def test_mounted_cache_uses_container_local_config_locks(tmp_path: Path, mount_f
         "inputs.container-image": "test-image",
         "inputs.timeout": "1",
     }
-    start = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: expressions[match[1]], start)
+    start = substitute(start_step["run"], expressions)
     docker = tmp_path / "docker"
     docker.write_text('#!/bin/sh\n[ "$1" != run ] || printf "%s\\n" "$@" > docker-args\n')
     docker.chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "MOUNT_FS": str(mount_fs).lower()}
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", **step_env(start_step, expressions)}
     subprocess.run(["bash", "-c", start], cwd=tmp_path, env=env, check=True, capture_output=True, text=True)
     args = (tmp_path / "docker-args").read_text().splitlines()
     container_env = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--env")
@@ -179,3 +197,70 @@ def test_mounted_cache_uses_container_local_config_locks(tmp_path: Path, mount_f
         assert "MEGATRON_CONFIG_LOCK_DIR" not in container_env
         assert "HF_HUB_OFFLINE" not in container_env
         assert "--volume" not in args
+
+
+@pytest.mark.parametrize("value", ["plain-value", "x $(touch proof)", "x`touch proof`", 'x";touch proof;#', ""])
+def test_container_start_keeps_inputs_literal(tmp_path: Path, value: str) -> None:
+    action = yaml.safe_load(ACTION.read_text())
+    start_step = next(step for step in action["runs"]["steps"] if step.get("name") == "Start container")
+    expressions = {
+        "inputs.is_unit_test == 'false'": "true",
+        "inputs.test-data-path": f"/shared/{value}",
+        "github.run_id": "123",
+        "inputs.runner": f"runner-{value}",
+        "inputs.shard-id": value,
+        "inputs.num-shards": value,
+        "inputs.container-image": f"image-{value}",
+        "inputs.timeout": "1",
+    }
+    start = substitute(start_step["run"], expressions)
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\n[ "$1" != run ] || printf "%s\\n" "$@" > docker-args\n')
+    docker.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", **step_env(start_step, expressions)}
+    subprocess.run(["bash", "-c", start], cwd=tmp_path, env=env, check=True, capture_output=True, text=True)
+    assert not (tmp_path / "proof").exists()
+    args = (tmp_path / "docker-args").read_text().splitlines()
+    container_env = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--env")
+    assert container_env["GHA_RUNNER"] == f"runner-{value}"
+    assert container_env["SHARD_ID"] == value
+    assert container_env["NUM_SHARDS"] == value
+    assert args[args.index("--volume") + 1] == f"/shared/{value}:/home/TestData"
+    assert args[-4:] == [f"image-{value}", "bash", "-c", "sleep 120"]
+
+
+@pytest.mark.parametrize("step_key", [("name", "Start container"), ("id", "create")])
+@pytest.mark.parametrize("timeout", ["a[$(touch proof)]+30", "30 + a[`touch proof`]", "1.5", ""])
+def test_timeout_arithmetic_rejects_non_integers(tmp_path: Path, step_key: tuple[str, str], timeout: str) -> None:
+    action = yaml.safe_load(ACTION.read_text())
+    key, value = step_key
+    step = next(step for step in action["runs"]["steps"] if step.get(key) == value)
+    expressions = {
+        "inputs.is_unit_test == 'false'": "true",
+        "inputs.is_unit_test": "false",
+        "inputs.test-data-path": "/shared/test-data",
+        "github.run_id": "123",
+        "contains(inputs.runner, 'gcp')": "false",
+        "inputs.runner": "nemo-ci-aws-gpu-x2",
+        "inputs.shard-id": "",
+        "inputs.num-shards": "",
+        "inputs.container-image": "test-image",
+        "inputs.timeout": timeout,
+    }
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\ntouch docker-called\n")
+    docker.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", **step_env(step, expressions)}
+    env["GITHUB_OUTPUT"] = str(tmp_path / "output")
+    result = subprocess.run(
+        ["bash", "-e", "-c", substitute(step["run"], expressions)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "timeout must be an integer" in result.stdout
+    assert not (tmp_path / "proof").exists()
+    assert not (tmp_path / "docker-called").exists()
+    assert not (tmp_path / "job.sh").exists()

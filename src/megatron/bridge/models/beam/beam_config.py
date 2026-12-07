@@ -16,7 +16,7 @@
 """Beam model configuration: a ``HybridModel`` config plus the Beam architecture fields."""
 
 from dataclasses import dataclass
-from typing import ClassVar, Optional
+from typing import ClassVar, Literal, Optional
 
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 
@@ -55,6 +55,15 @@ class BeamTransformerConfig(TransformerConfig):
 
     final_logit_softcapping: Optional[float] = None
     """``logits = cap * tanh(logits / cap)`` on the output layer; ``None`` or ``0`` disables it."""
+
+    expert_weight_format: Literal["bf16", "nvfp4"] = "bf16"
+    """Storage of the routed experts' weights. ``"nvfp4"`` keeps them frozen in the ModelOpt NVFP4 checkpoint
+    layout (fp4 e2m1 codes, float8_e4m3fn block scales per 16 values, one fp32 scale per tensor, 0.56 bytes per
+    parameter) and dequantizes them inside the grouped GEMMs; the layer spec then builds
+    :class:`~megatron.bridge.models.common.nvfp4_grouped_linear.NVFP4GroupedLinear` experts instead of TE's grouped
+    linears, so the bf16 experts are never allocated. Requires ``moe_grouped_gemm=True``, ``expert_tensor_parallel_size=1``,
+    bf16 execution without an fp8/fp4 recipe, and an experts-only NVFP4 export as the pretrained checkpoint; the
+    adapters of a PEFT run train in bf16 on top. See ``docs/training/peft.md``."""
 
     def finalize(self) -> None:
         """Run the deferred Megatron-Core post-init, then validate the Beam fields."""

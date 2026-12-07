@@ -92,12 +92,11 @@ Existing users, such as [verl](https://github.com/verl-project/verl/blob/1252cc7
 
 The [consolidation timeline announcement](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) covers the contributor transition and NeMo container releases.
 
-### November 30, 2026: contributor transition
+### December 1–21, 2026: maintenance mode and archive
 
-* Contributions to Megatron-Bridge remain welcome until the November 30 cutoff while Megatron-LM is prepared to host model bridges, training recipes, and LoRA.
-* On **November 30, 2026**, [NVIDIA-NeMo/Megatron-Bridge](https://github.com/NVIDIA-NeMo/Megatron-Bridge) stops accepting new contributions and becomes a public archive. The code remains available for reference.
-* After the cutoff, contribute new models and features directly to [NVIDIA/Megatron-LM](https://github.com/NVIDIA/Megatron-LM). PRs not merged before the cutoff need to be migrated there by their authors.
-* If a PR needs to merge before November 30, ping `@cuichenx` in the [announcement issue](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888#issuecomment-7149568083).
+* Megatron-Bridge is now in maintenance mode. Only critical bug fixes are accepted; contribute new models and features to [NVIDIA/Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
+* On **December 21, 2026**, this repository will become a public archive. The code will remain available for reference.
+* Move open feature PRs to Megatron-LM and link the original PR to preserve the review context. Ask migration questions in [the announcement issue](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) before the archive, or open an issue in [Megatron-LM](https://github.com/NVIDIA/Megatron-LM/issues).
 
 ### December 2026 (Megatron-Core 0.21.0 release)
 
@@ -114,13 +113,21 @@ PR Tracker: [https://github.com/NVIDIA/Megatron-LM/issues/9363](https://github.c
 
 ## User Impact
 
-### megatron.bridge.training
+### For Contributors
 
-We are fully removing the Bridge training loop and consolidating it into `megatron/training`. **Users who currently use `megatron/bridge/training` will need to migrate.**
+* **Submit new work to Megatron-LM.** The `megatron/bridge/models` infrastructure has migrated, and model and checkpoint-conversion PRs can be submitted there now. See merged [PR #9608](https://github.com/NVIDIA/Megatron-LM/pull/9608), which added Llama, GPT-OSS, and DeepSeek-V3 conversion.
+* **Check your model's status before porting code.** Review [Megatron-LM's Bridge examples and supported models](https://github.com/NVIDIA/Megatron-LM/blob/main/examples/bridge/README.md) and open PRs to avoid duplicating work. Not every model family has migrated yet.
+* **Use a clean environment for Megatron-LM development.** Follow Megatron-LM's Bridge setup instructions; do not install standalone `megatron-bridge` alongside it, because both provide `megatron.bridge`.
+* **Keep tests focused and meaningful.** Test the intended end-state behavior, not temporary migration steps or implementation details. Reuse existing coverage and avoid redundant tests. For conversion changes, focus on checkpoint correctness and model outputs.
+* **Move existing feature PRs.** Adapt the change to Megatron-LM's current code, link both PRs, and carry over unresolved review feedback. Post migration questions in [#6888](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) before the archive, or open an issue in [Megatron-LM](https://github.com/NVIDIA/Megatron-LM/issues).
 
-### Checkpoints
+#### megatron.bridge.training
 
-We are unifying the two existing checkpoint formats into a Bridge-like checkpoint format. The “old” checkpoints will be backwards-compatible and will continue to work. Checkpoints generated in the new format will not be supported by “old” code.
+**Continue using Megatron Bridge for training for now.** Megatron-Bridge v0.8, the last standalone release, will ship in NeMo 26.12. The training loop is being consolidated into Megatron-LM, but the required recipes, data pipelines, and PEFT workflows are not all available there yet. Follow [the migration tracker](https://github.com/NVIDIA/Megatron-LM/issues/9363) and move your workload once its training support is available. Before switching, verify a short training run and checkpoint save/resume.
+
+#### Checkpoints
+
+The two checkpoint formats are being unified into a Bridge-like format. The unified format is intended to support existing checkpoints; checkpoints written in the new format will not work with older code. Keep your original checkpoint and record the code version that created it. Test loading and resuming with the new code, and write migrated runs to a separate checkpoint directory. Hugging Face import/export transfers model weights, not optimizer state or training progress; it does not replace a training-resume check.
 
 ### Bridge Containers
 
@@ -130,10 +137,6 @@ The Bridge container will continue to be published and used in the same manner.
 
 The Bridge pip package will be combined with Megatron LM. Users will be able to run `pip install megatron-lm` to install Megatron Core, Bridge and Training packages.
 
-### Megatron-Bridge Issues
+### Issues and Pull Requests
 
-Existing issues will remain open until resolved. Starting in Q1 ‘27, all new issues will need to be created in Megatron-LM.
-
-### Megatron-Bridge PRs
-
-We will be freezing the Megatron-Bridge repository on Nov 30, 2026. All PRs not merged in by then will need to be migrated to Megatron-LM by the user.
+This repository accepts only critical bug-fix PRs during maintenance mode and will be archived on **December 21, 2026**. Ask questions in [#6888](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) before the archive, or open an issue in [Megatron-LM](https://github.com/NVIDIA/Megatron-LM/issues). After the archive, file all new questions and bug reports in Megatron-LM, including reports about standalone Bridge training or recipes. Include your Bridge/container version and link any related issue or PR.

@@ -1,3 +1,16 @@
+> [!IMPORTANT]
+> **Megatron Bridge is now in maintenance mode.**
+>
+> Only critical bug-fix PRs are accepted. Please make future contributions to
+> [Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
+> This repository will become a public archive on **December 21, 2026**.
+>
+> Read the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html)
+> and post questions in [#6888](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) before the archive,
+> or open an issue in [Megatron-LM](https://github.com/NVIDIA/Megatron-LM/issues). After the archive,
+> use Megatron-LM issues for all questions and bug reports, including standalone Bridge workloads.
+> Thank you for your support and contributions. We look forward to continuing together in Megatron-LM!
+
 <div align="center">
 
 # NeMo Megatron Bridge
@@ -11,6 +24,8 @@
 </div>
 
 ## 📣 News
+
+- [12/01/2026] **Megatron Bridge has entered maintenance mode.** New PRs are accepted only for critical bug fixes. Please make future contributions to [Megatron-LM](https://github.com/NVIDIA/Megatron-LM). Thank you to everyone who has contributed! See the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for next steps.
 
 - [11/23/2026] **Megatron Bridge and Megatron-Core were used to train MemTensor’s MemT-1.0**, a family of models that integrates persistent, evolving memory to reuse historical information without reloading the original context. The [Pro model](https://huggingface.co/MemTensor/MemT-1.0-Pro) builds on NVIDIA Nemotron 3 Ultra. Megatron Bridge native support is coming soon. See the [paper](https://arxiv.org/abs/2610.26825) for details.
 

@@ -885,7 +885,7 @@ verification.
 | `cuda_graph.implementation` | `local` or `transformer_engine` |
 | `cuda_graph.scopes` | `full_iteration`, `attn`, `mlp`, `moe`, `moe_router`, `moe_preprocess`, or `mamba` |
 | `context_parallel_size` | integer greater than one |
-| `moe_dispatcher` | `deepep` or `hybridep` |
+| `moe_dispatcher` | `deepep`, `hybridep`, or `ncclep` |
 | `megatron_fsdp` | `optim_grads_params` (only on `pretrain_fsdp`) |
 
 Do not list routine TP/PP/DP sizes, Transformer Engine, fused loss,

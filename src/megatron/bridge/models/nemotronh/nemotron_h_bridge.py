@@ -280,13 +280,11 @@ class NemotronHBridge(MegatronModelBridge):
     # Additional files to copy during HF export (reasoning parser utilities)
     ADDITIONAL_FILE_PATTERNS = ["*reasoning_parser.py"]
 
+    _PATTERN_TO_HF_LAYER_TYPE = {"M": "linear_attention", "*": "full_attention", "E": "moe", "-": "mlp"}
     _HF_LAYER_TYPE_TO_PATTERN = {
+        **{name: symbol for symbol, name in _PATTERN_TO_HF_LAYER_TYPE.items()},
         "mamba": "M",
-        "linear_attention": "M",
         "attention": "*",
-        "full_attention": "*",
-        "moe": "E",
-        "mlp": "-",
     }
 
     @classmethod
@@ -441,12 +439,14 @@ class NemotronHBridge(MegatronModelBridge):
             pattern_parts = pattern.split("/")
             clean_pattern = pattern_parts[0].replace("|", "")
             mtp_patterns = [part for part in pattern_parts[1:] if part]
-            valid_chars = {"M", "E", "*", "-"}
+            separate_mtp_pattern = getattr(provider, "mtp_hybrid_override_pattern", None)
+            if not mtp_patterns and hf_cfg.get("num_nextn_predict_layers") and separate_mtp_pattern:
+                mtp_patterns = [separate_mtp_pattern]
 
             for pattern_name, layer_pattern in [("hybrid_override_pattern", clean_pattern)] + [
                 ("mtp_hybrid_override_pattern", mtp_pattern) for mtp_pattern in mtp_patterns
             ]:
-                unknown = set(layer_pattern) - valid_chars
+                unknown = set(layer_pattern) - cls._PATTERN_TO_HF_LAYER_TYPE.keys()
                 if unknown:
                     raise ValueError(
                         f"Unknown layer type characters in {pattern_name}: {unknown}. "
@@ -460,8 +460,12 @@ class NemotronHBridge(MegatronModelBridge):
                         f"All MTP patterns in hybrid_override_pattern must be identical. Got: {mtp_patterns}."
                     )
                 hf_cfg["mtp_hybrid_override_pattern"] = mtp_pattern
+                hf_cfg["mtp_layers_block_type"] = [cls._PATTERN_TO_HF_LAYER_TYPE[symbol] for symbol in mtp_pattern]
 
+            # AutoBridge projects onto the reference schema: native configs serialize lists,
+            # while the original remote-code configs serialize the pattern strings.
             hf_cfg["hybrid_override_pattern"] = clean_pattern
+            hf_cfg["layers_block_type"] = [cls._PATTERN_TO_HF_LAYER_TYPE[symbol] for symbol in clean_pattern]
 
         # Add auto_map for custom config/modeling classes
         hf_cfg["auto_map"] = {
