@@ -44,14 +44,14 @@ _FLASH_MOK_BACKEND_CONFIG = {
 }
 
 
-def _assert_mok_experts(cfg, *, op_fuser: bool = False) -> None:
+def _assert_mok_experts(cfg) -> None:
     """MoK replaces native dispatch, grouped MLP and combine, and rejects FC1 interleaving and stash."""
     assert cfg.model.moe_megakernel_backend == "mok"
     assert cfg.model.moe_megakernel_backend_config == _FLASH_MOK_BACKEND_CONFIG
     assert cfg.model.moe_pad_experts_for_cuda_graph_inference is True
     assert cfg.model.moe_paged_stash is False
     assert cfg.model.moe_expert_rank_capacity_factor is None
-    assert cfg.model.use_transformer_engine_op_fuser is op_fuser
+    assert cfg.model.use_transformer_engine_op_fuser is False
     assert cfg.model.moe_mlp_glu_interleave_size is None
     assert cfg.model.moe_use_grouped_tensor is True
     assert cfg.model.moe_shared_expert_overlap is False
@@ -173,15 +173,10 @@ def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_matches_gb300_except_kernel_poli
     vrnvl72_cfg = deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config()
     gb300_cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
 
-    _assert_mok_experts(vrnvl72_cfg, op_fuser=True)
-    # Rubin keeps its pre-MoK settings: no SwiGLU clamp, the op fuser, and grouped expert weights.
-    rubin_model_overrides = {
-        "activation_func_clamp_value": None,
-        "use_transformer_engine_op_fuser": True,
-        "moe_use_grouped_tensor": True,
-    }
+    _assert_mok_experts(vrnvl72_cfg)
+    # Rubin differs from GB300 only in dropping the SwiGLU clamp.
+    rubin_model_overrides = {"activation_func_clamp_value": None}
     assert gb300_cfg.model.activation_func_clamp_value == 10.0
-    assert gb300_cfg.model.use_transformer_engine_op_fuser is False
     assert vrnvl72_cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
     assert vrnvl72_cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 1
     # Both use NCCL EP.

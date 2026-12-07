@@ -30,11 +30,10 @@ def deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     """
     cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
 
-    # Rubin's grouped GLU kernel does not support DeepSeek V4's SwiGLU clamp parameters. This is a
-    # benchmark-only override, kept with MoK so the recipe matches its pre-MoK Rubin settings: no
-    # clamp, the Transformer Engine op fuser, and single-grouped expert weights.
+    # Benchmark-only override kept from the pre-MoK Rubin recipe: no SwiGLU clamp. The MoK settings
+    # are inherited from GB300 unchanged; MoK rejects the Transformer Engine op fuser, so grouped
+    # expert tensors are set explicitly instead of through it.
     cfg.model.activation_func_clamp_value = None
-    cfg.model.use_transformer_engine_op_fuser = True
     cfg.model.moe_use_grouped_tensor = True
 
     # Keep the VRNVL72 launch environment explicit instead of inheriting it from GB300.
