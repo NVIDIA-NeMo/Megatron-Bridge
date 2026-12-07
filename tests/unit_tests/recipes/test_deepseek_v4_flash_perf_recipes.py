@@ -76,14 +76,21 @@ def test_deepseek_v4_flash_128gpu_gb200_fp8mx_config() -> None:
     assert cfg.train.manual_gc is True
     assert cfg.train.manual_gc_interval == 500
 
-    assert cfg.model.moe_expert_rank_capacity_factor == 1.5
+    # MoK replaces the paged stash, rank capacity factor, interleaved FC1 and op fuser of the shared base.
+    assert cfg.model.moe_megakernel_backend == "mok"
+    assert cfg.model.moe_megakernel_backend_config == {
+        "fwd_num_comm_sms": 40,
+        "bwd_num_comm_sms": 40,
+        "minibatch_size": 4096,
+        "macrobatch_size": 32768,
+        "schedule_capacity_multiplier": 0.0625,
+        "all_gather_top_experts_chunk_bytes": 2048,
+    }
+    assert cfg.model.moe_expert_rank_capacity_factor is None
     assert cfg.model.moe_pad_experts_for_cuda_graph_inference is True
-    assert cfg.model.moe_paged_stash is True
-    assert cfg.model.moe_paged_stash_page_size == 64
-    assert cfg.model.moe_paged_stash_buffer_size_factor_cpu == 0.0
-    assert cfg.model.moe_paged_stash_buffer_size_factor_cuda == 1.2
-    assert cfg.model.moe_mlp_glu_interleave_size == 32
-    assert cfg.model.use_transformer_engine_op_fuser is True
+    assert cfg.model.moe_paged_stash is False
+    assert cfg.model.moe_mlp_glu_interleave_size is None
+    assert cfg.model.use_transformer_engine_op_fuser is False
 
     assert cfg.model.csa_compress_rotary_base == 40_000
     assert cfg.model.rotary_scaling_factor == 4
@@ -139,8 +146,12 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     assert cfg.model.moe_flex_dispatcher_num_sms == 32
     assert cfg.model.moe_hybridep_num_sms is None
     assert is_full_iteration_cuda_graph(cfg.model)
-    # The GB200 entry point's manual GC interval is not part of the shared builder.
+    # The GB200 entry point's manual GC interval and MoK settings are not part of the shared builder.
     assert cfg.train.manual_gc_interval == 10
+    assert getattr(cfg.model, "moe_megakernel_backend", None) is None
+    assert cfg.model.moe_paged_stash is True
+    assert cfg.model.moe_mlp_glu_interleave_size == 32
+    assert cfg.model.use_transformer_engine_op_fuser is True
     assert cfg.env_vars["NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN"] == 32
 
 
