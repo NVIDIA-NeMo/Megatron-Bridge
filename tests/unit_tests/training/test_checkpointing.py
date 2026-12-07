@@ -1098,6 +1098,9 @@ class TestSaveCheckpoint:
         mock_ft.on_checkpointing_start.assert_called_once()
         mock_gen_state.assert_called_once()
         mock_dist_ckpt.save.assert_called_once()
+        if not cached_strategy:
+            ckpt_cfg = save_checkpoint_fixtures["mock_cfg"].checkpoint
+            assert mock_strategy_cls.call_args.kwargs["cpu_shm_mode"] is ckpt_cfg.async_ckpt_use_cpu_shm
         expected_validation = (validate_sharding or not save_validation_supported) and not (
             (cached_strategy and constant_structure) or (is_mimo and not fully_parallel)
         )

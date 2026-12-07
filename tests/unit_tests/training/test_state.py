@@ -586,6 +586,7 @@ class TestGlobalState:
         mock_config.checkpoint.use_persistent_ckpt_worker = True
         mock_config.checkpoint.async_ckpt_cpu_priority = 10
         mock_config.checkpoint.async_ckpt_io_priority = 3
+        mock_config.checkpoint.async_ckpt_use_cpu_shm = True
         state._cfg = mock_config
 
         mock_async_queue = MagicMock()
@@ -607,7 +608,13 @@ class TestGlobalState:
         ):
             state.initialize_async_checkpoint_worker()
 
-        mock_async_queue_cls.assert_called_once_with(persistent=True)
+        mock_async_queue_cls.assert_called_once_with(persistent=True, cpu_shm_mode=True)
+        mock_async_queue.warmup_persistent_caller.assert_called_once()
+        assert mock_async_queue.warmup_persistent_caller.call_args.kwargs == {
+            "cpu_priority": 10,
+            "io_priority": 3,
+            "cpu_shm_mode": True,
+        }
         assert state._async_calls_queue == mock_async_queue
 
     def test_initialize_async_checkpoint_worker_disabled(self):

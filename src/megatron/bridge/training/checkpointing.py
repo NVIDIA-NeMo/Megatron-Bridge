@@ -1511,6 +1511,7 @@ def save_checkpoint(
                     checkpoint_name,
                     thread_count=ckpt_cfg.dist_ckpt_workers,
                     use_msc=MultiStorageClientFeature.is_enabled(),
+                    use_cpu_shm_for_gpu_tensors=ckpt_cfg.async_ckpt_use_cpu_shm,
                 )
 
                 save_state_dict_ret = save_state_dict_async_plan(
@@ -1543,6 +1544,7 @@ def save_checkpoint(
                         "torch_dist",
                         1,
                         thread_count=ckpt_cfg.storage_writers_per_rank,
+                        cpu_shm_mode=ckpt_cfg.async_ckpt_use_cpu_shm,
                     )
                 else:
                     save_strategy = TorchDistSaveShardedStrategy()

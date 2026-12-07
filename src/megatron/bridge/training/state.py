@@ -425,12 +425,16 @@ class GlobalState:
                 from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncCallsQueue
                 from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import get_write_results_queue
 
-                self._async_calls_queue = AsyncCallsQueue(persistent=self.cfg.checkpoint.use_persistent_ckpt_worker)
+                self._async_calls_queue = AsyncCallsQueue(
+                    persistent=self.cfg.checkpoint.use_persistent_ckpt_worker,
+                    cpu_shm_mode=self.cfg.checkpoint.async_ckpt_use_cpu_shm,
+                )
 
                 if self.cfg.checkpoint.use_persistent_ckpt_worker:
                     warmup_kwargs = {
                         "cpu_priority": self.cfg.checkpoint.async_ckpt_cpu_priority,
                         "io_priority": self.cfg.checkpoint.async_ckpt_io_priority,
+                        "cpu_shm_mode": self.cfg.checkpoint.async_ckpt_use_cpu_shm,
                     }
                     self._async_calls_queue.warmup_persistent_caller(get_rank_safe(), **warmup_kwargs)
                     get_write_results_queue(self.cfg.checkpoint.async_write_results_mp_mode)
