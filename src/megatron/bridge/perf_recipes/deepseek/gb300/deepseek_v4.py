@@ -25,7 +25,7 @@ from megatron.bridge.models.hybrid.hybrid_provider import transformer_engine_hyb
 from megatron.bridge.perf_recipes._common import _benchmark_common, _enable_ncclep, _perf_precision
 from megatron.bridge.perf_recipes.deepseek.gb200.deepseek_v4 import (
     _build_deepseek_v4_flash_gb200_fp8mx,
-    _enable_deepseek_v4_flash_mok,  # noqa: F401 - kept for the MoK call disabled below
+    _enable_deepseek_v4_flash_mok,
 )
 from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
 from megatron.bridge.recipes.common import _pretrain_common
@@ -73,11 +73,10 @@ def _build_deepseek_v4_flash_gb300_fp8mx() -> ConfigContainer:
 
 
 def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
-    """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8, full-iteration CUDA graph, native experts on NCCL EP."""
+    """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8, full-iteration CUDA graph, MoK experts."""
     cfg = _build_deepseek_v4_flash_gb300_fp8mx()
     _enable_ncclep(cfg)
-    # MoK is disabled temporarily to measure NCCL EP against HybridEP on the native expert path.
-    # _enable_deepseek_v4_flash_mok(cfg)
+    _enable_deepseek_v4_flash_mok(cfg)
 
     # The shared base declares the HybridEP launch environment; this recipe uses NCCL EP.
     cfg.env_vars = {

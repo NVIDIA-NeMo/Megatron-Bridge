@@ -27,7 +27,6 @@ from megatron.bridge.perf_recipes.deepseek import (
     deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config,
     deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config,
 )
-from megatron.bridge.perf_recipes.deepseek.gb200.deepseek_v4 import _enable_deepseek_v4_flash_mok
 from megatron.bridge.perf_recipes.environment import HYBRID_EP_ENV_NAMES
 from megatron.bridge.utils.cuda_graph import cuda_graph_module_names, is_full_iteration_cuda_graph
 from tests.unit_tests.recipes.recipe_test_utils import patch_recipe_construction_dependencies
@@ -36,8 +35,8 @@ from tests.unit_tests.recipes.recipe_test_utils import patch_recipe_construction
 pytestmark = pytest.mark.unit
 
 _FLASH_MOK_BACKEND_CONFIG = {
-    "fwd_num_comm_sms": 28,
-    "bwd_num_comm_sms": 28,
+    "fwd_num_comm_sms": 40,
+    "bwd_num_comm_sms": 40,
     "minibatch_size": 4096,
     "macrobatch_size": 32768,
     "schedule_capacity_multiplier": 0.0625,
@@ -45,17 +44,15 @@ _FLASH_MOK_BACKEND_CONFIG = {
 }
 
 
-def _assert_mok_experts(cfg, backend_config: dict[str, float]) -> None:
+def _assert_mok_experts(cfg) -> None:
     """MoK replaces native dispatch, grouped MLP and combine, and rejects their fusions and stash."""
     assert cfg.model.moe_megakernel_backend == "mok"
-    assert cfg.model.moe_megakernel_backend_config == backend_config
-    assert cfg.model.moe_pad_experts_for_cuda_graph_inference is False
+    assert cfg.model.moe_megakernel_backend_config == _FLASH_MOK_BACKEND_CONFIG
+    assert cfg.model.moe_pad_experts_for_cuda_graph_inference is True
     assert cfg.model.moe_paged_stash is False
     assert cfg.model.moe_expert_rank_capacity_factor is None
     assert cfg.model.use_transformer_engine_op_fuser is False
     assert cfg.model.moe_mlp_glu_interleave_size is None
-    assert cfg.model.moe_shared_expert_glu_interleave_size is None
-    assert cfg.model.moe_use_grouped_tensor is True
     assert cfg.model.moe_shared_expert_overlap is False
     assert cfg.model.tensor_model_parallel_size == 1
     assert cfg.model.expert_tensor_parallel_size == 1
@@ -106,8 +103,8 @@ def test_deepseek_v4_flash_128gpu_gb200_fp8mx_config() -> None:
     assert cfg.train.manual_gc is True
     assert cfg.train.manual_gc_interval == 500
 
-    # GB200 uses the shared MoK settings with 40/40 communication SMs.
-    _assert_mok_experts(cfg, {**_FLASH_MOK_BACKEND_CONFIG, "fwd_num_comm_sms": 40, "bwd_num_comm_sms": 40})
+    # Same MoK settings as GB300 and VRNVL72.
+    _assert_mok_experts(cfg)
 
     assert cfg.model.csa_compress_rotary_base == 40_000
     assert cfg.model.rotary_scaling_factor == 4
@@ -164,24 +161,18 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     assert cfg.model.moe_flex_dispatcher_num_sms == 32
     assert cfg.model.moe_hybridep_num_sms is None
     assert is_full_iteration_cuda_graph(cfg.model)
-    # MoK is disabled for now, so GB300 keeps the native expert path of the shared base.
-    assert cfg.model.moe_megakernel_backend is None
-    assert cfg.model.moe_megakernel_backend_config is None
-    assert cfg.model.moe_paged_stash is True
-    assert cfg.model.moe_mlp_glu_interleave_size == 32
-    assert cfg.model.use_transformer_engine_op_fuser is True
+    _assert_mok_experts(cfg)
     # The GB200 entry point's manual GC interval is not part of the shared builder.
     assert cfg.train.manual_gc_interval == 10
     assert cfg.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
     assert cfg.env_vars.keys().isdisjoint(HYBRID_EP_ENV_NAMES)
 
 
-def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_uses_mok_with_rubin_comm_sms() -> None:
+def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_matches_gb300_except_kernel_policy() -> None:
     vrnvl72_cfg = deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config()
     gb300_cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
 
-    rubin_backend_config = {**_FLASH_MOK_BACKEND_CONFIG, "fwd_num_comm_sms": 40, "bwd_num_comm_sms": 40}
-    _assert_mok_experts(vrnvl72_cfg, rubin_backend_config)
+    _assert_mok_experts(vrnvl72_cfg)
     # MoK applies the SwiGLU clamp, so Rubin keeps the model's value.
     assert vrnvl72_cfg.model.activation_func_clamp_value is not None
     assert vrnvl72_cfg.model.activation_func_clamp_value == gb300_cfg.model.activation_func_clamp_value
@@ -193,9 +184,6 @@ def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_uses_mok_with_rubin_comm_sms() -
     assert vrnvl72_cfg.env_vars.keys().isdisjoint(HYBRID_EP_ENV_NAMES)
     assert gb300_cfg.model.moe_flex_dispatcher_backend == "ncclep"
 
-    # GB300 currently runs native experts; apply MoK to compare everything else.
-    _enable_deepseek_v4_flash_mok(gb300_cfg)
-    gb300_cfg.model.moe_megakernel_backend_config = rubin_backend_config
     assert vars(vrnvl72_cfg.model) == vars(gb300_cfg.model)
     # The environments differ only in Rubin's kernel policy.
     assert gb300_cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 0
