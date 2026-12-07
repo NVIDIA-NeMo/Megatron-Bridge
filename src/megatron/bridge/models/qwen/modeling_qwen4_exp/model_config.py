@@ -64,6 +64,8 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
     builder: ClassVar[str] = "megatron.bridge.models.qwen.modeling_qwen4_exp.Qwen4ExpModelBuilder"
     transformer_config_class: ClassVar[type[TransformerConfig]] = Qwen4ExpTransformerConfig
     hybrid_attention_layers_include_mlp: ClassVar[bool] = True
+    # Core dev's transformer validation and the builder both consume this pattern.
+    _mirrored_transformer_fields: ClassVar[frozenset[str]] = frozenset({"hybrid_layer_pattern"})
     position_embedding_type: str = "rope"
     scatter_embedding_sequence_parallel: bool = True
     hf_model_text_only: bool = False

@@ -519,9 +519,8 @@ class TestBuildDistributedModel:
         model_cfg = _make_gpt_model_config()
         cfg = MagicMock()
         cfg.model = model_cfg
-        cfg.ddp = MagicMock()
-        cfg.optimizer.overlap_param_gather_with_optimizer_step = False
-        cfg.ddp.use_megatron_fsdp = False
+        cfg.ddp = DistributedDataParallelConfig()
+        cfg.optimizer = OptimizerConfig(overlap_param_gather_with_optimizer_step=False)
         cfg.dist = DistributedInitConfig()
         cfg.rng.data_parallel_random_init = False
         return cfg, model_cfg

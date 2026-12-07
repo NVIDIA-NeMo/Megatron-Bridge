@@ -248,6 +248,10 @@ def test_model_setup_forwards_layerwise_layout(builder, name, layerwise, param_l
             kwargs = model.provide_distributed_model.call_args.kwargs
     assert kwargs["use_layer_wise_distributed_optimizer"] is (name not in ("adam", "sgd"))
     padded = uses_padded_layer_wise_layout(optimizer)
+    if builder and hasattr(cfg.ddp, "use_layer_wise_param_layout"):
+        assert kwargs["ddp_config"].use_layer_wise_param_layout is padded
+        assert kwargs["ddp_config"] is not cfg.ddp
+        assert not cfg.ddp.use_layer_wise_param_layout
     if builder and "layer_wise_param_layout" in MCoreOptimizerConfig.__dataclass_fields__:
         assert kwargs["layer_wise_param_layout"] == ("padded" if padded else "compact")
         assert "use_layer_wise_param_layout" not in kwargs

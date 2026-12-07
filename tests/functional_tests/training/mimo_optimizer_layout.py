@@ -94,6 +94,7 @@ def build(
     overlap: bool = False,
     fallback_case: str | None = None,
 ) -> tuple[MimoModel, MimoOptimizer]:
+    modern_core = hasattr(layer_wise_optimizer, "configure_ddp_for_layer_wise_optimizer")
     default_layout = mode == "default"
     if default_layout:
         mode = "compact"
@@ -180,11 +181,12 @@ def build(
                 for p in buffer.param_index_map
             }
             assert set(entries) == {id(p) for p in component.parameters() if p.requires_grad}
-            if mode == "full":
+            if mode == "full" or (modern_core and optimizer_name != "adam" and mode == "compact"):
                 for identity, layer_wise in entries.items():
-                    expected = optimizer_name == "muon" and original[identity].endswith(
-                        (".linear.weight", ".second.weight")
-                    )
+                    matrix_names = (".linear.weight", ".second.weight")
+                    if modern_core and optimizer_name in ("lion", "soap"):
+                        matrix_names += (".excluded.weight",)
+                    expected = optimizer_name != "adam" and original[identity].endswith(matrix_names)
                     assert layer_wise == expected, original[identity]
             logger.info("%s %s layout: %s", optimizer_name, mode, {original[k]: v for k, v in entries.items()})
         else:
@@ -214,7 +216,14 @@ def build(
         if optimizer_name == "adam" and mode != "replicated":
             children = getattr(opt, "chained_optimizers", [opt])
             assert children and all(isinstance(child, DistributedOptimizer) for child in children)
-        elif optimizer_name != "adam" and mode == "compact" and not SPLIT_LAYER_WISE_BUFFERS:
+        elif modern_core and optimizer_name != "adam" and mode != "replicated":
+            children = [opt] if isinstance(opt, LayerWiseDistributedOptimizer) else opt.chained_optimizers
+            assert isinstance(children[0], LayerWiseDistributedOptimizer)
+            assert children[0].param_layout == ("padded" if mode == "full" else "compact")
+            assert all(isinstance(child, DistributedOptimizer) for child in children[1:])
+            if not matrices_only:
+                assert any(isinstance(child, DistributedOptimizer) for child in children[1:])
+        elif optimizer_name != "adam" and mode == "compact":
             assert isinstance(opt, LayerWiseDistributedOptimizer)
             assert not opt.use_buffer_param_sync
         if optimizer_name != "adam" and mode != "replicated":
@@ -237,15 +246,19 @@ def build(
             matrices = {
                 identity for identity in trainable if original[identity].endswith((".linear.weight", ".second.weight"))
             }
-            expected_owned = (
-                matrices if optimizer_name == "muon" and (SPLIT_LAYER_WISE_BUFFERS or mode == "full") else trainable
-            )
+            managed = matrices
+            if modern_core and optimizer_name != "muon":
+                managed = matrices | {
+                    identity for identity in trainable if original[identity].endswith(".excluded.weight")
+                }
+            expected_owned = trainable if mode == "compact" and not modern_core else managed
             assert set().union(*owned, *expert_owned) == expected_owned
             assert sum(map(len, owned)) == len(set().union(*owned))
-            # Expert fallback groups change the compact packing order; they need
-            # complete/disjoint ownership, not a matrix on every dense-DP shard.
-            if matrices and fallback_case is None:
-                assert all(shard.intersection(matrices) for shard in owned)
+            # Packing order differs across Core versions; every rank must agree on ownership.
+            owners = [sorted(original[identity] for identity in shard) for shard in owned]
+            all_owners = [None] * dist.get_world_size()
+            dist.all_gather_object(all_owners, owners)
+            assert all(other == owners for other in all_owners)
             if expert_owned:
                 assert sum(map(len, expert_owned)) == len(set().union(*expert_owned))
                 assert set[int]().union(*owned).isdisjoint(set[int]().union(*expert_owned))

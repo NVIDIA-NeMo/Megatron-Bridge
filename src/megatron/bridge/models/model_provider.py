@@ -145,7 +145,11 @@ def build_distributed_models(
         kwargs["mixed_precision_wrapper"] = partial(_wrap_keeping_float32_tensors, mixed_precision_wrapper)
     builder = model_config.get_builder_cls()(model_config)
     if "use_layer_wise_param_layout" in kwargs:
-        kwargs.update(mcore_layer_wise_layout_kwargs(kwargs.pop("use_layer_wise_param_layout")))
+        padded = kwargs.pop("use_layer_wise_param_layout")
+        ddp_config = kwargs.get("ddp_config")
+        if hasattr(ddp_config, "use_layer_wise_param_layout"):
+            kwargs["ddp_config"] = dataclasses.replace(ddp_config, use_layer_wise_param_layout=padded)
+        kwargs.update(mcore_layer_wise_layout_kwargs(padded))
     return builder.build_distributed_models(pg_collection=pg_collection, **kwargs)
 
 
@@ -796,6 +800,8 @@ def get_model(
                 ddp_config,
                 use_distributed_optimizer=use_layer_wise_param_layout,
             )
+            if hasattr(effective_ddp_config, "use_layer_wise_param_layout"):
+                effective_ddp_config.use_layer_wise_param_layout = use_layer_wise_param_layout
         model = _ddp_wrap(
             model,
             data_parallel_random_init,
