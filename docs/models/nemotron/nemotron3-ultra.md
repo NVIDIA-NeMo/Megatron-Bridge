@@ -321,38 +321,38 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>GB200</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>2026-09-03</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-04</dd></div>
       </dl>
       <section class="verification-recorded-metrics">
         <h5>Recorded metrics</h5>
         <dl class="verification-metric-list">
           <div>
             <dt>Initial loss</dt>
-            <dd>12.25656</dd>
+            <dd>12.25615</dd>
           </div>
           <div>
             <dt>Final loss</dt>
-            <dd>8.224941</dd>
+            <dd>8.139578</dd>
           </div>
           <div>
             <dt>Step time · last 10 avg</dt>
-            <dd>10,125.530 ms</dd>
+            <dd>8,653.590 ms</dd>
           </div>
           <div>
             <dt>Model throughput · last 10 avg</dt>
-            <dd>291.790 TFLOP/s/GPU</dd>
+            <dd>341.630 TFLOP/s/GPU</dd>
           </div>
           <div>
             <dt>Token throughput · last 10 avg</dt>
-            <dd>809.044 tokens/s/GPU</dd>
+            <dd>946.659 tokens/s/GPU</dd>
           </div>
           <div>
             <dt>Peak allocated memory</dt>
-            <dd>178.170 GiB</dd>
+            <dd>177.300 GiB</dd>
           </div>
           <div>
             <dt>Peak reserved memory</dt>
-            <dd>181.380 GiB</dd>
+            <dd>178.570 GiB</dd>
           </div>
         </dl>
       </section>
@@ -368,7 +368,7 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>In the card&#x27;s current base container, the public checkpoint-initialized BF16 library recipe completed all 20 bounded RedPajama2 head_01 optimizer steps at TP4/PP4/CP1/EP16/ETP1, GBS/MBS 256/1, and sequence length 8192. Natural expert routing, non-FSDP distributed optimizer, HybridEP, targeted expert-activation offload, selective attention/layernorm recompute, numerical checks, and the library optimizer and constant-LR schedule remained active. Every keyed step had finite loss, throughput, and gradient norm with zero skipped and zero NaN iterations, and durable Weights &amp; Biases telemetry was produced.
+        <p>In a NeMo nightly base container (2026-12-03), the public checkpoint-initialized BF16 library recipe completed all 20 bounded RedPajama2 head_01 optimizer steps at TP4/PP4/CP1/EP16/ETP1, GBS/MBS 256/1, and sequence length 8192. Natural expert routing, non-FSDP distributed optimizer, NCCL EP, targeted expert-activation offload, selective attention/layernorm recompute, numerical checks, and the library optimizer and constant-LR schedule remained active. Every keyed step had finite loss, throughput, and gradient norm with zero skipped and zero NaN iterations.
 </p>
       </section>
     </article>
