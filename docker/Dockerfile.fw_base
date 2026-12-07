@@ -167,6 +167,22 @@ RUN --mount=type=bind,source=docker/common/install_aws_ofi_nccl.sh,target=/opt/i
 
 ##############################################################################
 ##
+## NCCL runtime defaults
+##
+## With NCCL 2.32.5 and 2.32.6, ncclCommAbort() can block forever while other
+## ranks on the node are still running, unless NCCL's cuMem host path is
+## enabled. A rank that fails then hangs in failure cleanup instead of exiting.
+## Enable the path explicitly, which restores the NCCL 2.32.3 abort behavior.
+## NCCL still test-allocates at startup and falls back to /dev/shm if cuMem host
+## allocations do not work on the host. Remove once the base image ships an
+## NCCL release with the fix. Set after the plugin build so it does not
+## invalidate earlier layer caches.
+##############################################################################
+
+ENV NCCL_CUMEM_HOST_ENABLE=1
+
+##############################################################################
+##
 ## Final layer of FW_BASE container
 ##
 ## default, FW_BASE_FINAL=fw_toolkit_builder
