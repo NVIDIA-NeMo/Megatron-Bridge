@@ -28,7 +28,7 @@ from megatron.bridge.utils.cuda_graph import set_full_iteration_cuda_graph
 
 
 def _build_deepseek_v4_flash_gb200_fp8mx() -> ConfigContainer:
-    """Shared native-expert HybridEP MXFP8 base for the DeepSeek V4 Flash GB200 and GB300 recipes."""
+    """Shared HybridEP MXFP8 base for the DeepSeek V4 Flash GB200 recipe and its GB300 derivative."""
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config()
 
     cfg.model.tensor_model_parallel_size = 1
@@ -115,13 +115,10 @@ def _build_deepseek_v4_flash_gb200_fp8mx() -> ConfigContainer:
 
 
 def _enable_deepseek_v4_flash_mok(cfg: ConfigContainer) -> None:
-    """Run the Flash experts through the MoK megakernel instead of native dispatch, grouped MLP and combine.
-
-    MoK runs dispatch, the routed and shared experts, and combine as one megakernel, so EP
-    communication overlaps expert compute. The selected flex dispatcher backend is not
-    constructed, so it no longer chooses the transport. Requires the Mixture-of-Kittens MCore
-    integration build in the container. Shared by the GB200, GB300 and VRNVL72 Flash recipes.
-    """
+    """MoK megakernel settings shared by the GB200, GB300 and VRNVL72 DeepSeek V4 Flash recipes."""
+    # MoK runs dispatch, the routed and shared experts, and combine as one megakernel, so EP
+    # communication overlaps expert compute. It needs non-interleaved FC1 weights, no op fuser,
+    # and its own expert padding instead of the paged stash and rank capacity factor.
     cfg.model.moe_megakernel_backend = "mok"
     cfg.model.moe_megakernel_backend_config = {
         "fwd_num_comm_sms": 40,
@@ -131,8 +128,6 @@ def _enable_deepseek_v4_flash_mok(cfg: ConfigContainer) -> None:
         "schedule_capacity_multiplier": 0.0625,
         "all_gather_top_experts_chunk_bytes": 2048,
     }
-    # MoK needs non-interleaved FC1 weights, no op fuser, and its own expert padding instead of
-    # the paged stash and rank capacity factor.
     cfg.model.use_transformer_engine_op_fuser = False
     cfg.model.moe_mlp_glu_interleave_size = None
     cfg.model.moe_paged_stash = False
@@ -140,15 +135,16 @@ def _enable_deepseek_v4_flash_mok(cfg: ConfigContainer) -> None:
 
 
 def deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_config() -> ConfigContainer:
-    """DeepSeek V4 Flash pretrain: 128× GB200, MXFP8, full-iteration CUDA graph, MoK experts."""
+    """DeepSeek V4 Flash pretrain: 128× GB200, MXFP8, full-iteration CUDA graph, NCCL EP."""
     cfg = _build_deepseek_v4_flash_gb200_fp8mx()
     _enable_ncclep(cfg)
-    _enable_deepseek_v4_flash_mok(cfg)
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
     # Each manual collection walks every tracked Python object; host RSS stays flat at this interval.
     cfg.train.manual_gc_interval = 500
+
+    _enable_deepseek_v4_flash_mok(cfg)
 
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
