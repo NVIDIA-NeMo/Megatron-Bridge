@@ -193,6 +193,11 @@ docker buildx build \
   .
 ```
 
+The image sets `NCCL_CUMEM_HOST_ENABLE=1`. With NCCL 2.32.5 and 2.32.6, `ncclCommAbort()` can
+otherwise block forever while other ranks on the node are still running, so a failing rank hangs
+instead of exiting. The megatron-bridge and fw-final images inherit the setting. Set it to `-1` at
+run time to restore NCCL's own detection, or to `0` to disable the cuMem host path.
+
 ### Step 2 — megatron-bridge (`Dockerfile.ci`)
 
 Built with the fw-base image as `BASE_IMAGE` (see [Megatron-Bridge container](#megatron-bridge-container)):
