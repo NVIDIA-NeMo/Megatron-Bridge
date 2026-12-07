@@ -77,6 +77,8 @@ def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
     cfg = _build_deepseek_v4_flash_gb300_fp8mx()
     _enable_ncclep(cfg)
     _enable_deepseek_v4_flash_mok(cfg)
+    # Single-grouped expert weights with device-side expert token counts, as in the GB200 recipe.
+    cfg.model.moe_use_grouped_tensor = True
 
     # The shared base declares the HybridEP launch environment; this recipe uses NCCL EP.
     cfg.env_vars = {

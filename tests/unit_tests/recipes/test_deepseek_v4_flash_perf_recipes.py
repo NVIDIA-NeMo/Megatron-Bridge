@@ -53,6 +53,7 @@ def _assert_mok_experts(cfg, *, op_fuser: bool = False) -> None:
     assert cfg.model.moe_expert_rank_capacity_factor is None
     assert cfg.model.use_transformer_engine_op_fuser is op_fuser
     assert cfg.model.moe_mlp_glu_interleave_size is None
+    assert cfg.model.moe_use_grouped_tensor is True
     assert cfg.model.moe_shared_expert_overlap is False
     assert cfg.model.tensor_model_parallel_size == 1
     assert cfg.model.expert_tensor_parallel_size == 1
