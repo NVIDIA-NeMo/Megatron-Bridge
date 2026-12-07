@@ -20,14 +20,24 @@ from megatron.bridge.perf_recipes.nemotronh.common import (
     ConfigContainer,
     _apply_nemotron_3_nano_perf_defaults,
     _apply_nemotron_3_super_perf_defaults,
+    _apply_nemotron_3_ultra_perf_defaults,
     _benchmark_common,
     _nemotron_3_super_nvfp4_precision,
+    _nemotron_3_ultra_nvfp4_precision,
     _perf_precision,
     load_quantization_recipe,
     nemotron_3_nano_pretrain_config,
     nemotron_3_super_pretrain_config,
+    nemotron_3_ultra_pretrain_config,
 )
+from megatron.bridge.recipes.nemotronh.h100.nemotron_3_ultra import _split_hybrid_layer_pattern
 from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
+
+
+# Balanced 8-stage (PP=4, VP=2) layer allocation across the 108 decoder layers of Nemotron 3 Ultra.
+# Stage 0 (PP rank 0, VP 0) trims one layer for the embedding, and stage 7 (PP rank 3, VP 1) trims
+# three layers to balance the output layer, 2-depth MTP block, and the trailing BF16 layers in NVFP4.
+_NEMOTRON_3_ULTRA_B200_LAYERS_PER_STAGE = (13, 14, 14, 14, 14, 14, 14, 11)
 
 
 # Public Nemotron 3.5 Lightning checkpoint used by the Lightning recipe API.
@@ -439,6 +449,138 @@ def nemotron_3_5_lightning_pretrain_8gpu_b200_nvfp4_config() -> ConfigContainer:
         # Use cuDNN LayerNorm for this measured baseline.
         "NVTE_NORM_BWD_USE_CUDNN": 1,
         "NVTE_NORM_FWD_USE_CUDNN": 1,
+        # NVFP4 fast-math path.
+        "NVTE_USE_FAST_MATH": 1,
+    }
+    return cfg
+
+
+def _build_nemotron_3_ultra_b200_config(*, mixed_precision) -> ConfigContainer:
+    """Shared builder for 256-GPU B200 Nemotron 3 Ultra perf recipes."""
+    cfg = nemotron_3_ultra_pretrain_config()
+    cfg.mixed_precision = mixed_precision
+
+    _apply_nemotron_3_ultra_perf_defaults(cfg)
+
+    # Standard distributed optimizer (legacy DDP, no Megatron-FSDP or GTP).
+    cfg.dist.use_megatron_fsdp = False
+    cfg.ddp.use_megatron_fsdp = False
+    cfg.ddp.use_distributed_optimizer = True
+    cfg.ddp.num_distributed_optimizer_instances = 1
+
+    # Parallelism: TP4 (intra-node NVL8) / PP4 / VP2 / EP32 / ETP1 / CP1.
+    cfg.model.tensor_model_parallel_size = 4
+    cfg.model.pipeline_model_parallel_size = 4
+    cfg.model.virtual_pipeline_model_parallel_size = 2
+    cfg.model.context_parallel_size = 1
+    cfg.model.sequence_parallel = True
+    cfg.model.expert_tensor_parallel_size = 1
+    cfg.model.expert_model_parallel_size = 32
+    cfg.model.pipeline_model_parallel_layout = None
+    cfg.model.hybrid_layer_pattern = _split_hybrid_layer_pattern(
+        cfg.model.hybrid_layer_pattern,
+        _NEMOTRON_3_ULTRA_B200_LAYERS_PER_STAGE,
+    )
+    cfg.model.overlap_p2p_comm = True
+    cfg.model.batch_p2p_comm = False
+    cfg.model.seq_length = 8192
+    cfg.train.global_batch_size = 256
+
+    # MXFP8 and NVFP4 require router padding for quantization.
+    cfg.model.moe_router_padding_for_quantization = True
+
+    # Fine-grained activation offloading of the fused grouped MLP FC1 output (~484M elements/layer).
+    # Requires NVTE_CPU_OFFLOAD_V1=1 in the launch environment (set in each recipe's env_vars).
+    cfg.model.fine_grained_activation_offloading = True
+    cfg.model.min_offloaded_tensor_size = 350_000_000
+    cfg.model.offload_modules = ["fused_group_mlp"]
+    cfg.model.fine_grained_offloading_max_inflight_offloads = 1
+
+    # Selective recompute of the MoE activation output while offloading the FC1 pre-activation tensor.
+    cfg.model.recompute_granularity = "selective"
+    cfg.model.recompute_modules = ["moe_act"]
+
+    # Partial Transformer Engine CUDA graphs covering Mamba, attention, and MoE router + shared experts.
+    cfg.model.cuda_graph_impl = "transformer_engine"
+    set_cuda_graph_modules(cfg.model, ["attn", "mamba", "moe_router"])
+    cfg.rng.te_rng_tracker = True
+    cfg.model.use_te_rng_tracker = True
+
+    _enable_ncclep(cfg)
+    # Device-side expert token counts avoid a per-layer host sync during fast NCCL-EP dispatch.
+    cfg.model.moe_use_grouped_tensor = True
+    return cfg
+
+
+def nemotron_3_ultra_pretrain_256gpu_b200_fp8mx_config(*, num_gpus: int = 256) -> ConfigContainer:
+    """Nemotron 3 Ultra (550B-A55B LatentMoE) pretrain: 256× B200, MXFP8, NCCL EP.
+
+    TP4 + SP / PP4 / VP2 / CP1 / EP32 / ETP1, GBS 256 / MBS 1, seq 8192, BF16 + MXFP8 mixed
+    precision, NCCL EP flex dispatcher, TE partial CUDA graphs (attn/mamba/moe_router), CuteDSL
+    fused grouped MLP, selective ``moe_act`` recompute + fine-grained activation offload, MTP=2.
+
+    Args:
+        num_gpus: Retained for signature consistency across 256-GPU Ultra perf recipes.
+    """
+    del num_gpus
+    cfg = _build_nemotron_3_ultra_b200_config(mixed_precision=_perf_precision("fp8_mx"))
+    # Keep process settings next to the recipe so users can see the exact benchmark environment.
+    cfg.env_vars = {
+        **COMMON_PERF_ENV_VARS,
+        # CUDA stream scheduling for this model and parallel layout.
+        "CUDA_DEVICE_MAX_CONNECTIONS": 32,
+        # CUDA graph and allocator behavior for this recipe.
+        "NCCL_GRAPH_REGISTER": 0,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
+        # NCCL user-buffer and launch settings.
+        "NCCL_NVLS_ENABLE": 0,
+        # Pull/push mode is single-LSA-team only; EP32 spans four 8-GPU NVLink domains.
+        "NCCL_EP_HT_EM_PULL_PUSH": 0,
+        # Transformer Engine overlap settings for this model.
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
+        # Required by fine_grained_activation_offloading (TE >= 2.10.0) to avoid offloading weights.
+        "NVTE_CPU_OFFLOAD_V1": 1,
+        # Enable TE's CuteDSL fused grouped MLP kernel (sm100+) for moe_act activation recompute.
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
+    }
+    return cfg
+
+
+def nemotron_3_ultra_pretrain_256gpu_b200_nvfp4_config(*, num_gpus: int = 256) -> ConfigContainer:
+    """Nemotron 3 Ultra (550B-A55B LatentMoE) pretrain: 256× B200, NVFP4, NCCL EP.
+
+    TP4 + SP / PP4 / VP2 / CP1 / EP32 / ETP1, GBS 256 / MBS 1, seq 8192, BF16 + NVFP4 mixed
+    precision with ``fp4_param_gather`` (last 16 layers in BF16), NCCL EP flex dispatcher, TE
+    partial CUDA graphs (attn/mamba/moe_router), CuteDSL fused grouped MLP, selective ``moe_act``
+    recompute + fine-grained activation offload, MTP=2.
+
+    Args:
+        num_gpus: Retained for signature consistency across 256-GPU Ultra perf recipes.
+    """
+    del num_gpus
+    cfg = _build_nemotron_3_ultra_b200_config(mixed_precision=_nemotron_3_ultra_nvfp4_precision())
+    # Keep process settings next to the recipe so users can see the exact benchmark environment.
+    cfg.env_vars = {
+        **COMMON_PERF_ENV_VARS,
+        # CUDA stream scheduling for this model and parallel layout.
+        "CUDA_DEVICE_MAX_CONNECTIONS": 32,
+        # CUDA graph and allocator behavior for this recipe.
+        "NCCL_GRAPH_REGISTER": 0,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
+        # NCCL user-buffer and launch settings.
+        "NCCL_NVLS_ENABLE": 0,
+        # Pull/push mode is single-LSA-team only; EP32 spans four 8-GPU NVLink domains.
+        "NCCL_EP_HT_EM_PULL_PUSH": 0,
+        # Transformer Engine overlap settings for this model.
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
+        # Required by fine_grained_activation_offloading (TE >= 2.10.0) to avoid offloading weights.
+        "NVTE_CPU_OFFLOAD_V1": 1,
+        # Enable TE's CuteDSL fused grouped MLP kernel (sm100+) for moe_act activation recompute.
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
         # NVFP4 fast-math path.
         "NVTE_USE_FAST_MATH": 1,
     }
