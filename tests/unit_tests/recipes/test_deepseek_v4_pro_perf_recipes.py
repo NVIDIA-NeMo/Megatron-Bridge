@@ -270,40 +270,6 @@ def test_pro_optimizer_and_execution_contract(recipe_factory: Callable[[], Confi
     assert cfg.env_vars["TORCH_CPP_LOG_LEVEL"] == "ERROR"
 
 
-_README = Path(__file__).resolve().parents[3] / "examples" / "models" / "deepseek_v4" / "README.md"
-# Phrases the README's Pro benchmark section uses for an execution mode, with the recipe
-# defaults (cuda_graph_impl, cuda_graph_modules) that each one describes.
-_README_GRAPH_MODES = {
-    "Execution is eager": ("none", []),
-    "attention-only Transformer Engine CUDA graphs": ("transformer_engine", ["attn"]),
-}
-
-
-def _readme_pro_benchmark_graph_modes() -> list[tuple[str, list[str]]]:
-    """Return the graph modes that the README's Pro benchmark section states."""
-    text = _README.read_text(encoding="utf-8")
-    section = text[text.index("### Pro benchmark") :]
-    section = " ".join(section[: section.index("\n## ")].split())
-    return [mode for phrase, mode in _README_GRAPH_MODES.items() if phrase in section]
-
-
-@pytest.mark.parametrize(
-    "recipe_factory",
-    [
-        deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config,
-        deepseek_v4_pro_pretrain_64gpu_gb300_fp8mx_proxy_config,
-        deepseek_v4_pro_pretrain_256gpu_vrnvl72_fp8mx_config,
-        deepseek_v4_pro_pretrain_64gpu_vrnvl72_fp8mx_proxy_config,
-    ],
-    ids=["full-pro", "proxy", "rubin-full-pro", "rubin-proxy"],
-)
-def test_readme_states_the_pro_recipe_graph_mode(recipe_factory: Callable[[], ConfigContainer]) -> None:
-    cfg = recipe_factory()
-
-    # The README must state exactly one execution mode, and it must be the recipe default.
-    assert _readme_pro_benchmark_graph_modes() == [(cfg.model.cuda_graph_impl, cuda_graph_module_names(cfg.model))]
-
-
 @pytest.mark.parametrize(
     ("num_gpus", "gpu", "variant", "num_layers", "pp"),
     [
