@@ -51,6 +51,7 @@ from megatron.core.utils import get_model_config
 from megatron.training.models.base import ModelConfig
 
 from megatron.bridge.models.config import from_hf_pretrained, save_hf_pretrained
+from megatron.bridge.training.utils.optimizer_utils import mcore_layer_wise_layout_kwargs
 from megatron.bridge.utils.common_utils import get_local_rank_preinit
 from megatron.bridge.utils.instantiate_utils import InstantiationMode
 
@@ -143,6 +144,8 @@ def build_distributed_models(
     if mixed_precision_wrapper is not None:
         kwargs["mixed_precision_wrapper"] = partial(_wrap_keeping_float32_tensors, mixed_precision_wrapper)
     builder = model_config.get_builder_cls()(model_config)
+    if "use_layer_wise_param_layout" in kwargs:
+        kwargs.update(mcore_layer_wise_layout_kwargs(kwargs.pop("use_layer_wise_param_layout")))
     return builder.build_distributed_models(pg_collection=pg_collection, **kwargs)
 
 
@@ -801,8 +804,8 @@ def get_model(
             use_megatron_fsdp=use_megatron_fsdp,
             use_torch_fsdp2=use_torch_fsdp2,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            use_layer_wise_param_layout=use_layer_wise_param_layout,
             pg_collection=pg_collection,
+            **mcore_layer_wise_layout_kwargs(use_layer_wise_param_layout),
         )
 
     return model
