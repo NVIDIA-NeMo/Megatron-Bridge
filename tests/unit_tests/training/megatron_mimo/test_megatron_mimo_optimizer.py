@@ -49,6 +49,24 @@ def test_all_fallback_domain_uses_distributed_adam(optimizer_name, overlap):
     }
 
 
+@pytest.mark.parametrize("optimizer_name", ["muon", "adaptive_muon"])
+def test_all_fallback_domain_drops_compact_layer_wise_layout(optimizer_name):
+    config = OptimizerConfig(
+        optimizer=optimizer_name,
+        use_layer_wise_distributed_optimizer=True,
+        layer_wise_param_layout="compact",
+        lr=0.002,
+    )
+    module = _component(layer_wise=False)
+    with patch("megatron.bridge.training.setup_megatron_mimo.dist.all_reduce"):
+        result = _mimo_module_optimizer_config(config, module, module.pg_collection)
+    assert result.optimizer == "adam"
+    assert not result.use_layer_wise_distributed_optimizer
+    # Core's OptimizerConfig.validate() rejects "compact" without the layer-wise optimizer.
+    assert result.layer_wise_param_layout == "padded"
+    assert config.layer_wise_param_layout == "compact"
+
+
 @pytest.mark.parametrize("layer_wise,remote_matrix", [(True, False), (None, False), (False, True)])
 def test_keep_muon_for_local_or_remote_matrices_or_missing_routing_tags(layer_wise, remote_matrix):
     config = OptimizerConfig(optimizer="muon", use_layer_wise_distributed_optimizer=True)
