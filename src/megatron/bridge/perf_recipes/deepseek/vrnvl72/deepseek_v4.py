@@ -26,10 +26,16 @@ from megatron.bridge.training.config import ConfigContainer
 def deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     """DeepSeek V4 Flash pretrain: 128× VRNVL72, MXFP8, MoK experts (derived from GB300).
 
-    MoK applies the model's SwiGLU clamp, so the recipe no longer drops it for Rubin's grouped
-    GLU kernel. Requires a Rubin-capable MoK build.
+    Requires a Rubin-capable MoK build.
     """
     cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
+
+    # Rubin's grouped GLU kernel does not support DeepSeek V4's SwiGLU clamp parameters. This is a
+    # benchmark-only override, kept with MoK so the recipe matches its pre-MoK Rubin settings: no
+    # clamp, the Transformer Engine op fuser, and single-grouped expert weights.
+    cfg.model.activation_func_clamp_value = None
+    cfg.model.use_transformer_engine_op_fuser = True
+    cfg.model.moe_use_grouped_tensor = True
 
     # Keep the VRNVL72 launch environment explicit instead of inheriting it from GB300.
     cfg.env_vars = {
