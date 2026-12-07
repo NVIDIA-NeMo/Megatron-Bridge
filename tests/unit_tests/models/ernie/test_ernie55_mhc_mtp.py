@@ -91,6 +91,7 @@ from tests.unit_tests.models.ernie.ernie55_test_utils import (
     CallRecorder,
     cpu_current_device,
     isolate_fused_dispatch,
+    patch_cpu_rotary,
 )
 
 
@@ -289,6 +290,7 @@ def pg_collection(tmp_path_factory):
             # Router buffers, RoPE tables and the loss trackers are allocated on torch.cuda.current_device();
             # these tests run on CPU even when a GPU is present (torch's own callers still see the GPU).
             patch.setattr(torch.cuda, "current_device", cpu_current_device)
+            patch_cpu_rotary(patch)
             patch.setattr(dsv4, "TELinear", _LocalLinear)
             patch.setattr(dsv4, "_q_rms_norm", lambda q, eps: q * torch.rsqrt(q.square().mean(-1, keepdim=True) + eps))
             patch.setattr(dsa, "rotate_activation", _hadamard)
