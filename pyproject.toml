@@ -92,7 +92,9 @@ dependencies = [
     "megatron-core[dev,inference,mlm,te]",
     "qwen-vl-utils",
     "nvidia-resiliency-ext",
-    "flash-linear-attention",
+    # 0.6.1 drops the fla.modules.convolution and fla.modules.l2norm aliases that
+    # Megatron-LM core_r0.21.0 GatedDeltaNet imports, which disables its GDN layers.
+    "flash-linear-attention<0.6.1",
     "timm",
     "open-clip-torch>=3.2.0",
     "mlflow>=3.16.0",   # CVE-2025-15031, CVE-2026-71211
