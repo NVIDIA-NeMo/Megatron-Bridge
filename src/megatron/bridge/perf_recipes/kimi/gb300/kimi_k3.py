@@ -57,6 +57,8 @@ def _kimi_k3_config(*, full_model: bool) -> ConfigContainer:
         tensor_model_parallel_size=1,
         pipeline_model_parallel_size=4 if full_model else 1,
         virtual_pipeline_model_parallel_size=None,
+        # Match the native CLI: release sent AttnRes payloads during PP warmup/1F1B.
+        deallocate_pipeline_outputs=True,
         expert_model_parallel_size=64,
         expert_tensor_parallel_size=1,
         context_parallel_size=1,

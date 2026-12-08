@@ -25,6 +25,7 @@ from typing import Any, Callable, Optional, Union
 import torch
 import torch.profiler
 from megatron.core.distributed import DistributedDataParallel as DDP
+from megatron.core.distributed import finalize_model_grads
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV1,
     FullyShardedDataParallelV2,
@@ -923,6 +924,9 @@ def train_step(
     model_config = get_model_config(model[0])
     train_config = cfg.train
     optim_config = cfg.optimizer
+    offload_enabled, sync_before_offload, delay_master_offload = _configure_optimizer_state_offload(
+        optimizer, model_config, optim_config
+    )
 
     rerun_state_machine = get_rerun_state_machine()
     packing_enabled = global_batch_packing_enabled(model_config)
@@ -932,15 +936,30 @@ def train_step(
     packed_num_microbatches = None
     rerun_data_iterator = data_iterator
     while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
+        if offload_enabled and not sync_before_offload:
+            optimizer.offload_optimizer_state_for_forward(offload_master=not delay_master_offload)
+
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
         optimizer.zero_grad()
 
+        if sync_before_offload:
+            # Compact LayerWise gathers read FP32 masters after the grad-buffer reset.
+            # Complete only the optimizer-owned bucket groups before releasing masters.
+            optimizer.ensure_master_weights_for_pre_forward_param_sync()
+            optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
+            optimizer.offload_optimizer_state_for_forward(offload_master=not delay_master_offload)
+
         _handle_mxfp8_param_buffer_copy(
             optimizer=optimizer,
             model=model,
         )
+
+        if delay_master_offload:
+            # A sibling DistributedOptimizer may reuse the grad buffer for MXFP8
+            # staging. Its copy above must finish reading masters before D2H.
+            optimizer.offload_optimizer_state_for_forward()
 
         # Handle finetuning vs pretraining data consumption
         seq_length = getattr(model_config, "seq_length", cfg.model.seq_length)  # Default for pretraining
@@ -1794,6 +1813,46 @@ def _check_skip_can_advance_train_data_iterator(
             "rank that reads batches. Pass one training data iterator, which Bridge shares between the model "
             "chunks, or remove the iterations from train.iterations_to_skip."
         )
+
+
+def _configure_optimizer_state_offload(
+    optimizer: MegatronOptimizer, model_config: Any, optimizer_config: Any
+) -> tuple[bool, bool, bool]:
+    """Wire Core's chunked state lifecycle while preserving the gradient finalizer.
+
+    Returns whether offload is enabled, whether an explicit parameter gather must
+    precede it, and whether MXFP8 staging must precede master-weight offload.
+    Core versions without this optional feature keep the ordinary training path.
+    """
+    enabled = bool(
+        getattr(optimizer_config, "chunked_optimizer_state_offload", False)
+        and getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
+    )
+    if not enabled:
+        return False, False, False
+
+    sync_before_offload = optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
+    delay_master_offload = bool(
+        optimizer_config.reuse_grad_buf_for_mxfp8_param_ag and optimizer_config.overlap_param_gather
+    )
+    finalizer = getattr(model_config, "finalize_model_grads_func", None)
+    if getattr(finalizer, "_chunked_optimizer_state_offload_wrapped_optimizer", None) is not optimizer:
+        base_finalizer = getattr(finalizer, "_chunked_optimizer_state_offload_base_finalize_model_grads_func", None)
+        if base_finalizer is None:
+            base_finalizer = finalizer or finalize_model_grads
+
+        def finalize_with_state_reload(*args: Any, **kwargs: Any) -> Any:
+            optimizer.prefetch_optimizer_state_for_gradient_finalization()
+            return base_finalizer(*args, **kwargs)
+
+        setattr(finalize_with_state_reload, "_chunked_optimizer_state_offload_wrapped_optimizer", optimizer)
+        setattr(
+            finalize_with_state_reload,
+            "_chunked_optimizer_state_offload_base_finalize_model_grads_func",
+            base_finalizer,
+        )
+        model_config.finalize_model_grads_func = finalize_with_state_reload
+    return True, sync_before_offload, delay_master_offload
 
 
 def _handle_mxfp8_param_buffer_copy(

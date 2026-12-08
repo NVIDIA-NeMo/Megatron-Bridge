@@ -55,6 +55,7 @@ def test_model_serialization_preserves_situ_and_backend(factory: Callable[[], Co
     assert restored.attention_output_gate_fusion
     assert restored.mtp_num_layers == model.mtp_num_layers
     assert restored.pipeline_model_parallel_size == model.pipeline_model_parallel_size
+    assert restored.deallocate_pipeline_outputs
 
 
 def test_proxy_retains_width_but_has_one_stage_and_no_mtp() -> None:
