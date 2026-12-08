@@ -25,7 +25,8 @@ from megatron.bridge.recipes.deepseek.h100.deepseek_v4 import (
     DEEPSEEK_V4_FLASH_HF_PATH,
     _deepseek_v4_mxfp8_quant_recipe,
 )
-from megatron.bridge.recipes.utils.environment_utils import COMMON_RECIPE_ENV_VARS
+from megatron.bridge.recipes.utils.determinism_utils import apply_determinism_overrides
+from megatron.bridge.recipes.utils.environment_utils import COMMON_RECIPE_ENV_VARS, DETERMINISM_ENV_VARS
 from megatron.bridge.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
     distributed_muon_with_cosine_annealing,
@@ -137,6 +138,52 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config() -> ConfigContainer:
     cfg.ddp.use_megatron_fsdp = False
     cfg.env_vars = {
         **COMMON_RECIPE_ENV_VARS,
+        "NVTE_CPU_OFFLOAD_V1": 1,
+    }
+    return cfg
+
+
+def _apply_deepseek_v4_determinism_overrides(cfg: ConfigContainer) -> None:
+    """Apply the shared determinism overrides and select the Triton backend for fused mHC.
+
+    Deterministic DeepSeek-V4 training needs an SM10x GPU (see the recipe docstrings), so fused mHC
+    is turned on here instead of being derived from the GPU of the host that builds the config.
+    The default ``auto`` backend picks cuTile kernels where cuTile is installed, and Megatron-Core
+    does not pin cuTile's autotuned tile choice in deterministic mode. It pins Triton's. The mHC
+    operations that have no Triton kernel (the h_aggregate backward and the fused projection,
+    RMS norm and compute_h) run their native torch implementation instead of cuTile.
+    """
+    apply_determinism_overrides(cfg)
+    cfg.model.use_fused_mhc = True
+    cfg.model.mhc_norm_eps_inside_sqrt = False  # fused mHC only supports eps outside the sqrt
+    cfg.model.mhc_fused_backend = "triton"
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> ConfigContainer:
+    """Return a deterministic DeepSeek-V4-Flash BF16 pretrain config for 64 GB200 GPUs (PP=8, EP=8).
+
+    Wraps :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config` and applies
+    :func:`~megatron.bridge.recipes.utils.determinism_utils.apply_determinism_overrides`, then turns
+    on fused mHC with its Triton backend. All other settings stay the base recipe's. The base recipe
+    turns fused mHC on only when the host that builds the config has an SM10x GPU.
+
+    Requirements:
+
+    - An SM10x GPU (GB200 or GB300). Under deterministic mode the CSA layers use cuDNN's
+      deterministic sparse-attention backward, which needs SM10x and nvidia-cudnn-frontend >= 1.29.
+    - Transformer Engine >= 2.20. Earlier versions have a write race in the fused MoE permute
+      backward (router-probability gradient), and this recipe keeps permute fusion on.
+
+    Packed (THD) sequences and context parallelism do not support deterministic mode at the
+    current Megatron-Core pin, so this recipe keeps the base recipe's unpacked, CP=1 layout.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config()
+    _apply_deepseek_v4_determinism_overrides(cfg)
+
+    # Keep the exact process environment visible on the recipe.
+    cfg.env_vars = {
+        **COMMON_RECIPE_ENV_VARS,
+        **DETERMINISM_ENV_VARS,
         "NVTE_CPU_OFFLOAD_V1": 1,
     }
     return cfg
@@ -508,6 +555,49 @@ def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config() -> ConfigContainer
         "NVTE_NORM_BWD_USE_CUDNN": 1,
         "NVTE_NORM_FWD_USE_CUDNN": 1,
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 0,
+    }
+    return cfg
+
+
+def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_deterministic_config() -> ConfigContainer:
+    """Return a deterministic DeepSeek-V4-Flash six-layer proxy BF16 pretrain config for 8 GB200 GPUs.
+
+    Wraps :func:`deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config` and applies
+    :func:`~megatron.bridge.recipes.utils.determinism_utils.apply_determinism_overrides`, then turns
+    on fused mHC with its Triton backend. All other settings stay the base recipe's. The base recipe
+    turns fused mHC on only when the host that builds the config has an SM10x GPU.
+
+    The proxy runs every DeepSeek-V4 layer type (sliding-window, CSA with the DSA indexer, HCA,
+    mHC, hash-routed MoE and MTP) on two nodes, so it is the cheap check for the 64-GPU
+    deterministic recipe.
+
+    Requirements:
+
+    - An SM10x GPU (GB200 or GB300). Under deterministic mode the CSA layers use cuDNN's
+      deterministic sparse-attention backward, which needs SM10x and nvidia-cudnn-frontend >= 1.29.
+    - Transformer Engine >= 2.20. Earlier versions have a write race in the fused MoE permute
+      backward (router-probability gradient), and this recipe keeps permute fusion on.
+
+    Packed (THD) sequences and context parallelism do not support deterministic mode at the
+    current Megatron-Core pin, so this recipe keeps the base recipe's unpacked, CP=1 layout.
+    """
+    cfg = deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config()
+    _apply_deepseek_v4_determinism_overrides(cfg)
+
+    # Keep the exact process environment visible on the recipe. NVTE_ALLOW_NONDETERMINISTIC_ALGO
+    # comes from DETERMINISM_ENV_VARS.
+    cfg.env_vars = {
+        **COMMON_RECIPE_ENV_VARS,
+        **DETERMINISM_ENV_VARS,
+        "CUDA_DEVICE_MAX_CONNECTIONS": 32,
+        "NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN": 8,
+        "NUM_OF_TOKENS_PER_CHUNK_COMBINE_API": 128,
+        "NVLINK_DOMAIN_SIZE": 72,
+        "USE_MNNVL": 1,
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_NORM_BWD_USE_CUDNN": 1,
+        "NVTE_NORM_FWD_USE_CUDNN": 1,
     }
     return cfg
 
