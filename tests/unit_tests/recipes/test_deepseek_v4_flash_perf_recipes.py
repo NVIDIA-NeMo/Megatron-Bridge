@@ -174,8 +174,9 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     # One macrobatch covers the routed rows a rank receives per microbatch under balanced routing.
     routed_rows = cfg.train.micro_batch_size * cfg.model.seq_length * cfg.model.moe_router_topk
     assert cfg.model.moe_megakernel_backend_config["macrobatch_size"] == routed_rows
-    # The GB200 entry point's manual GC interval is not part of the shared builder.
-    assert cfg.train.manual_gc_interval == 10
+    # Same manual GC interval as the GB200 entry point; the shared builder's is 10.
+    assert cfg.train.manual_gc is True
+    assert cfg.train.manual_gc_interval == 500
     assert cfg.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
     assert cfg.env_vars.keys().isdisjoint(HYBRID_EP_ENV_NAMES)
 
@@ -189,6 +190,7 @@ def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_matches_gb300_except_kernel_poli
     rubin_model_overrides = {"activation_func_clamp_value": None}
     assert vrnvl72_cfg.model.expert_model_parallel_size == 64
     assert vrnvl72_cfg.model.recompute_modules == []
+    assert vrnvl72_cfg.train.manual_gc_interval == 500
     assert gb300_cfg.model.activation_func_clamp_value == 10.0
     assert vrnvl72_cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
     assert vrnvl72_cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 1
