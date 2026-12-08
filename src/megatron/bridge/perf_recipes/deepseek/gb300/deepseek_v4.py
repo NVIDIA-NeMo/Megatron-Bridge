@@ -73,11 +73,22 @@ def _build_deepseek_v4_flash_gb300_fp8mx() -> ConfigContainer:
 
 
 def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
-    """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8."""
+    """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8, NCCL EP, EP64."""
     cfg = _build_deepseek_v4_flash_gb300_fp8mx()
     _enable_ncclep(cfg)
     _enable_deepseek_v4_flash_mok(cfg)
     cfg.model.moe_use_grouped_tensor = True
+
+    # Six experts per rank halve MoK's per-expert weight-gradient tasks and the expert state each
+    # rank holds, which lowers peak memory at the same step time as EP32.
+    cfg.model.expert_model_parallel_size = 64
+    # A rank receives 2 x 4096 tokens x top-6 = 49152 routed rows per microbatch under balanced
+    # routing. One macrobatch of that size keeps every forward intermediate for backward; a
+    # smaller one makes the backward megakernel recompute the rows beyond the first macrobatch.
+    cfg.model.moe_megakernel_backend_config = {
+        **cfg.model.moe_megakernel_backend_config,
+        "macrobatch_size": 49152,
+    }
 
     # The shared base declares the HybridEP launch environment; this recipe uses NCCL EP.
     cfg.env_vars = {

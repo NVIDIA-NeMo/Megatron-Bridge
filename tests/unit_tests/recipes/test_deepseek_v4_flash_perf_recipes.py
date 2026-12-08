@@ -44,10 +44,14 @@ _FLASH_MOK_BACKEND_CONFIG = {
 }
 
 
-def _assert_mok_experts(cfg) -> None:
+# GB300 holds a whole microbatch's routed rows (2 x 4096 tokens x top-6) in one MoK macrobatch.
+_FLASH_GB300_MOK_BACKEND_CONFIG = {**_FLASH_MOK_BACKEND_CONFIG, "macrobatch_size": 49152}
+
+
+def _assert_mok_experts(cfg, *, backend_config: dict[str, int | float] = _FLASH_MOK_BACKEND_CONFIG) -> None:
     """MoK replaces native dispatch, grouped MLP and combine, and rejects FC1 interleaving and stash."""
     assert cfg.model.moe_megakernel_backend == "mok"
-    assert cfg.model.moe_megakernel_backend_config == _FLASH_MOK_BACKEND_CONFIG
+    assert cfg.model.moe_megakernel_backend_config == backend_config
     assert cfg.model.moe_pad_experts_for_cuda_graph_inference is True
     assert cfg.model.moe_paged_stash is False
     assert cfg.model.moe_expert_rank_capacity_factor is None
@@ -152,7 +156,8 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     assert cfg.model.tensor_model_parallel_size == 1
     assert cfg.model.pipeline_model_parallel_size == 1
     assert cfg.model.virtual_pipeline_model_parallel_size is None
-    assert cfg.model.expert_model_parallel_size == 32
+    assert cfg.model.expert_model_parallel_size == 64
+    assert cfg.model.num_moe_experts % cfg.model.expert_model_parallel_size == 0
     assert cfg.train.global_batch_size == 2048
     assert cfg.train.micro_batch_size == 2
     assert cfg.model.recompute_modules == ["mla_up_proj"]
@@ -162,7 +167,10 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     assert cfg.model.moe_flex_dispatcher_num_sms == 32
     assert cfg.model.moe_hybridep_num_sms is None
     assert is_full_iteration_cuda_graph(cfg.model)
-    _assert_mok_experts(cfg)
+    _assert_mok_experts(cfg, backend_config=_FLASH_GB300_MOK_BACKEND_CONFIG)
+    # One macrobatch covers the routed rows a rank receives per microbatch under balanced routing.
+    routed_rows = cfg.train.micro_batch_size * cfg.model.seq_length * cfg.model.moe_router_topk
+    assert cfg.model.moe_megakernel_backend_config["macrobatch_size"] == routed_rows
     # The GB200 entry point's manual GC interval is not part of the shared builder.
     assert cfg.train.manual_gc_interval == 10
     assert cfg.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
@@ -174,8 +182,15 @@ def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_matches_gb300_except_kernel_poli
     gb300_cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
 
     _assert_mok_experts(vrnvl72_cfg)
-    # Rubin differs from GB300 only in dropping the SwiGLU clamp.
-    rubin_model_overrides = {"activation_func_clamp_value": None}
+    # Rubin drops the SwiGLU clamp and keeps the EP32 layout and 32768-row MoK macrobatch it was
+    # measured with; GB300's EP64 and 49152-row macrobatch are not measured on Rubin.
+    rubin_model_overrides = {
+        "activation_func_clamp_value": None,
+        "expert_model_parallel_size": 32,
+        "moe_megakernel_backend_config": _FLASH_MOK_BACKEND_CONFIG,
+    }
+    assert gb300_cfg.model.expert_model_parallel_size == 64
+    assert gb300_cfg.model.moe_megakernel_backend_config == _FLASH_GB300_MOK_BACKEND_CONFIG
     assert gb300_cfg.model.activation_func_clamp_value == 10.0
     assert vrnvl72_cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
     assert vrnvl72_cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 1

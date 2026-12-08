@@ -25,7 +25,7 @@ from megatron.bridge.training.config import ConfigContainer
 
 
 def deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
-    """DeepSeek V4 Flash pretrain: 128× VRNVL72, MXFP8, NCCL EP (alias of GB300)."""
+    """DeepSeek V4 Flash pretrain: 128× VRNVL72, MXFP8, NCCL EP, built on the GB300 recipe at EP32."""
     cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
     _enable_ncclep(cfg)
 
@@ -33,6 +33,14 @@ def deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     # benchmark-only override.
     cfg.model.activation_func_clamp_value = None
     cfg.model.moe_use_grouped_tensor = True
+
+    # GB300's EP64 and single 49152-row MoK macrobatch are not measured on Rubin; keep the EP32
+    # layout and 32768-row macrobatch this recipe was measured with.
+    cfg.model.expert_model_parallel_size = 32
+    cfg.model.moe_megakernel_backend_config = {
+        **cfg.model.moe_megakernel_backend_config,
+        "macrobatch_size": 32768,
+    }
 
     # Keep the VRNVL72 launch environment explicit instead of inheriting it from GB300.
     cfg.env_vars = {
