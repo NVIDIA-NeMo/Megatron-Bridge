@@ -115,6 +115,23 @@ def test_deepseek_v3_256gpu_vrnvl72_nvfp4_uses_full_iteration_stack() -> None:
         cfg.model.virtual_pipeline_model_parallel_size,
         cfg.model.expert_model_parallel_size,
     ) == (1, 2, 8, 32)
+    # Execution settings carried over from the 256-GPU MXFP8 recipe.
+    assert cfg.model.moe_flex_dispatcher_num_sms == 64
+    assert cfg.model.fused_residual_rmsnorm is True
+    assert cfg.model.cuda_graph_warmup_steps == 2
+    assert cfg.optimizer.optimizer_cuda_graph is True
+    assert cfg.dist.use_gloo_process_groups is False
+    assert cfg.train.manual_gc_interval == 500
+    assert cfg.train.manual_gc_eval is False
+    assert cfg.train.check_optimizer_step_success is False
+    assert cfg.dataset.create_attention_mask is False
+    assert cfg.dataset.prefetch_factor == 32
+    assert cfg.env_vars["TORCH_DIST_USE_NCCL2"] == 0
+    assert cfg.env_vars["NCCL_EP_DISPATCH_SMS"] == 32
+    assert cfg.env_vars["NCCL_EP_COMBINE_SMS"] == 24
+    assert cfg.env_vars["NVTE_EP_FUSED_PREPARE_DISPATCH"] == 1
+    # The shared-expert grouped GEMM crashes under NVFP4, so it stays off.
+    assert getattr(cfg.model, "use_grouped_gemm_for_shared_expert", False) is False
 
 
 @pytest.mark.parametrize(

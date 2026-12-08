@@ -486,6 +486,25 @@ def deepseek_v3_pretrain_256gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
 
+    # Execution settings carried over from the 256-GPU MXFP8 recipe that apply to NVFP4.
+    # Measured on 256 VR NVL72 GPUs (nemo 26.10.01): 5.95 s/step, 2866 TFLOPS/GPU.
+    # Not carried over: MXFP8 dispatch/combine (TE cannot requantize an MXFP8 payload to NVFP4),
+    # the fused MLA KV RoPE quantization (MXFP8 only), and the shared-expert grouped GEMM
+    # (use_grouped_gemm_for_shared_expert / moe_shared_expert_glu_interleave_size), which
+    # crashes under NVFP4.
+    cfg.model.moe_flex_dispatcher_num_sms = 64
+    cfg.model.fused_residual_rmsnorm = True
+    cfg.model.cuda_graph_warmup_steps = 2
+    cfg.optimizer.optimizer_cuda_graph = True
+    cfg.dist.use_gloo_process_groups = False
+    cfg.train.manual_gc_interval = 500
+    cfg.train.manual_gc_eval = False
+    cfg.train.check_optimizer_step_success = False
+    # The attention backend builds the causal mask, so the dataloader skips building one.
+    cfg.dataset.create_attention_mask = False
+    # Buffer more than a whole step of microbatches before the full-iteration CUDA graph replays.
+    cfg.dataset.prefetch_factor = 32
+
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
@@ -495,12 +514,24 @@ def deepseek_v3_pretrain_256gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
         "NCCL_GRAPH_REGISTER": 0,
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
+        # Keep per-group NCCL communicators instead of world-wide splits for every new group.
+        "TORCH_DIST_USE_NCCL2": 0,
         # NCCL user-buffer and launch settings.
         "NCCL_NVLS_ENABLE": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        # NCCL EP SM budgets per phase and fused dispatch preparation.
+        "NCCL_EP_COMBINE_SMS": 24,
+        "NCCL_EP_DISPATCH_SMS": 32,
+        "NCCL_EP_HT_UNFUSED_SYNC": 1,
+        "NCCL_EP_PREPROCESS_NUM_SMS": 80,
+        "NCCL_EP_PROLOG_EPILOG_SMS": 148,
+        "NCCL_EP_SHUFFLE_SMS": 128,
+        "NVTE_EP_FUSED_PREPARE_DISPATCH": 1,
         # Transformer Engine overlap settings for this model.
+        "CUDNNFE_CLUSTER_OVERLAP_MARGIN": 8,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_EXT_MARGIN_SM": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
         # The fused SwiGLU dprob uses atomic reductions; TE has no deterministic kernel for it here.
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
@@ -537,10 +568,20 @@ def deepseek_v3_pretrain_64gpu_vrnvl72_nvfp4_proxy_config() -> ConfigContainer:
         "NCCL_GRAPH_REGISTER": 0,
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
+        "TORCH_DIST_USE_NCCL2": 0,
         "NCCL_NVLS_ENABLE": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        "NCCL_EP_COMBINE_SMS": 24,
+        "NCCL_EP_DISPATCH_SMS": 32,
+        "NCCL_EP_HT_UNFUSED_SYNC": 1,
+        "NCCL_EP_PREPROCESS_NUM_SMS": 80,
+        "NCCL_EP_PROLOG_EPILOG_SMS": 148,
+        "NCCL_EP_SHUFFLE_SMS": 128,
+        "NVTE_EP_FUSED_PREPARE_DISPATCH": 1,
+        "CUDNNFE_CLUSTER_OVERLAP_MARGIN": 8,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_EXT_MARGIN_SM": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
         "NVTE_USE_FAST_MATH": 1,
