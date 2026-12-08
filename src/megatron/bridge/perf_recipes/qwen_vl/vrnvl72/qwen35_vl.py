@@ -18,9 +18,9 @@ from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
 from megatron.bridge.perf_recipes.qwen_vl.common import ConfigContainer, _select_gdn_kernel_backend
 from megatron.bridge.perf_recipes.qwen_vl.gb300.qwen35_vl import (
     _build_qwen35_vl_35b_a3b_gb300_bf16,
+    _build_qwen35_vl_35b_a3b_gb300_fp8mx,
     _build_qwen35_vl_397b_a17b_gb300_fp8mx,
     qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8cs_config,
-    qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_config,
     qwen35_vl_122b_a10b_pretrain_32gpu_gb300_bf16_config,
     qwen35_vl_122b_a10b_pretrain_32gpu_gb300_fp8cs_config,
     qwen35_vl_122b_a10b_pretrain_32gpu_gb300_fp8mx_config,
@@ -93,10 +93,24 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8cs_config() -> ConfigContainer:
 def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     """Qwen3.5-VL 35B-A3B pretrain: 8× VRNVL72, MXFP8, EP=4, NCCL EP.
 
-    Starts from the GB300 MXFP8 recipe (CuTe DSL fused grouped MLP, cuDNN GDN, per-layer CUDA graphs, forced load
-    balancing) and applies EP 4, MBS 4 and the kernel settings of the measured VRNVL72 runs, at GBS 1024.
+    Starts from the GB300 MXFP8 base (cuDNN GDN, per-layer CUDA graphs, forced load balancing), not the GB300 MoK
+    recipe, and adds the CuTe DSL fused grouped MLP, EP 4, MBS 4 and the kernel settings of the measured VRNVL72 runs,
+    at GBS 1024.
     """
-    cfg = qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_config()
+    cfg = _build_qwen35_vl_35b_a3b_gb300_fp8mx()
+
+    # Route the MoE experts through Transformer Engine's CuTe DSL fused grouped
+    # MLP (ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8), which fuses FC1 + SwiGLU +
+    # FC2 for the MXFP8 recipe on SM100+.
+    #
+    # Both settings below and NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 in the
+    # environment below are required together. Enabling the op fuser
+    # without the 32-wide GLU interleaving does NOT fail: Transformer Engine
+    # silently declines to match the joint fusion and falls back to the cuBLASLt
+    # grouped GEMM, so the recipe would look enabled while running unfused.
+    cfg.model.use_transformer_engine_op_fuser = True
+    cfg.model.moe_mlp_glu_interleave_size = 32
+
     _enable_ncclep(cfg)
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.

@@ -24,6 +24,8 @@ class DiffusionGemmaModelProvider(Gemma4VLModelProvider):
 
     canvas_length: int = 256
     global_image_bidirectional_attention: bool = True
+    # Match HF DiffusionGemma, which applies the final logit softcap to float32 logits.
+    final_logit_softcapping_in_fp32: bool = True
     freeze_self_conditioning: bool = False
     # Training-only block-diffusion objective settings.  They live on the
     # provider so recipe/config serialization keeps the stochastic process

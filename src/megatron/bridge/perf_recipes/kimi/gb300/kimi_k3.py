@@ -227,6 +227,10 @@ def kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer:
         "NVTE_NORM_BWD_USE_CUDNN": 1,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 0,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 0,
+        # PyTorch 26.11 makes nccl2 the default "nccl" backend, and that snapshot fails the compact
+        # Muon parameter all_gather when a bucket's first two ranks own nothing (pytorch#200585).
+        # Select the legacy backend until the image carries the upstream fix.
+        "TORCH_DIST_USE_NCCL2": 0,
     }
     cfg.forward_step = "megatron.bridge.training.gpt_step:forward_step"
     return cfg

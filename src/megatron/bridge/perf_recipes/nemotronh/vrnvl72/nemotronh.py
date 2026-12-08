@@ -33,27 +33,46 @@ from megatron.bridge.perf_recipes.nemotronh.gb300.nemotronh import (
 )
 
 
+def _enable_nemotron_3_nano_vrnvl72_stack(cfg: ConfigContainer) -> None:
+    """Move a Nemotron 3 Nano GB300 base to NCCL EP and the full-iteration CUDA graph for VRNVL72."""
+    _enable_ncclep(cfg)
+    # Static receive buffers without paged stash, device-side expert counts and full-iteration capture.
+    _enable_nemotron_3_5_lightning_full_iteration(cfg)
+    # 1.2 instead of 1.5: the same MXFP8 step time with less memory, and less padding work for the BF16
+    # op-fuser activation, which runs over the whole static buffer.
+    cfg.model.moe_expert_rank_capacity_factor = 1.2
+    # Expert dispatch/combine is exposed at 16 SMs on VRNVL72; 64 SMs shortens the step.
+    cfg.model.moe_flex_dispatcher_num_sms = 64
+    # Fused top-k/score routing further shortens the VRNVL72 step.
+    cfg.model.moe_router_fusion = True
+    # The full-iteration graph copies every batch tensor into static buffers each step, and the model
+    # never reads the dense attention mask.
+    cfg.dataset.create_attention_mask = False
+
+
 def nemotron_3_nano_pretrain_8gpu_vrnvl72_bf16_config() -> ConfigContainer:
-    """Nemotron 3 Nano pretrain: 8× VRNVL72, BF16 (alias of GB300)."""
+    """Nemotron 3 Nano pretrain: 8× VRNVL72, BF16 with TE op fuser and full-iteration CUDA graph, NCCL EP."""
     cfg = _build_nemotron_3_nano_gb300_bf16()
+    cfg.model.use_transformer_engine_op_fuser = True
+    cfg.model.moe_mlp_glu_interleave_size = 32
+    _enable_nemotron_3_nano_vrnvl72_stack(cfg)
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
+    # No NCCL_EP_COMBINE_SMS: a 128-SM combine budget lengthens this BF16 step.
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
         # CUDA stream scheduling for this model and parallel layout.
         "CUDA_DEVICE_MAX_CONNECTIONS": 32,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-        "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 0,
         # NCCL user-buffer and launch settings.
         "NCCL_NVLS_ENABLE": 0,
-        # HybridEP topology for the target system.
-        "NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN": 8,
-        "NUM_OF_TOKENS_PER_CHUNK_COMBINE_API": 128,
-        "NVLINK_DOMAIN_SIZE": 72,
-        "USE_MNNVL": 1,
+        # NCCL EP dispatcher mode and one GPU per rank.
+        "NCCL_EP_HT_EM_PULL_PUSH": 1,
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
         # Use cuDNN LayerNorm for this measured baseline.
         "NVTE_NORM_BWD_USE_CUDNN": 1,
@@ -64,11 +83,12 @@ def nemotron_3_nano_pretrain_8gpu_vrnvl72_bf16_config() -> ConfigContainer:
 
 
 def nemotron_3_nano_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
-    """Nemotron 3 Nano pretrain: 8× VRNVL72, FP8-MX (alias of GB300)."""
+    """Nemotron 3 Nano pretrain: 8× VRNVL72, MXFP8 with full-iteration CUDA graph, NCCL EP."""
     cfg = _build_nemotron_3_nano_gb300_mxfp8()
     cfg.model.use_transformer_engine_op_fuser = True
     cfg.model.moe_mlp_glu_interleave_size = 32
     cfg.mixed_precision.fp8_dot_product_attention = True
+    _enable_nemotron_3_nano_vrnvl72_stack(cfg)
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
@@ -76,15 +96,14 @@ def nemotron_3_nano_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 32,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-        "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 0,
         # NCCL user-buffer and launch settings.
         "NCCL_NVLS_ENABLE": 0,
-        # HybridEP topology for the target system.
-        "NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN": 8,
-        "NUM_OF_TOKENS_PER_CHUNK_COMBINE_API": 128,
-        "NVLINK_DOMAIN_SIZE": 72,
-        "USE_MNNVL": 1,
+        # NCCL EP dispatcher mode and one GPU per rank.
+        "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        # Combine pushes with twice the dispatch SM budget.
+        "NCCL_EP_COMBINE_SMS": 128,
         # Transformer Engine overlap settings for this model.
         "CUDNNFE_CLUSTER_OVERLAP_MARGIN": 8,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
@@ -167,6 +186,13 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     cfg.model.moe_use_grouped_tensor = True
     cfg.mixed_precision.fp8_dot_product_attention = True
     cfg.model.expert_model_parallel_size = 8
+    # Fused top-k/score routing shortens the VRNVL72 step.
+    cfg.model.moe_router_fusion = True
+    # Static expert buffers (capacity factor 1.5) without the paged stash: the stash's copies cost step
+    # time, and the extra activation memory fits on VRNVL72.
+    cfg.model.moe_paged_stash = False
+    # Expert dispatch/combine is exposed at 32 SMs on VRNVL72; 64 SMs shortens the step.
+    cfg.model.moe_flex_dispatcher_num_sms = 64
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -181,6 +207,8 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
         "NCCL_NVLS_ENABLE": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        # Combine pushes with twice the dispatch SM budget.
+        "NCCL_EP_COMBINE_SMS": 128,
         # Transformer Engine overlap settings for this model.
         "CUDNNFE_CLUSTER_OVERLAP_MARGIN": 8,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
@@ -199,6 +227,16 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
     cfg.model.expert_model_parallel_size = 16
+    # Fused top-k/score routing shortens the VRNVL72 step.
+    cfg.model.moe_router_fusion = True
+    # Static expert buffers (capacity factor 1.5) without the paged stash: the stash's copies cost step
+    # time, and the extra activation memory fits on VRNVL72.
+    cfg.model.moe_paged_stash = False
+    # Expert dispatch/combine is exposed at 32 SMs on VRNVL72; 64 SMs shortens the step.
+    cfg.model.moe_flex_dispatcher_num_sms = 64
+    # FP4 primary weights, so the experts stop re-quantizing their weights every microbatch. The shared Super
+    # helper turns them off for Megatron-FSDP, which this recipe doesn't use.
+    cfg.mixed_precision.fp4_param_gather = True
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -213,6 +251,8 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
         "NCCL_NVLS_ENABLE": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        # Combine pushes with twice the dispatch SM budget.
+        "NCCL_EP_COMBINE_SMS": 128,
         # Transformer Engine overlap settings for this model.
         "CUDNNFE_CLUSTER_OVERLAP_MARGIN": 8,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
