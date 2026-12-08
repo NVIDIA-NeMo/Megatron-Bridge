@@ -571,6 +571,13 @@ You can find the commit SHA in several ways:
 - Run `git log --oneline -1` in your local repository
 - Check the commit details in your Git client
 
+## Maintenance notice command
+
+Maintainers with repository write access can comment `/deprecation` on an open
+pull request to have the bot post the maintenance and migration notice. Use the
+command as the entire comment. It does not change the PR's draft state or labels,
+and does not post a duplicate if the bot has already posted the notice.
+
 ## 🤖 Contributing Models
 
 Please see our [documentation](https://docs.nvidia.com/nemo/megatron-bridge/latest/adding-new-models.html) for a detailed guide on contributing new models.
