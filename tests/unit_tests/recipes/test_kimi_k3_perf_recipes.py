@@ -23,6 +23,10 @@ import pytest
 from megatron.bridge.models.hybrid import BridgeHybridMLAModelConfig
 from megatron.bridge.models.transformer_config import MLATransformerConfig
 from megatron.bridge.perf_recipes.kimi.gb300.kimi_k3 import (
+    _FULL_DECODER_PATTERN,
+    _MTP_PATTERN,
+    _PROXY_DECODER_PATTERN,
+    _kimi_k3_config,
     kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config,
     kimi_k3_pretrain_256gpu_gb300_fp8mx_config,
 )
@@ -169,3 +173,64 @@ def test_full_geometry_and_pipeline_batch() -> None:
     assert model.moe_megakernel_backend == "mok"
     assert cfg.mixed_precision.fp8_recipe == "mxfp8"
     assert cfg.env_vars["TORCH_DIST_USE_NCCL2"] == 0
+
+
+@pytest.mark.parametrize("pp_blocks", [(93,), (24, 24, 24, 21)])
+@pytest.mark.parametrize("mtp_pattern", [None, "+E"])
+def test_full_model_layout_and_mtp_are_independent(pp_blocks: tuple[int, ...], mtp_pattern: str | None) -> None:
+    reference = kimi_k3_pretrain_256gpu_gb300_fp8mx_config()
+    cfg = _kimi_k3_config(decoder_pattern=_FULL_DECODER_PATTERN, pp_blocks=pp_blocks, mtp_pattern=mtp_pattern)
+    model = cfg.model
+    reference_model = reference.model
+    assert type(model) is BridgeHybridMLAModelConfig
+    assert isinstance(reference_model, BridgeHybridMLAModelConfig)
+    assert model.hybrid_layer_pattern is not None
+    assert reference_model.hybrid_layer_pattern is not None
+    decoder = model.hybrid_layer_pattern.split("/")[0]
+    expected_decoder = reference_model.hybrid_layer_pattern.split("/")[0].replace("|", "")
+    assert decoder.replace("|", "") == expected_decoder
+    assert [len(stage) // 2 for stage in decoder.split("|")] == list(pp_blocks)
+    assert model.num_layers == 186
+    assert model.attn_res_block_layers == 24
+    assert model.pipeline_model_parallel_size == len(pp_blocks)
+    assert model.mtp_num_layers == (1 if mtp_pattern is not None else None)
+    if mtp_pattern is None:
+        assert "/" not in model.hybrid_layer_pattern
+    else:
+        assert model.hybrid_layer_pattern.endswith("/+E")
+    if len(pp_blocks) == 1:
+        assert "|" not in model.hybrid_layer_pattern
+
+    # Only layout and MTP may differ from the full PP4 benchmark; shared tuning stays intact.
+    reference_model.hybrid_layer_pattern = model.hybrid_layer_pattern
+    reference_model.pipeline_model_parallel_size = model.pipeline_model_parallel_size
+    reference_model.mtp_num_layers = model.mtp_num_layers
+    assert cfg.to_dict() == reference.to_dict()
+
+
+def test_proxy_can_enable_mtp_without_changing_decoder_depth() -> None:
+    reference = kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config()
+    cfg = _kimi_k3_config(decoder_pattern=_PROXY_DECODER_PATTERN, pp_blocks=(24,), mtp_pattern=_MTP_PATTERN)
+    model = cfg.model
+    reference_model = reference.model
+    assert isinstance(model, BridgeHybridMLAModelConfig)
+    assert isinstance(reference_model, BridgeHybridMLAModelConfig)
+    assert reference_model.hybrid_layer_pattern is not None
+    assert model.hybrid_layer_pattern == reference_model.hybrid_layer_pattern + "/+E"
+    assert model.mtp_num_layers == 1
+    assert model.num_layers == 48
+    reference_model.hybrid_layer_pattern += "/+E"
+    reference_model.mtp_num_layers = 1
+    assert cfg.to_dict() == reference.to_dict()
+
+
+@pytest.mark.parametrize("pp_blocks", [(), (92,), (0, 93)])
+def test_rejects_layouts_that_do_not_cover_the_full_decoder(pp_blocks: tuple[int, ...]) -> None:
+    with pytest.raises(ValueError, match="Kimi K3"):
+        _kimi_k3_config(decoder_pattern=_FULL_DECODER_PATTERN, pp_blocks=pp_blocks, mtp_pattern=_MTP_PATTERN)
+
+
+@pytest.mark.parametrize("mtp_pattern", ["", "+E+E"])
+def test_rejects_unsupported_mtp_patterns(mtp_pattern: str) -> None:
+    with pytest.raises(ValueError, match="MTP1"):
+        _kimi_k3_config(decoder_pattern=_FULL_DECODER_PATTERN, pp_blocks=(93,), mtp_pattern=mtp_pattern)
