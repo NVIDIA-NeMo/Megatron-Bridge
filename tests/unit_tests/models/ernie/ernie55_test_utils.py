@@ -19,8 +19,13 @@ from __future__ import annotations
 import importlib.util
 import sys
 import types
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+
+if TYPE_CHECKING:
+    import pytest
 
 
 _REAL_CURRENT_DEVICE = torch.cuda.current_device
@@ -32,6 +37,15 @@ _CONVERSION_MODULES = (
     "megatron.bridge.models.conversion.param_mapping",
     "megatron.bridge.models.hf_pretrained.state",
 )
+
+# The released FP8 checkpoints' quantization_config.
+FP8_QUANTIZATION = {
+    "activation_scheme": "dynamic",
+    "fmt": "e4m3",
+    "quant_method": "fp8",
+    "scale_fmt": "ue8m0",
+    "weight_block_size": [128, 128],
+}
 
 
 def allow_conversion_imports_without_te() -> None:
@@ -72,6 +86,42 @@ def allow_conversion_imports_without_te() -> None:
             del sys.modules[_LORA_LAYERS_MODULE]
 
 
+def fp8_quantize(tensors: dict[str, torch.Tensor], names: list[str], block_size: int) -> dict[str, torch.Tensor]:
+    """``tensors`` with ``names`` stored as the released FP8 checkpoints store their linear weights.
+
+    Each tensor becomes e4m3 with one power-of-two inverse scale per ``block_size`` x ``block_size`` block,
+    stored in F32 under ``<name>_scale_inv`` (the ``ue8m0`` scale format); partial blocks at the edges are
+    allowed, as in :func:`fp8_reference`.
+    """
+    quantized = dict(tensors)
+    for name in names:
+        weight = tensors[name].float()
+        blocks = tuple(-(-size // block_size) for size in weight.shape)
+        scale_inv = torch.empty(blocks, dtype=torch.float32)
+        scaled = torch.empty_like(weight)
+        for row in range(blocks[0]):
+            for col in range(blocks[1]):
+                rows, cols = (
+                    slice(row * block_size, (row + 1) * block_size),
+                    slice(col * block_size, (col + 1) * block_size),
+                )
+                amax = weight[rows, cols].abs().amax().clamp(min=2.0**-120)
+                scale_inv[row, col] = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+                scaled[rows, cols] = weight[rows, cols] / scale_inv[row, col]
+        quantized[name] = scaled.to(torch.float8_e4m3fn)
+        quantized[f"{name}_scale_inv"] = scale_inv
+    return quantized
+
+
+def fp8_reference(
+    weight: torch.Tensor, scale_inv: torch.Tensor, block_size: int, *, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    """What an FP8 checkpoint tensor stands for: each block times its inverse scale, in ``dtype``."""
+    rows, cols = weight.shape
+    scales = scale_inv.repeat_interleave(block_size, 0)[:rows].repeat_interleave(block_size, 1)[:, :cols]
+    return (weight.float() * scales).to(dtype)
+
+
 # Callers that must see the real device: torch itself and the Triton runtime it drives.
 _DEVICE_AWARE_PACKAGES = ("torch", "triton")
 
@@ -96,6 +146,47 @@ def cpu_current_device() -> int | str:
     if caller.partition(".")[0] in _DEVICE_AWARE_PACKAGES:
         return _REAL_CURRENT_DEVICE()
     return "cpu"
+
+
+class _ModuleProxy:
+    """Override selected module attributes without changing the shared module."""
+
+    def __init__(self, module: types.ModuleType, **overrides: Any) -> None:
+        self._module = module
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(self._module, name)
+
+
+def patch_cpu_rotary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Adapt rotary CUDA device queries alongside :func:`cpu_current_device` in CPU tests.
+
+    Newer Core builds a CUDA device from the patched current-device result and probes stream
+    capture while caching embeddings. Override only the rotary module's device/capture bindings: retain
+    Core's eager cache and embedding math, without claiming CUDA graph coverage or changing
+    torch's process-wide device constructor. The caller's monkeypatch restores the binding.
+    """
+    from megatron.core.models.common.embeddings import rotary_pos_embedding
+
+    def device(*args: Any, **kwargs: Any) -> torch.device:
+        if args == ("cuda", "cpu") and not kwargs:
+            return torch.device("cpu")
+        return torch.device(*args, **kwargs)
+
+    cuda = _ModuleProxy(torch.cuda, is_current_stream_capturing=lambda: False)
+    monkeypatch.setattr(rotary_pos_embedding, "torch", _ModuleProxy(torch, device=device, cuda=cuda))
+    register_constant = getattr(rotary_pos_embedding, "register_capture_constant", None)
+    if register_constant is not None:
+
+        def register_capture_constant(tensor: torch.Tensor) -> None:
+            # CPU constants have no CUDA graph owner; preserve registration for CUDA tensors.
+            if tensor.is_cuda:
+                register_constant(tensor)
+
+        monkeypatch.setattr(rotary_pos_embedding, "register_capture_constant", register_capture_constant)
 
 
 def mtp_row_loss_oracle(

@@ -121,6 +121,25 @@ def deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_config() -> ConfigContainer:
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
+    # Each manual collection walks every tracked Python object; host RSS stays flat at this interval.
+    cfg.train.manual_gc_interval = 500
+
+    # MoK runs dispatch, the routed and shared experts, and combine as one megakernel, so EP
+    # communication overlaps expert compute. It needs non-interleaved FC1 weights, no op fuser,
+    # and its own expert padding instead of the paged stash and rank capacity factor.
+    cfg.model.moe_megakernel_backend = "mok"
+    cfg.model.moe_megakernel_backend_config = {
+        "fwd_num_comm_sms": 40,
+        "bwd_num_comm_sms": 40,
+        "minibatch_size": 4096,
+        "macrobatch_size": 32768,
+        "schedule_capacity_multiplier": 0.0625,
+        "all_gather_top_experts_chunk_bytes": 2048,
+    }
+    cfg.model.use_transformer_engine_op_fuser = False
+    cfg.model.moe_mlp_glu_interleave_size = None
+    cfg.model.moe_paged_stash = False
+    cfg.model.moe_expert_rank_capacity_factor = None
 
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,

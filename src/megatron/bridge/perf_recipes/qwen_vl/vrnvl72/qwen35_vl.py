@@ -18,9 +18,9 @@ from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
 from megatron.bridge.perf_recipes.qwen_vl.common import ConfigContainer, _select_gdn_kernel_backend
 from megatron.bridge.perf_recipes.qwen_vl.gb300.qwen35_vl import (
     _build_qwen35_vl_35b_a3b_gb300_bf16,
+    _build_qwen35_vl_35b_a3b_gb300_fp8mx,
     _build_qwen35_vl_397b_a17b_gb300_fp8mx,
     qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8cs_config,
-    qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_config,
     qwen35_vl_122b_a10b_pretrain_32gpu_gb300_bf16_config,
     qwen35_vl_122b_a10b_pretrain_32gpu_gb300_fp8cs_config,
     qwen35_vl_122b_a10b_pretrain_32gpu_gb300_fp8mx_config,
@@ -91,10 +91,24 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8cs_config() -> ConfigContainer:
 def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     """Qwen3.5-VL 35B-A3B pretrain: 8× VRNVL72, MXFP8, EP=4, NCCL EP.
 
-    Starts from the GB300 MXFP8 recipe (CuTe DSL fused grouped MLP, cuDNN GDN, per-layer CUDA graphs, forced load
-    balancing) and applies EP 4, MBS 4 and the kernel settings of the measured VRNVL72 runs, at GBS 1024.
+    Starts from the GB300 MXFP8 base (cuDNN GDN, per-layer CUDA graphs, forced load balancing), not the GB300 MoK
+    recipe, and adds the CuTe DSL fused grouped MLP, EP 4, MBS 4 and the kernel settings of the measured VRNVL72 runs,
+    at GBS 1024.
     """
-    cfg = qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_config()
+    cfg = _build_qwen35_vl_35b_a3b_gb300_fp8mx()
+
+    # Route the MoE experts through Transformer Engine's CuTe DSL fused grouped
+    # MLP (ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8), which fuses FC1 + SwiGLU +
+    # FC2 for the MXFP8 recipe on SM100+.
+    #
+    # Both settings below and NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 in the
+    # environment below are required together. Enabling the op fuser
+    # without the 32-wide GLU interleaving does NOT fail: Transformer Engine
+    # silently declines to match the joint fusion and falls back to the cuBLASLt
+    # grouped GEMM, so the recipe would look enabled while running unfused.
+    cfg.model.use_transformer_engine_op_fuser = True
+    cfg.model.moe_mlp_glu_interleave_size = 32
+
     _enable_ncclep(cfg)
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
@@ -129,9 +143,9 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     # processor scales it up to at least QWEN_VL_MIN_PIXELS (448 * 448) pixels in area. Each image
     # therefore reaches the encoder as 448x448 = 28x28 patches of 16x16 pixels, 784 patches, and MBS 4
     # gives 3136. With the graph, training runs the encoder as one dense attention over all images of a
-    # microbatch (images attend to each other, and padding is not masked) and without the 2D rotary
-    # embedding, which the capture does not record; evaluation runs eagerly, per image and with the
-    # rotary embedding. vision_cuda_graph_impl = "none" restores that behavior in training as well.
+    # microbatch (images attend to each other, and padding is not masked); evaluation runs eagerly, per
+    # image. Both apply the 2D rotary embedding. vision_cuda_graph_impl = "none" restores per-image
+    # attention in training as well.
     cfg.model.vision_cuda_graph_impl = "transformer_engine"
     cfg.model.vision_cuda_graph_scope = ["attn", "mlp"]
     cfg.model.max_vision_cuda_graph_seq_length = 3136
@@ -332,8 +346,8 @@ def qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config() -> ConfigContainer
 
     # Vision-encoder CUDA graph with the cap for MBS 1: each 256x256 mock image reaches the encoder as
     # 784 patches (see the 35B recipe above). Set the cap to MBS x images per sample x patches per image
-    # whenever one of them changes. As in the 35B recipe, the graphed encoder runs without the 2D rotary
-    # embedding, and images that share a microbatch attend to each other.
+    # whenever one of them changes. As in the 35B recipe, images that share a microbatch attend to each
+    # other in the graphed encoder.
     cfg.model.vision_cuda_graph_impl = "transformer_engine"
     cfg.model.vision_cuda_graph_scope = ["attn", "mlp"]
     cfg.model.max_vision_cuda_graph_seq_length = 784

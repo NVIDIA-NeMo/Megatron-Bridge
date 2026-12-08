@@ -3,7 +3,7 @@
 """Regression tests for optimizer selection, DDP layout and checkpoint state."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 
@@ -19,6 +19,7 @@ from megatron.bridge.training.utils.optimizer_utils import (
     normalize_optimizer_config,
     uses_distributed_optimizer,
     uses_layer_wise_optimizer,
+    uses_padded_layer_wise_layout,
 )
 
 
@@ -133,18 +134,20 @@ def test_layerwise_overlap_configuration(name, layerwise, overlap):
     assert ddp.overlap_grad_reduce is overlap
 
 
-@pytest.mark.parametrize("builder", [False, True])
+@pytest.mark.parametrize("builder", [None, "gpt", "hybrid"])
 @pytest.mark.parametrize("name,layerwise", [("adam", False), ("sgd", False), ("muon", True), ("dist_muon", False)])
 @pytest.mark.parametrize("param_layout", [None, False, True])
 def test_model_setup_forwards_layerwise_layout(builder, name, layerwise, param_layout):
     from megatron.core.optimizer import OptimizerConfig as MCoreOptimizerConfig
 
     from megatron.bridge.models.gpt.gpt_builder import GPTModelConfig
+    from megatron.bridge.models.hybrid.hybrid_builder import HybridModelConfig
     from megatron.bridge.models.transformer_config import TransformerConfig
     from megatron.bridge.training.config import DistributedInitConfig
 
+    config_cls = HybridModelConfig if builder == "hybrid" else GPTModelConfig
     model = (
-        GPTModelConfig(
+        config_cls(
             transformer=TransformerConfig(num_layers=2, hidden_size=128, num_attention_heads=4), vocab_size=1024
         )
         if builder
@@ -169,14 +172,21 @@ def test_model_setup_forwards_layerwise_layout(builder, name, layerwise, param_l
         patch("megatron.bridge.training.setup.classify_gtp_remat_chains"),
     ):
         if builder:
-            with patch.object(type(model), "get_builder_cls") as factory:
+            # A generic Mock accepts the removed keyword and hides API drift.
+            factory = create_autospec(model.get_builder_cls())
+            with patch.object(type(model), "get_builder_cls", return_value=factory):
                 _build_distributed_model(cfg, Mock())
-                kwargs = factory.return_value.return_value.build_distributed_models.call_args.kwargs
+                kwargs = factory.return_value.build_distributed_models.call_args.kwargs
         else:
             _build_distributed_model(cfg, Mock())
             kwargs = model.provide_distributed_model.call_args.kwargs
     assert kwargs["use_layer_wise_distributed_optimizer"] is (name not in ("adam", "sgd"))
-    assert kwargs["use_layer_wise_param_layout"] is (param_layout is True)
+    padded = uses_padded_layer_wise_layout(optimizer)
+    if builder and "layer_wise_param_layout" in MCoreOptimizerConfig.__dataclass_fields__:
+        assert kwargs["layer_wise_param_layout"] == ("padded" if padded else "compact")
+        assert "use_layer_wise_param_layout" not in kwargs
+    else:
+        assert kwargs["use_layer_wise_param_layout"] is padded
 
 
 @pytest.mark.parametrize("name,layerwise", [("adam", False), ("muon", True)])
@@ -213,7 +223,7 @@ def test_mimo_setup_preserves_layout_override_with_core_optimizer_config(
     ):
         setup_megatron_mimo(SimpleNamespace(cfg=cfg), use_layer_wise_param_layout=layout_override)
 
-    expected_layout = layout_override if layout_override is not None else param_layout is True
+    expected_layout = layout_override if layout_override is not None else uses_padded_layer_wise_layout(optimizer)
     assert build.call_args.kwargs["use_layer_wise_param_layout"] is expected_layout
     assert build.call_args.kwargs["use_layer_wise_distributed_optimizer"] is layerwise
 
@@ -244,6 +254,15 @@ def test_layerwise_layout_defaults_to_compact_after_normalization(name: str) -> 
     assert cfg.optimizer.use_layer_wise_distributed_optimizer
     assert not cfg.optimizer.use_layer_wise_param_layout
     assert not cfg.ddp.use_distributed_optimizer
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_layerwise_optimizer_layout_matches_model_layout(padded: bool) -> None:
+    cfg = OptimizerConfig(optimizer="muon", use_distributed_optimizer=True, use_layer_wise_param_layout=padded)
+    cfg.finalize()
+    assert uses_padded_layer_wise_layout(cfg) is padded
+    if hasattr(cfg, "layer_wise_param_layout"):
+        assert cfg.layer_wise_param_layout == ("padded" if padded else "compact")
 
 
 @pytest.mark.parametrize(

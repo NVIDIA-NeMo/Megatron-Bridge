@@ -42,6 +42,8 @@ jobs:
   update-lockfile:
     runs-on: linux-amd64-cpu16
     needs: [pre-flight]
+    permissions:
+      contents: read
     env:
       SOURCE_BRANCH: ${{ needs.pre-flight.outputs.bump-branch }}
       TARGET_BRANCH: ${{ inputs.target-branch }}
@@ -53,17 +55,9 @@ jobs:
           token: ${{ secrets.PAT }}
           submodules: recursive
 
-      - name: Login to NGC
-        if: ${{ inputs.target-branch == 'main' }}
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: nvcr.io
-          username: ${{ secrets.NGC_API_USER }}
-          password: ${{ secrets.NGC_API_KEY }}
-
       - name: Build container
         env:
-          GH_TOKEN: ${{ secrets.PAT }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           docker build -f docker/Dockerfile.ci --secret id=GH_TOKEN -t megatron-bridge .
 
@@ -85,9 +79,10 @@ jobs:
         id: mlm-commit
         env:
           TARGET_BRANCH: ${{ inputs.mcore-branch }}
+          MCORE_BRANCH: ${{ inputs.mcore-branch }}
         run: |
           pushd 3rdparty/Megatron-LM
-            git fetch origin ${{ inputs.mcore-branch }}
+            git fetch origin "$MCORE_BRANCH"
             git checkout FETCH_HEAD
             MLM_COMMIT=$(git rev-parse HEAD)
           popd
@@ -100,13 +95,13 @@ jobs:
 
       - name: Upgrade lock file
         env:
-          GH_TOKEN: ${{ secrets.PAT }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           docker run \
           --rm \
           -v $(pwd):/opt/Megatron-Bridge \
           -w /opt/Megatron-Bridge \
-          -e GH_TOKEN=${{ secrets.PAT }} \
+          -e GH_TOKEN \
           megatron-bridge \
           bash -c 'uv lock --upgrade'
 
@@ -132,20 +127,20 @@ jobs:
       - name: Post /ok to test comment
         env:
           GH_TOKEN: ${{ secrets.PAT }}
+          PR_NUMBER: ${{ steps.create-pull-request.outputs.pull-request-number }}
+          SHA: ${{ steps.create-pull-request.outputs.pull-request-head-sha }}
         run: |
-          PR_NUMBER="${{ steps.create-pull-request.outputs.pull-request-number }}"
           if [ -z "$PR_NUMBER" ]; then
             echo "No PR was created, skipping comment"
             exit 0
           fi
-          SHA="${{ steps.create-pull-request.outputs.pull-request-head-sha }}"
           gh pr comment "$PR_NUMBER" --body "/ok to test $SHA"
 
       - name: Wait for CI checks
         env:
           GH_TOKEN: ${{ secrets.PAT }}
+          PR_NUMBER: ${{ steps.create-pull-request.outputs.pull-request-number }}
         run: |
-          PR_NUMBER="${{ steps.create-pull-request.outputs.pull-request-number }}"
           if [ -z "$PR_NUMBER" ]; then
             echo "No PR was created, skipping wait"
             exit 0
@@ -153,15 +148,15 @@ jobs:
 
           # Fetch required status checks from branch protection rules
           REQUIRED_CHECKS=$(gh api \
-            "repos/${{ github.repository }}/branches/${{ env.TARGET_BRANCH }}/protection/required_status_checks" \
+            "repos/${{ github.repository }}/branches/${TARGET_BRANCH}/protection/required_status_checks" \
             --jq '.checks[].context' 2>/dev/null \
             || gh api \
-            "repos/${{ github.repository }}/branches/${{ env.TARGET_BRANCH }}/protection/required_status_checks" \
+            "repos/${{ github.repository }}/branches/${TARGET_BRANCH}/protection/required_status_checks" \
             --jq '.contexts[]' 2>/dev/null \
             || true)
 
           if [ -z "$REQUIRED_CHECKS" ]; then
-            echo "No branch protection rules found for ${{ env.TARGET_BRANCH }}, skipping wait"
+            echo "No branch protection rules found for ${TARGET_BRANCH}, skipping wait"
             exit 0
           fi
 
@@ -212,44 +207,45 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin ${{ env.TARGET_BRANCH }}
-          TARGET_MLM_COMMIT=$(git ls-tree origin/${{ env.TARGET_BRANCH }} -- 3rdparty/Megatron-LM | awk '{print $3}')
+          git fetch origin "$TARGET_BRANCH"
+          TARGET_MLM_COMMIT=$(git ls-tree "origin/$TARGET_BRANCH" -- 3rdparty/Megatron-LM | awk '{print $3}')
           git -C 3rdparty/Megatron-LM checkout "$TARGET_MLM_COMMIT"
-          git restore --source=origin/${{ env.TARGET_BRANCH }} -- uv.lock
+          git restore --source="origin/$TARGET_BRANCH" -- uv.lock
           git add 3rdparty/Megatron-LM uv.lock
           git commit -m "Revert submodule bump for dev branch"
-          git push origin ${{ env.SOURCE_BRANCH }}
+          git push origin "$SOURCE_BRANCH"
 
       - name: Merge PR
         id: merge-pr
         env:
           title: "chore(beep boop 🤖): Bump `uv.lock` (${{ env.TARGET_BRANCH}}, mcore-${{ inputs.mcore-branch }}) (${{ needs.pre-flight.outputs.date }})"
+          PR_NUMBER: ${{ steps.create-pull-request.outputs.pull-request-number }}
         run: |
-          PR_NUMBER="${{ steps.create-pull-request.outputs.pull-request-number }}"
           if [ -z "$PR_NUMBER" ]; then
             echo "No PR was created, skipping merge"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin ${{ env.SOURCE_BRANCH }}
-          git fetch origin ${{ env.TARGET_BRANCH }}
-          git checkout ${{ env.TARGET_BRANCH }}
-          git merge --squash origin/${{ env.SOURCE_BRANCH }}
-          git commit -m "${{ env.title }}"
-          git pull --rebase origin ${{ env.TARGET_BRANCH }}
-          git push origin ${{ env.TARGET_BRANCH }}
+          git fetch origin "$SOURCE_BRANCH"
+          git fetch origin "$TARGET_BRANCH"
+          git checkout "$TARGET_BRANCH"
+          git merge --squash "origin/$SOURCE_BRANCH"
+          git commit -m "$title"
+          git pull --rebase origin "$TARGET_BRANCH"
+          git push origin "$TARGET_BRANCH"
           echo "merge-sha=$(git rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
-          git push origin --delete ${{ env.SOURCE_BRANCH }}
+          git push origin --delete "$SOURCE_BRANCH"
 
       - name: Post merge comment
         env:
           GH_TOKEN: ${{ secrets.PAT }}
+          PR_NUMBER: ${{ steps.create-pull-request.outputs.pull-request-number }}
+          MERGE_SHA: ${{ steps.merge-pr.outputs.merge-sha }}
         run: |
-          PR_NUMBER="${{ steps.create-pull-request.outputs.pull-request-number }}"
           if [ -z "$PR_NUMBER" ]; then
             echo "No PR was created, skipping comment"
             exit 0
           fi
           gh pr comment "$PR_NUMBER" --repo ${{ github.repository }} \
-            --body "🤖 Manually merged commit \`${{ steps.merge-pr.outputs.merge-sha }}\` after a successful CI run."
+            --body "🤖 Manually merged commit \`${MERGE_SHA}\` after a successful CI run."

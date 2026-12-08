@@ -28,30 +28,29 @@ license = { text = "Apache 2.0" }
 
 # Define the core libraries
 dependencies = [
-    "nemo-export-deploy",
-    "nemo-evaluator",
     "nemo-run",
-    "nvidia-lm-eval",
-    "langchain~=1.0.0",
-    "langchain-core~=1.3.3", # GHSA-pjwx-r37v-7724
+    "langchain>=1.3.7,<2",
+    "langchain-core>=1.4.7,<2", # GHSA-pjwx-r37v-7724; compatible with LangGraph 1.2.12+
 ]
 
 [dependency-groups]
 test = ["coverage>=7.8.1"]
 
 [tool.uv.sources]
-"nemo-export-deploy" = { path = "/opt/Export-Deploy", editable = true }
-"nemo-evaluator" = { path = "/opt/Evaluator/packages/nemo-evaluator", editable = true }
 "nemo-run" = { path = "/opt/Run", editable = true }
 "lightning" = { path = "stubs/lightning" }
 
 [tool.uv]
 prerelease = "allow"
-constraint-dependencies = ["pillow>=13.0.0"]
+constraint-dependencies = [
+    "aiohttp>=3.14.4",
+    "pillow>=13.0.0",
+    "langgraph>=1.2.12", # Older releases cap langgraph-sdk below the security fix.
+    "langgraph-sdk>=0.4.4", # GHSA-fvww-7h3r-vfhp
+]
 override-dependencies = [
     # Force core libraries to be installed from the local paths
     "megatron-core[dev,mlm]; sys_platform == 'never'", # Installed by MBridge
-    "nemo-export-deploy @ /opt/Export-Deploy",
     "megatron-bridge; sys_platform == 'never'",        # Installed by MBridge
     "nemo-run @ /opt/Run",
     "transformer-engine; sys_platform == 'never'",     # Installed by MBridge
@@ -64,19 +63,27 @@ override-dependencies = [
     "pyzmq==25.1.2",                            # @URL: https://github.com/NVIDIA/NeMo/issues/13625
     "tiktoken>=0.9.0",                          # let megatron-hub win over nemo-toolkit
     "datasets==4.8.5",
-    # datasets 4.8.5 needs >=21, overriding export-deploy's <21 cap.
+    # datasets 4.8.5 requires PyArrow >=21.
     # PyArrow 26 requires NumPy 2; preserve MBridge's NumPy 1 runtime.
     "pyarrow>=21.0.0,<26",
-    "fsspec[http]>=2023.1.0,<=2024.9.0",
+    "fsspec[http]>=2026.6.0",                  # GHSA-27vj-qcqg-25rc
+    "filelock>=4.2.1",                         # GHSA-v4x8-3wr5-3wq8; multi-storage-client caps filelock below 4
     "transformers; sys_platform == 'never'",    # Defer to transformers in MBridge install
+    # OpenTelemetry packages require each other at exact releases (the SDK pins the API). Only the API was
+    # installable here (through wandb), so syncing it replaced MBridge's API and broke MLflow's SDK import.
+    "opentelemetry-api; sys_platform == 'never'",                        # Installed by MBridge
+    "opentelemetry-exporter-otlp-proto-common; sys_platform == 'never'", # Installed by MBridge
+    "opentelemetry-proto; sys_platform == 'never'",                      # Installed by MBridge
+    "opentelemetry-sdk; sys_platform == 'never'",                        # Installed by MBridge
+    "opentelemetry-semantic-conventions; sys_platform == 'never'",       # Installed by MBridge
     "packaging>=25.0",
-    "nvidia-pytriton>=0.7.0",
-    "flashinfer-python==0.7.2.post1",           # Match flashinfer-cubin installed by MBridge
-    "nvidia-cudnn-frontend==1.32.0",           # Match MBridge; override PyPI MCore's older dev pin
+    "flashinfer-python==0.7.6",                 # Match flashinfer-cubin installed by MBridge
+    "nvidia-cudnn-frontend==1.33.0",           # Match MBridge; override PyPI MCore's older dev pin
     "urllib3>=2.0.7",
     "sh==2.2.4",
     "jupyter-core==5.8.1",
-    "protobuf==6.33.5",
+    "protobuf; sys_platform == 'never'",       # Installed by MBridge (protobuf 7 pairs with its sentencepiece 0.2.3)
+    "sentencepiece; sys_platform == 'never'",  # Installed by MBridge
     "cuda-python>=13.0.0",
     "multi-storage-client!=0.36.0",
     # 0.1.12rc0's tvm_ffi is incompatible with the TVM that tilelang vendors and
@@ -85,8 +92,8 @@ override-dependencies = [
     "apache-tvm-ffi==0.1.11",
     "levenshtein; sys_platform == 'never'",
     "pytest==8.4.2",
-    "wandb==0.29.0",
-    "nvidia-lm-eval==25.11.1",
+    "wandb; sys_platform == 'never'",          # Installed by MBridge
+    "omegaconf; sys_platform == 'never'",      # Installed by MBridge; NeMo-Run alone would float it to a 2.4 prerelease
     "lilcom==1.8.1",
     "onnx==1.21.0",                             # TRT-LLM hard dependency
     "pytest-coverage; sys_platform == 'never'",
@@ -125,8 +132,8 @@ override-dependencies = [
     "httpx2>=2.12.0,<3",                                # GHSA-8xx6-hgc6-gc2m and GHSA-7mj9-2mp8-4m2p
     "httpcore2>=2.12.0,<3",                             # GHSA-7mj9-2mp8-4m2p
     "opencv-python; sys_platform == 'never'",            # Use the dependency from the base pytorch container
-    "langchain~=1.0.0",
-    "langchain-core~=1.3.3",                             # GHSA-pjwx-r37v-7724
+    "langchain>=1.3.7,<2",
+    "langchain-core>=1.4.7,<2",                             # GHSA-pjwx-r37v-7724
     "decord; sys_platform == 'never'",                   # Optional dependency. Resolves CVE
     "av; sys_platform == 'never'",                       # Optional dependency. Resolves CVE
     "opencv-python-headless; sys_platform == 'never'",   # Optional dependency. Resolves CVE

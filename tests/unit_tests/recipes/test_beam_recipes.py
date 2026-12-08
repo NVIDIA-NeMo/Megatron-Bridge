@@ -272,3 +272,149 @@ def test_recipes_pin_the_hub_revision_unless_given_a_local_path() -> None:
 def test_recipes_are_exported_from_the_package() -> None:
     for recipe in (PRETRAIN, SFT, PEFT):
         assert getattr(recipes_package, recipe.__name__) is recipe
+
+
+NVFP4_PEFT = beam_recipes.beam_peft_8gpu_h200_nvfp4_config
+
+
+def test_nvfp4_peft_recipe_keeps_the_experts_packed_on_one_node() -> None:
+    cfg = NVFP4_PEFT(hf_path="/checkpoints/beam-nvfp4")
+    layout = _layout(cfg)
+    assert (layout["tensor"], layout["pipeline"], layout["expert"], layout["expert_tensor"]) == (1, 1, 8, 1)
+    assert _field(cfg.model, "expert_weight_format") == "nvfp4"
+    assert cfg.model.transformer.expert_weight_format == "nvfp4"
+    assert _field(cfg.model, "moe_grouped_gemm") is True
+    assert _BeamAutoBridge.calls[-1] == ("/checkpoints/beam-nvfp4", {})
+    assert cfg.checkpoint.pretrained_checkpoint == "/checkpoints/beam-nvfp4"
+    assert cfg.tokenizer.tokenizer_model == "/checkpoints/beam-nvfp4"
+    assert cfg.checkpoint.also_save_hf_checkpoint is True
+
+    assert isinstance(cfg.peft, LoRA)
+    assert (cfg.peft.dim, cfg.peft.alpha, cfg.peft.dropout) == (128, 256, 0.0)
+    assert cfg.peft.target_modules == ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"]
+    assert cfg.peft.share_expert_adapters is False
+
+    assert _field(cfg.model, "seq_length") == cfg.dataset.seq_length == 2048
+    assert (cfg.train.global_batch_size, cfg.train.micro_batch_size, cfg.train.train_iters) == (64, 1, 100)
+    assert cfg.train.global_batch_size % (WORLD_SIZE[PEFT] // 2) == 0
+    assert (cfg.optimizer.lr, cfg.scheduler.lr_warmup_iters, cfg.scheduler.lr_decay_style) == (1e-4, 0, "constant")
+    assert cfg.optimizer.main_params_dtype == cfg.optimizer.exp_avg_dtype == torch.float32
+    assert cfg.optimizer.use_distributed_optimizer is True and cfg.ddp.use_distributed_optimizer is True
+    # Rank 0 packs the dataset while the other ranks wait: longer than the 10-minute default collective timeout.
+    assert cfg.dist.distributed_timeout_minutes == beam_recipes.NVFP4_LORA_DISTRIBUTED_TIMEOUT_MINUTES == 120
+
+    # The packed-expert layer spec is what the builder will construct.
+    cfg.model.finalize()
+    grouped = beam_hybrid_stack_spec(cfg.model).submodules.moe_layer.submodules.mlp.keywords["submodules"]
+    assert grouped.experts.keywords["submodules"].linear_fc1.__name__ == "NVFP4ColumnParallelGroupedLinear"
+    assert grouped.experts.keywords["submodules"].linear_fc2.__name__ == "NVFP4RowParallelGroupedLinear"
+
+    # Without a local path the model config comes from the pinned Hub revision and no checkpoint is set: the
+    # Hub id is never a checkpoint path (checkpoint finalization requires a path on disk).
+    default = NVFP4_PEFT()
+    assert _BeamAutoBridge.calls[-1] == (
+        beam_recipes.BEAM_HF_MODEL_ID,
+        {"revision": beam_recipes.BEAM_HF_MODEL_REVISION},
+    )
+    assert default.checkpoint.pretrained_checkpoint is None
+    assert default.tokenizer.tokenizer_model == beam_recipes.BEAM_HF_MODEL_ID
+    assert default.tokenizer.hf_tokenizer_kwargs == {"revision": beam_recipes.BEAM_HF_MODEL_REVISION}
+    default.checkpoint.finalize()
+    assert getattr(recipes_package, NVFP4_PEFT.__name__) is NVFP4_PEFT
+
+
+def test_nvfp4_recipes_refuse_dora_on_packed_experts() -> None:
+    """DoRA initializes its magnitude from the base weight, which packed experts do not hold."""
+    for scheme in ("dora", DoRA(dim=4, alpha=8)):
+        with pytest.raises(ValueError, match="DoRA is not supported on packed NVFP4 experts"):
+            NVFP4_PEFT(peft_scheme=scheme)
+        with pytest.raises(ValueError, match="DoRA is not supported on packed NVFP4 experts"):
+            NVFP4_PEFT_4NODE(peft_scheme=scheme)
+    control = BF16_PEFT_4NODE(peft_scheme="dora")
+    assert isinstance(control.peft, DoRA) and (control.peft.dim, control.peft.alpha) == (128, 256)
+    custom = LoRA(dim=4, alpha=8, target_modules=["linear_proj"])
+    assert NVFP4_PEFT(peft_scheme=custom).peft is custom
+
+
+def test_beam_nvfp4_recipe_effective_adapter_weight_decay() -> None:
+    """The scheduler, not optimizer.weight_decay, sets the live weight decay: both endpoints must be zero."""
+    from megatron.bridge.training.optim import _get_scheduler
+
+    for cfg in (NVFP4_PEFT(), NVFP4_PEFT_4NODE(), BF16_PEFT_4NODE()):
+        assert cfg.optimizer.weight_decay == 0.0
+        assert (cfg.scheduler.start_weight_decay, cfg.scheduler.end_weight_decay) == (0.0, 0.0)
+        cfg._calculate_scheduler_steps()  # lr_decay_steps / wd_incr_steps as ConfigContainer.validate derives them
+        adapter = torch.nn.Parameter(torch.zeros(2))
+        optimizer = torch.optim.AdamW(
+            [{"params": [adapter], "weight_decay": cfg.optimizer.weight_decay}], lr=cfg.optimizer.lr
+        )
+        scheduler = _get_scheduler(cfg.optimizer, cfg.scheduler, optimizer)
+        assert optimizer.param_groups[0]["weight_decay"] == 0.0
+        scheduler.step(cfg.train.global_batch_size)
+        assert optimizer.param_groups[0]["weight_decay"] == 0.0
+        assert optimizer.param_groups[0]["lr"] == cfg.optimizer.lr
+    # The upstream bf16 PEFT recipe keeps the convergence contract's 0.033.
+    anchor = PEFT()
+    assert (anchor.scheduler.start_weight_decay, anchor.scheduler.end_weight_decay) == (0.033, 0.033)
+
+
+def _write_checkpoints(tmp_path):
+    """A synthetic experts-only NVFP4 export and a bf16 checkpoint directory."""
+    from tests.unit_tests.models.test_nvfp4_quantization_utils import write_nvfp4_export
+
+    nvfp4_dir, bf16_dir = tmp_path / "nvfp4", tmp_path / "bf16"
+    write_nvfp4_export(nvfp4_dir)
+    write_nvfp4_export(bf16_dir, quant_algo=None, expert_dtype=torch.bfloat16)
+    return str(nvfp4_dir), str(bf16_dir)
+
+
+def test_nvfp4_recipes_take_a_local_checkpoint_per_expert_format(tmp_path) -> None:
+    nvfp4_dir, bf16_dir = _write_checkpoints(tmp_path)
+
+    cfg = NVFP4_PEFT(hf_path=nvfp4_dir)
+    assert cfg.checkpoint.pretrained_checkpoint == cfg.tokenizer.tokenizer_model == nvfp4_dir
+    cfg.checkpoint.finalize()
+    with pytest.raises(ValueError, match="not an NVFP4 export"):
+        NVFP4_PEFT(hf_path=bf16_dir)
+
+    control = BF16_PEFT_4NODE(hf_path=bf16_dir)
+    assert control.checkpoint.pretrained_checkpoint == bf16_dir
+    control.checkpoint.finalize()
+    with pytest.raises(ValueError, match="is an NVFP4 export"):
+        BF16_PEFT_4NODE(hf_path=nvfp4_dir)
+    assert NVFP4_PEFT_4NODE(hf_path=nvfp4_dir).checkpoint.pretrained_checkpoint == nvfp4_dir
+    with pytest.raises(ValueError, match="not an NVFP4 export"):
+        NVFP4_PEFT_4NODE(hf_path=bf16_dir)
+
+    # A path that does not exist is left to checkpoint finalization.
+    missing = NVFP4_PEFT(hf_path=str(tmp_path / "missing"))
+    assert missing.checkpoint.pretrained_checkpoint == str(tmp_path / "missing")
+    with pytest.raises(AssertionError, match="does not exist"):
+        missing.checkpoint.finalize()
+
+
+NVFP4_PEFT_4NODE = beam_recipes.beam_peft_32gpu_h200_nvfp4_config
+BF16_PEFT_4NODE = beam_recipes.beam_peft_32gpu_h200_bf16_config
+
+
+@pytest.mark.parametrize(("recipe", "arm"), [(NVFP4_PEFT_4NODE, "nvfp4"), (BF16_PEFT_4NODE, "bf16")])
+def test_nvfp4_four_node_recipes_mirror_the_pr_arms(recipe, arm) -> None:
+    cfg = recipe(hf_path="/checkpoints/beam")
+    layout = _layout(cfg)
+    assert (layout["tensor"], layout["pipeline"], layout["expert"], layout["expert_tensor"]) == (1, 1, 32, 1)
+    assert _field(cfg.model, "expert_weight_format") == arm
+    assert _field(cfg.model, "moe_token_dispatcher_type") == "alltoall"
+    assert _field(cfg.model, "seq_length") == cfg.dataset.seq_length == 4096
+    assert (cfg.train.global_batch_size, cfg.train.micro_batch_size, cfg.train.train_iters) == (64, 1, 100)
+    assert cfg.train.global_batch_size % 32 == 0  # DP=32 on 32 GPUs
+    assert (cfg.validation.eval_interval, cfg.checkpoint.save_interval) == (25, 50)
+    assert cfg.dataset.hf_dataset.split == beam_recipes.NVFP4_LORA_TULU3_TRAIN_SPLIT
+    assert cfg.dataset.hf_validation_dataset.split == beam_recipes.NVFP4_LORA_TULU3_VALIDATION_SPLIT
+    assert cfg.dataset.hf_validation_proportion is None
+    assert (cfg.dataset.seed, cfg.rng.seed) == (42, 42)
+    assert (cfg.peft.dim, cfg.peft.alpha, cfg.peft.share_expert_adapters) == (128, 256, False)
+    assert (cfg.optimizer.lr, cfg.scheduler.lr_decay_style) == (1e-4, "constant")
+    assert cfg.dist.distributed_timeout_minutes == 120
+    # The expert storage is fixed per recipe; no recipe switches it through an argument.
+    with pytest.raises(TypeError):
+        recipe(hf_path="/checkpoints/beam", expert_weight_format=arm)

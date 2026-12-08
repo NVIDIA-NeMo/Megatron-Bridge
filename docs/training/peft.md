@@ -179,6 +179,46 @@ finalize path takes over (Bridge's setup removes the hooks before the first step
 the wrapper's first call does). The fallback cannot cover fused weight-gradient accumulation
 and logs a warning in that case.
 
+#### NVFP4-resident experts (Beam)
+
+Beam models can keep their routed experts in the layout of an experts-only ModelOpt NVFP4
+export (`hf_quant_config.json`: `quant_algo: NVFP4`, `group_size: 16`) instead of bf16:
+packed fp4 e2m1 codes (two per byte), one `float8_e4m3fn` scale per 16 values and one
+fp32 scale per tensor, about 0.56 bytes per parameter. Set `expert_weight_format="nvfp4"` on
+the Beam model config (`cfg.model.expert_weight_format = "nvfp4"`, a field of
+`BeamTransformerConfig`) and point `checkpoint.pretrained_checkpoint` at the export. The layer
+spec then builds `NVFP4GroupedLinear` experts (`megatron.bridge.models.common.nvfp4_grouped_linear`)
+in place of Transformer Engine's grouped linears, so the bf16 experts are never allocated;
+the HF import maps the export's per-expert `weight` / `weight_scale` / `weight_scale_2` tensors
+onto the packed parameters bit for bit, and the grouped GEMMs dequantize one expert at a time
+in forward and again in backward (no FP4 tensor cores: bf16 GEMMs on Hopper or Blackwell).
+Per-expert LoRA (`share_expert_adapters=False`) wraps the packed linears like any grouped expert
+linear and trains in bf16 on top of exactly the expert weights an NVFP4 inference engine serves.
+For Beam-1.0-501B-A23B at EP=8 the experts take about 32 GiB per GPU instead of about 115 GiB,
+which fits a rank-128 per-expert LoRA on one 8xH200 node
+(`beam_peft_8gpu_h200_nvfp4_config`). The four-node recipes `beam_peft_32gpu_h200_nvfp4_config`
+and `beam_peft_32gpu_h200_bf16_config` run the same LoRA at EP=32 on packed NVFP4 and on bf16 experts, the
+latter being the bf16 control of the comparison.
+
+Constraints of this version:
+
+- A LoRA run with plain DDP (no Megatron-FSDP, no Torch FSDP2), `moe_grouped_gemm=True`,
+  `expert_tensor_parallel_size=1`, bf16 mixed precision without an fp8/fp4 recipe, and without
+  the TE op fuser, grouped tensors, GLU interleaving or virtual expert slots. DoRA is refused:
+  its magnitude is initialized from the base weight, which packed experts do not hold. Every
+  Megatron-Core token dispatcher works; the packed linears take the expert token counts as given.
+- `pretrained_checkpoint` must be the HF directory of the export; its quantization metadata and
+  the safetensors headers of every routed-expert projection are validated before the import. A
+  bf16 checkpoint is refused, and so is quantize-on-load.
+- Checkpoints hold the adapters only, as for every PEFT run; resume loads the HF base again and
+  the adapter checkpoint on top. A merged or full HF export of a model with packed experts is
+  refused: save the adapter (`also_save_hf_checkpoint=True` writes the HF PEFT directory) and
+  merge it onto the bf16 or the dequantized base for serving.
+
+<!-- TODO(#7199): Clarify that matching the trained base requires the dequantized NVFP4
+base or an unmerged adapter on an NVFP4 engine. Merging onto the original BF16 base
+changes the model because the adapter was trained against quantized weights. -->
+
 #### LoRA+
 
 [LoRA+](https://arxiv.org/abs/2402.12354) trains the B matrix (`linear_out`) at a higher learning rate than A (`linear_in`) by a fixed ratio `lr_B = lora_plus_ratio * lr_A` (paper default 16). The ratio is set on the optimizer, not the `LoRA` adapter: when it differs from `1.0`, `get_lora_plus_config_overrides` (`megatron.bridge.peft.lora`) builds Megatron-Core per-group overrides giving the `*.linear_out.weight` group `max_lr`/`min_lr` scaled by the ratio. Pass `1.0` (or skip the call) to keep a single learning rate.

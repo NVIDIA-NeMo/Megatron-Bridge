@@ -3,6 +3,8 @@
 Megatron Bridge supports the public `google/diffusiongemma-26B-A4B-it`
 checkpoint for block-diffusion SFT.
 
+For the example scripts, see the [DiffusionGemma examples README](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/main/examples/models/diffusion_gemma/README.md).
+
 ## What is implemented
 
 - HF ↔ Megatron conversion and exact checkpoint tensor coverage.
@@ -10,8 +12,13 @@ checkpoint for block-diffusion SFT.
 - Uniform-state corruption with one diffusion time per example.
 - `base-sft`, `reweighted-ce`, `loo-ce`, and `reweighted-loo-ce` objectives.
 - Detached two-pass self-conditioning.
-- Optional clean-target encoder next-token loss. It runs a separate encoder
-  pass so the denoising decoder never sees the target tokens as context.
+- Optional clean-target encoder next-token loss. The clean target is encoded
+  causally after the prompt and masked from the denoising canvas, so the
+  decoder never sees the target tokens as context.
+- Training runs the encoder and the decoder as one pass over
+  `[prompt ‖ clean target ‖ noisy canvas]`. A per-layer-type attention mask and
+  per-token RoPE positions reproduce the separate encoder and decoder passes, so
+  full or selective activation recomputation gives the same gradients as none.
 - Tensor parallelism with sequence parallelism and expert parallelism.
 - Distributed optimizer training and torch-dist checkpoint save/resume.
 
@@ -65,13 +72,17 @@ pixel_values, image_position_ids  # optional for image examples
 ```
 
 Prompts are left-padded; canvases are right-padded. When sequence parallelism
-is enabled, the prompt length must be divisible by TP.
+is enabled, the prompt length must be divisible by TP. The recipe pads prompts
+to a multiple of 8 (`pad_to_multiple_of=8`) so the attention length stays a
+multiple of 8, which Transformer Engine's fused masked softmax requires.
 
 ## Validation evidence
 
 The tiny model has HF loss/gradient parity at roughly 1e-3 relative gradient
 error and overfits a fixed batch. TP=2 and EP=2 checks pass, including a
-prompt crossing the toy sliding-window boundary. A real 26B BF16
+prompt crossing the toy sliding-window boundary. The same parity holds with
+full or selective (`core_attn`) activation recomputation
+(`toy_training_parity.py --recompute`). A real 26B BF16
 run on eight H200 GPUs completed three unfrozen optimizer steps with EP=8 and a
 distributed optimizer; no updates were skipped or non-finite. After warmup,
 the measured steps were about 4.6–6.1 seconds and peak rank-0 allocated memory

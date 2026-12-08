@@ -15,6 +15,9 @@
 # Import model providers for easy access
 import importlib.util
 
+from packaging.version import Version as _Version
+from transformers import __version__ as _transformers_version
+
 
 _BAGEL_EXPORTS = []
 if (
@@ -133,10 +136,16 @@ from megatron.bridge.models.hybrid import (
     HybridModelConfig,
     HybridModelProvider,
 )
+
+
+_INKLING_EXPORTS = []
+if _Version(_transformers_version) >= _Version("5.23"):
+    from megatron.bridge.models.inkling import Inkling2Bridge, Inkling2ModelConfig
+
+    _INKLING_EXPORTS = ["Inkling2Bridge", "Inkling2ModelConfig"]
 from megatron.bridge.models.kimi import (
     KimiK2Bridge,
     KimiK3Bridge,
-    KimiK3ModelProvider,
 )
 from megatron.bridge.models.kimi_vl import (
     KimiK25VLBridge,
@@ -201,6 +210,10 @@ from megatron.bridge.models.nemotronh import (
 from megatron.bridge.models.olmoe import (
     OlMoEBridge,
     OlMoEModelProvider,
+)
+from megatron.bridge.models.qwen import (
+    Qwen4ExpBridge,
+    Qwen4ExpTextBridge,
 )
 from megatron.bridge.models.qwen3_asr import (
     Qwen3ASRBridge,
@@ -308,7 +321,6 @@ __all__ = [
     "HybridModelProvider",
     "KimiK2Bridge",
     "KimiK3Bridge",
-    "KimiK3ModelProvider",
     "KimiK25VLModel",
     "KimiK25VLBridge",
     "KimiK25VLModelConfig",
@@ -364,6 +376,8 @@ __all__ = [
     "Qwen3VLMoEModelProvider",
     "Qwen3VLBridge",
     "Qwen3VLMoEBridge",
+    "Qwen4ExpBridge",
+    "Qwen4ExpTextBridge",
     "Qwen35VLBridge",
     "Qwen35TokenClassificationBridge",
     "Qwen35TokenClassificationModelProvider",
@@ -420,3 +434,5 @@ __all__ = [
     "ExaoneMoeBridge",
     "ExaoneMoeModelProvider",
 ] + _BAGEL_EXPORTS
+
+__all__ += _INKLING_EXPORTS

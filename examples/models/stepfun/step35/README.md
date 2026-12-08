@@ -111,15 +111,21 @@ Before launching, ensure the following environment variables are set:
 
 ### Multi-Node Pretrain via Slurm (PP=8, EP=8, 8 nodes, 64 gpus)
 
-[slurm_pretrain.sh](slurm_pretrain.sh)
+[slurm_pretrain.sh](slurm_pretrain.sh) (8 nodes x 8 H100 80GB)
 
 * launches one srun task per GPU and translates Slurm env vars to
   `torch.distributed` env vars inside the container,
 * overrides the recipe to PP=8 with the tail stages thinned out via
   `model.num_layers_in_last_pipeline_stage=3`,
-* turns on the Step-3.5-Flash sliding-attention skip pattern
-  (`model.window_size=[512,0]` and the `model.window_attn_skip_freq` mask
-  matching `layer_types`), and
+* inherits the attention windows, layer types, and RoPE settings from the HF
+  model config through `AutoBridge`,
+* offloads the optimizer to CPU (`optimizer.use_precision_aware_optimizer=true`,
+  `optimizer.optimizer_cpu_offload=true`, `optimizer.optimizer_offload_fraction=1.0`)
+  because at 64 GPUs expert data parallel is 1, so routed-expert optimizer
+  state is unsharded: persistent weights, gradients and optimizer state take
+  about 69 GB per GPU, and the training peak with activations and MoE
+  workspaces does not fit in 80 GB (the offloaded state needs several
+  hundred GB of host memory per node), and
 * loads the pre-converted Megatron checkpoint as a fine-tune source
   (`checkpoint.finetune=true`, `load_optim=false`, `load_rng=false`,
   `exit_on_missing_checkpoint=true`).
@@ -143,6 +149,11 @@ model.num_layers_in_last_pipeline_stage=3
 model.seq_length=4096
 train.micro_batch_size=1
 train.global_batch_size=1024
+
+# Optimizer CPU offload
+optimizer.use_precision_aware_optimizer=true
+optimizer.optimizer_cpu_offload=true
+optimizer.optimizer_offload_fraction=1.0
 ```
 
 ### Hybrid Attention (Full / Sliding)
@@ -154,7 +165,7 @@ Step-3.5-Flash:
 
 ```python
 sliding_attention_setting = {
-    "window_size": [512, 0],
+    "window_size": [511, 0],  # HF sliding_window=512; TE window endpoints are inclusive
     "num_attention_heads": 96,
     "num_query_groups": 8,
     "kv_channels": 128,
@@ -164,6 +175,16 @@ sliding_attention_setting = {
 `Step35DecoderLayer` deep-copies the config and overrides
 `window_size` / `num_attention_heads` / `num_query_groups` / `kv_channels`
 when the resolved global layer index is marked `"sliding_attention"` in
-`layer_types`. The training-time sliding-window mask is controlled separately
-through `model.window_size` and `model.window_attn_skip_freq` (see the
-slurm_pretrain.sh defaults).
+`layer_types`. The nested `sliding_attention_setting["window_size"]` takes
+precedence over the global `model.window_size` for sliding layers; full-attention
+layers set their window to `None`. `model.window_attn_skip_freq` can additionally
+disable window attention on selected layers. Recipes leave it unset and use
+`layer_types` from the HF config.
+
+Existing Megatron checkpoints retain the nested window saved in their
+`run_config.yaml`. Upgrading Bridge does not change a saved `[512, 0]` into
+`[511, 0]`. For checkpoints converted from HF that should use the HF 512-token
+window, reconvert from HF or explicitly set the saved nested
+`sliding_attention_setting["window_size"]` to `[511, 0]` before constructing the
+model. Changing only the global window does not override the nested value.
+Preserve the saved window when resuming a model intentionally trained with it.

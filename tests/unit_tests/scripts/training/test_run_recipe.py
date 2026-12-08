@@ -501,7 +501,16 @@ def test_library_only_canonical_name_applies_runtime_environment_without_restart
     handles.recipe_runner.load_forward_step.assert_called_once_with("llm_step", mode="pretrain")
 
 
-@pytest.mark.parametrize("env_name", ["NVTE_CPU_OFFLOAD_V1", "NVTE_CUTEDSL_FUSED_GROUPED_MLP", "PYTHONHASHSEED"])
+@pytest.mark.parametrize(
+    "env_name",
+    [
+        "NVTE_CPU_OFFLOAD_V1",
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP",
+        "PYTHONHASHSEED",
+        "PYTORCH_ALLOC_CONF",
+        "PYTORCH_CUDA_ALLOC_CONF",
+    ],
+)
 def test_library_recipe_bootstraps_unset_import_time_environment(monkeypatch, env_name):
     module, handles = _load_module()
     monkeypatch.delenv(env_name, raising=False)
@@ -517,7 +526,16 @@ def test_library_recipe_bootstraps_unset_import_time_environment(monkeypatch, en
     handles.recipe_runner.apply_runtime_environment.assert_not_called()
 
 
-@pytest.mark.parametrize("env_name", ["NVTE_CPU_OFFLOAD_V1", "NVTE_CUTEDSL_FUSED_GROUPED_MLP", "PYTHONHASHSEED"])
+@pytest.mark.parametrize(
+    "env_name",
+    [
+        "NVTE_CPU_OFFLOAD_V1",
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP",
+        "PYTHONHASHSEED",
+        "PYTORCH_ALLOC_CONF",
+        "PYTORCH_CUDA_ALLOC_CONF",
+    ],
+)
 def test_library_recipe_preserves_explicit_import_time_environment(monkeypatch, env_name):
     module, handles = _load_module()
     monkeypatch.setenv(env_name, "0")
@@ -946,7 +964,7 @@ def test_benchmark_recipe_metadata_accepts_named_variant():
 @pytest.mark.parametrize(
     ("recipe_name", "family"),
     [
-        ("deepseek_v3_pretrain_64gpu_h100_bf16_config", "deepseek"),
+        ("deepseek_v3_pretrain_64gpu_h100_bf16_proxy_config", "deepseek"),
         ("glm51_sft_192gpu_gb200_bf16_config", "glm_moe_dsa"),
         ("nemotron_3_nano_pretrain_16gpu_h100_bf16_config", "nemotronh"),
         ("qwen3_vl_30b_a3b_pretrain_16gpu_h100_bf16_config", "qwen_vl"),

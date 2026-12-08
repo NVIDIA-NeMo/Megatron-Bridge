@@ -14,6 +14,7 @@ First, set up the third-party modules of this repository so they can be copied i
 
 ```bash
 git submodule update --init --recursive
+bash scripts/prepare_mcore.sh
 ```
 
 Build the container:
@@ -381,6 +382,16 @@ No workflow file changes are needed — the CI matrix is generated dynamically b
 We use [uv](https://docs.astral.sh/uv/) for managing dependencies. For reproducible builds, our project tracks the generated `uv.lock` file in the repository.
 On a weekly basis, the CI attempts an update of the lock file to test against upstream dependencies.
 
+Package metadata requires Python 3.12 or newer without an upper bound. The uv-managed
+environment is limited to Python 3.12–3.14 because upstream GPU packages lack Python
+3.15 artifacts. Removing the package metadata bound does not establish runtime
+compatibility with newer interpreters.
+
+On Linux with Python 3.13, uv builds `nvidia-resiliency-ext` 0.7.0 from its pinned
+release commit because that release has no Python 3.13 wheel. This build requires
+the CUDA toolkit with CUPTI headers and libraries. Python 3.12 and 3.14 retain the
+published resiliency wheels, which require glibc 2.39 or newer.
+
 ### Adding a New Dependency
 
 **Adding required (non-optional) dependencies is strongly discouraged** and will be strictly reviewed. Every required dependency inflates the package and container image for all downstream consumers — most of whom will not need it. Prefer **optional dependencies** under an extra group whenever possible.
@@ -559,6 +570,13 @@ You can find the commit SHA in several ways:
 - View your pull request's commit history on GitHub
 - Run `git log --oneline -1` in your local repository
 - Check the commit details in your Git client
+
+## Maintenance notice command
+
+Maintainers with repository write access can comment `/deprecation` on an open
+pull request to have the bot post the maintenance and migration notice. Use the
+command as the entire comment. It does not change the PR's draft state or labels,
+and does not post a duplicate if the bot has already posted the notice.
 
 ## 🤖 Contributing Models
 

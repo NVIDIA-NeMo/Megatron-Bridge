@@ -33,7 +33,6 @@ def qwen3_235b_a22b_pretrain_256gpu_vrnvl72_bf16_config() -> ConfigContainer:
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
-    cfg.model.cuda_graph_scope = ["moe_router", "moe_preprocess"]
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -123,6 +122,8 @@ def qwen3_30b_a3b_pretrain_8gpu_vrnvl72_bf16_config() -> ConfigContainer:
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
+    # Split QKV, apply the Q/K RMSNorm and RoPE in one Triton kernel (needs MCore with qk_layernorm support).
+    cfg.model.fused_single_qkv_rope = True
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
@@ -151,7 +152,12 @@ def qwen3_30b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
 
-    cfg.train.micro_batch_size = 4
+    # Skip paged stash's copies and keep routed-expert activations at capacity size. A 1.25 capacity
+    # factor (GB300: 1.5) keeps that within HBM at MBS 8; PagedStashRunner still reruns over-budget steps.
+    cfg.model.moe_paged_stash = False
+    cfg.model.moe_expert_rank_capacity_factor = 1.25
+    # Split QKV, apply the Q/K RMSNorm and RoPE in one Triton kernel (needs MCore with qk_layernorm support).
+    cfg.model.fused_single_qkv_rope = True
 
     from megatron.core.transformer.enums import AttnBackend
 
