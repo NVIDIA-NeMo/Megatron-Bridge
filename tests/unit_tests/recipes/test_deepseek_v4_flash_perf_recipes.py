@@ -161,7 +161,9 @@ def test_deepseek_v4_flash_128gpu_gb300_fp8mx_config() -> None:
     assert cfg.model.num_moe_experts % cfg.model.expert_model_parallel_size == 0
     assert cfg.train.global_batch_size == 2048
     assert cfg.train.micro_batch_size == 2
-    assert cfg.model.recompute_modules == ["mla_up_proj"]
+    # Selective granularity with no modules: nothing is recomputed.
+    assert cfg.model.recompute_granularity == "selective"
+    assert cfg.model.recompute_modules == []
     # GB300 builds on the shared HybridEP base and switches it to NCCL EP, as GB200 and VRNVL72 do.
     assert cfg.model.moe_token_dispatcher_type == "flex"
     assert cfg.model.moe_flex_dispatcher_backend == "ncclep"
@@ -186,6 +188,7 @@ def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_matches_gb300_except_kernel_poli
     # Rubin shares GB300's EP64 layout and 49152-row MoK macrobatch; it only drops the SwiGLU clamp.
     rubin_model_overrides = {"activation_func_clamp_value": None}
     assert vrnvl72_cfg.model.expert_model_parallel_size == 64
+    assert vrnvl72_cfg.model.recompute_modules == []
     assert gb300_cfg.model.activation_func_clamp_value == 10.0
     assert vrnvl72_cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
     assert vrnvl72_cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 1

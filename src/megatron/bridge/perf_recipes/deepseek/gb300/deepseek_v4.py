@@ -89,6 +89,9 @@ def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
         **cfg.model.moe_megakernel_backend_config,
         "macrobatch_size": 49152,
     }
+    # MoK leaves enough memory headroom to keep the MLA up-projection activations for backward
+    # instead of recomputing them.
+    cfg.model.recompute_modules = []
 
     # The shared base declares the HybridEP launch environment; this recipe uses NCCL EP.
     cfg.env_vars = {
