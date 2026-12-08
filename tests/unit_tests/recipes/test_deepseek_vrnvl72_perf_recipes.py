@@ -62,22 +62,51 @@ def _load_vrnvl72_recipe_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 @pytest.mark.parametrize(
-    "recipe_factory_name",
+    ("recipe_factory_name", "pipeline_parallel", "virtual_pipeline_parallel", "expert_parallel", "data_parallel"),
     (
-        "deepseek_v3_pretrain_128gpu_vrnvl72_bf16_config",
-        "deepseek_v3_pretrain_128gpu_vrnvl72_fp8cs_config",
-        "deepseek_v3_pretrain_128gpu_vrnvl72_fp8mx_config",
-        "deepseek_v3_pretrain_128gpu_vrnvl72_nvfp4_config",
+        ("deepseek_v3_pretrain_128gpu_vrnvl72_bf16_config", 2, 8, 64, 64),
+        ("deepseek_v3_pretrain_128gpu_vrnvl72_fp8cs_config", 2, 8, 64, 64),
+        ("deepseek_v3_pretrain_128gpu_vrnvl72_fp8mx_config", 2, 8, 64, 64),
+        # NVFP4 runs the PP=4 x VP=4, EP=32 topology that the benchmark launcher selects for 128 GPUs.
+        ("deepseek_v3_pretrain_128gpu_vrnvl72_nvfp4_config", 4, 4, 32, 32),
     ),
 )
 def test_deepseek_v3_128gpu_vrnvl72_topology_is_valid(
-    recipe_factory_name: str, monkeypatch: pytest.MonkeyPatch
+    recipe_factory_name: str,
+    pipeline_parallel: int,
+    virtual_pipeline_parallel: int,
+    expert_parallel: int,
+    data_parallel: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = _load_vrnvl72_recipe_module(monkeypatch)
     recipe_factory = getattr(module, recipe_factory_name)
     cfg = recipe_factory()
 
-    assert cfg.model.pipeline_model_parallel_size == 2
-    assert cfg.model.virtual_pipeline_model_parallel_size == 8
+    assert cfg.model.pipeline_model_parallel_size == pipeline_parallel
+    assert cfg.model.virtual_pipeline_model_parallel_size == virtual_pipeline_parallel
     assert cfg.model.pipeline_model_parallel_size * cfg.model.virtual_pipeline_model_parallel_size == 16
-    assert data_parallel_size(num_gpus=128, topology=topology_from_config(cfg.model)) == 64
+    assert cfg.model.expert_model_parallel_size == expert_parallel
+    assert data_parallel_size(num_gpus=128, topology=topology_from_config(cfg.model)) == data_parallel
+
+
+def test_deepseek_v3_128gpu_vrnvl72_nvfp4_uses_gb300_execution_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 128-GPU NVFP4 recipe runs the full-iteration graph path of the GB300 NVFP4 recipe."""
+    module = _load_vrnvl72_recipe_module(monkeypatch)
+    cfg = module.deepseek_v3_pretrain_128gpu_vrnvl72_nvfp4_config()
+
+    # Full-iteration capture replaces the partial Transformer Engine graph; only the MLA up projections recompute.
+    assert cfg.model.recompute_modules == ["mla_up_proj"]
+    assert getattr(cfg.model, "cuda_graph_impl", None) != "transformer_engine"
+    assert not hasattr(cfg.model, "cuda_graph_scope")
+
+    assert cfg.mixed_precision.fp8_dot_product_attention is True
+    assert cfg.model.mla_down_proj_fusion is True
+    assert cfg.model.moe_use_grouped_tensor is True
+
+    # NCCL EP with a rank capacity factor under NVFP4 requires the CuTe DSL grouped GEMM.
+    assert cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
+    assert cfg.env_vars["NVTE_DPA_FP8_RECIPE"] == "MXFP8BlockScaling"
+    assert cfg.env_vars["NVTE_DPA_FP8_FORMAT"] == "E4M3"
+    assert "graph_capture_record_stream_reuse:True" in cfg.env_vars["PYTORCH_CUDA_ALLOC_CONF"]
+    assert cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 1
