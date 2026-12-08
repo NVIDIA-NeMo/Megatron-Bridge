@@ -44,7 +44,8 @@ _FLASH_MOK_BACKEND_CONFIG = {
 }
 
 
-# GB300 holds a whole microbatch's routed rows (2 x 4096 tokens x top-6) in one MoK macrobatch.
+# GB300 and VRNVL72 hold a whole microbatch's routed rows (2 x 4096 tokens x top-6) in one MoK
+# macrobatch.
 _FLASH_GB300_MOK_BACKEND_CONFIG = {**_FLASH_MOK_BACKEND_CONFIG, "macrobatch_size": 49152}
 
 
@@ -181,16 +182,10 @@ def test_deepseek_v4_flash_128gpu_vrnvl72_fp8mx_matches_gb300_except_kernel_poli
     vrnvl72_cfg = deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config()
     gb300_cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
 
-    _assert_mok_experts(vrnvl72_cfg)
-    # Rubin drops the SwiGLU clamp and keeps the EP32 layout and 32768-row MoK macrobatch it was
-    # measured with; GB300's EP64 and 49152-row macrobatch are not measured on Rubin.
-    rubin_model_overrides = {
-        "activation_func_clamp_value": None,
-        "expert_model_parallel_size": 32,
-        "moe_megakernel_backend_config": _FLASH_MOK_BACKEND_CONFIG,
-    }
-    assert gb300_cfg.model.expert_model_parallel_size == 64
-    assert gb300_cfg.model.moe_megakernel_backend_config == _FLASH_GB300_MOK_BACKEND_CONFIG
+    _assert_mok_experts(vrnvl72_cfg, backend_config=_FLASH_GB300_MOK_BACKEND_CONFIG)
+    # Rubin shares GB300's EP64 layout and 49152-row MoK macrobatch; it only drops the SwiGLU clamp.
+    rubin_model_overrides = {"activation_func_clamp_value": None}
+    assert vrnvl72_cfg.model.expert_model_parallel_size == 64
     assert gb300_cfg.model.activation_func_clamp_value == 10.0
     assert vrnvl72_cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
     assert vrnvl72_cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == 1
