@@ -507,8 +507,15 @@ def quantize_mxfp4_e2m1_like_scale(
         scale_f32[row_start:row_end] = chunk_scale
 
         normalized = chunk / chunk_scale[:, :, None]
-        codes = torch.bucketize(normalized.abs(), boundaries).to(torch.uint8)
-        codes = (codes | ((normalized < 0).to(torch.uint8) * 8)).reshape(row_end - row_start, cols)
+        magnitude = normalized.abs()
+        # Round to nearest, ties to even (the IEEE / hardware FP4 conversion that QAT fake-quant and DeepSeek's
+        # reference kernels use). bucketize puts a value equal to a midpoint in the lower bucket; RNE rounds
+        # the 0.75, 1.75 and 3.5 midpoints up to the even codes 1.0, 2.0 and 4.0 instead.
+        codes = torch.bucketize(magnitude, boundaries)
+        codes = codes + ((magnitude == 0.75) | (magnitude == 1.75) | (magnitude == 3.5)).to(codes.dtype)
+        codes = codes.to(torch.uint8)
+        # signbit keeps -0.0 as code 8, so an on-grid checkpoint round-trips byte for byte.
+        codes = (codes | (torch.signbit(normalized).to(torch.uint8) * 8)).reshape(row_end - row_start, cols)
 
         lo = codes[:, 0::2].to(torch.int16)
         hi = codes[:, 1::2].to(torch.int16)
