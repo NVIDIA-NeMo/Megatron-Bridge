@@ -20,6 +20,8 @@ import torch
 import megatron.bridge.recipes as recipes
 from megatron.bridge.perf_recipes.environment import HYBRID_EP_ENV_NAMES
 from megatron.bridge.perf_recipes.nemotronh import (
+    nemotron_3_ultra_pretrain_256gpu_b200_fp8mx_config,
+    nemotron_3_ultra_pretrain_256gpu_b200_nvfp4_config,
     nemotron_3_ultra_pretrain_256gpu_gb200_fp8mx_config,
     nemotron_3_ultra_pretrain_256gpu_gb200_fp8mx_deterministic_config,
     nemotron_3_ultra_pretrain_256gpu_gb200_nvfp4_config,
@@ -427,3 +429,79 @@ def test_split_hybrid_layer_pattern_keeps_mtp_suffix() -> None:
 def test_split_hybrid_layer_pattern_rejects_mismatched_stages(pattern: str, layers_per_stage: tuple[int, ...]) -> None:
     with pytest.raises(ValueError, match="Cannot split"):
         _split_hybrid_layer_pattern(pattern, layers_per_stage)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("recipe_factory", "is_nvfp4"),
+    [
+        (nemotron_3_ultra_pretrain_256gpu_b200_fp8mx_config, False),
+        (nemotron_3_ultra_pretrain_256gpu_b200_nvfp4_config, True),
+    ],
+    ids=["fp8mx", "nvfp4"],
+)
+def test_b200_perf_recipes_use_tp4_pp4_vp2_ep32_te_cg_and_ncclep(recipe_factory, is_nvfp4: bool) -> None:
+    """B200 Ultra FP8-MX and NVFP4 recipes use TP4/PP4/VP2/EP32, TE partial CG, and NCCL-EP."""
+    cfg = recipe_factory()
+
+    assert cfg.model.tensor_model_parallel_size == 4
+    assert cfg.model.pipeline_model_parallel_size == 4
+    assert cfg.model.virtual_pipeline_model_parallel_size == 2
+    assert cfg.model.context_parallel_size == 1
+    assert cfg.model.sequence_parallel is True
+    assert cfg.model.expert_model_parallel_size == 32
+    assert cfg.model.expert_tensor_parallel_size == 1
+    assert cfg.model.overlap_p2p_comm is True
+    assert cfg.model.batch_p2p_comm is False
+    assert cfg.model.seq_length == 8192
+    assert cfg.train.global_batch_size == 256
+    assert cfg.train.micro_batch_size == 1
+
+    stages = cfg.model.hybrid_layer_pattern.split("|")
+    assert [len(stage) for stage in stages] == [13, 14, 14, 14, 14, 14, 14, 11]
+    assert "".join(stages) == NEMOTRON_3_ULTRA_HYBRID_LAYER_PATTERN
+
+    assert cfg.ddp.use_megatron_fsdp is False
+    assert cfg.ddp.use_distributed_optimizer is True
+    assert cfg.ddp.num_distributed_optimizer_instances == 1
+
+    assert cfg.model.cuda_graph_impl == "transformer_engine"
+    assert cuda_graph_module_names(cfg.model) == ["attn", "mamba", "moe_router"]
+    assert cfg.model.use_te_rng_tracker is True
+    assert cfg.rng.te_rng_tracker is True
+
+    assert cfg.model.moe_token_dispatcher_type == "flex"
+    assert cfg.model.moe_flex_dispatcher_backend == "ncclep"
+    assert cfg.model.moe_use_grouped_tensor is True
+    assert cfg.model.moe_router_padding_for_quantization is True
+    assert cfg.model.fine_grained_activation_offloading is True
+    assert cfg.model.offload_modules == ["fused_group_mlp"]
+    assert cfg.model.fine_grained_offloading_max_inflight_offloads == 1
+    assert cfg.model.min_offloaded_tensor_size == 350_000_000
+    assert cfg.model.recompute_granularity == "selective"
+    assert cfg.model.recompute_modules == ["moe_act"]
+
+    assert cfg.env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] == 32
+    assert cfg.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 0
+    assert cfg.env_vars["NCCL_GRAPH_REGISTER"] == 0
+    assert cfg.env_vars["NCCL_NVLS_ENABLE"] == 0
+    assert cfg.env_vars["NVTE_CPU_OFFLOAD_V1"] == 1
+    assert cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
+    assert cfg.env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] == 1
+    assert cfg.env_vars["PYTORCH_CUDA_ALLOC_CONF"] == (
+        "expandable_segments:True,graph_capture_record_stream_reuse:True"
+    )
+    assert cfg.env_vars.keys().isdisjoint(HYBRID_EP_ENV_NAMES)
+
+    if is_nvfp4:
+        assert cfg.mixed_precision.fp4 == "e2m1"
+        assert cfg.mixed_precision.fp4_recipe == "nvfp4"
+        assert cfg.mixed_precision.fp4_param_gather is True
+        assert cfg.mixed_precision.first_last_layers_bf16 is True
+        assert cfg.mixed_precision.num_layers_at_start_in_bf16 == 0
+        assert cfg.mixed_precision.num_layers_at_end_in_bf16 == 16
+        assert cfg.env_vars["NVTE_USE_FAST_MATH"] == 1
+    else:
+        assert cfg.mixed_precision.fp8 == "e4m3"
+        assert cfg.mixed_precision.fp8_recipe == "mxfp8"
+        assert "NVTE_USE_FAST_MATH" not in cfg.env_vars
