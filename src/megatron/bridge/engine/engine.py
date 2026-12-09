@@ -38,6 +38,7 @@ from megatron.core.optimizer.optimizer import MTP_GRAD_NORM_GROUP
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker, set_moe_metrics_tracker
+from megatron.core.transformer.moe.router import Router
 from megatron.core.utils import get_model_config
 
 from megatron.bridge.engine import losses
@@ -364,6 +365,8 @@ class TrainingEngine:
             apply_value_head_model_settings(recipe.model)
         finalize_recipe(recipe)
         hooks = list(hooks or [])
+        if getattr(recipe, "freeze_moe_router", False):
+            hooks.append(_freeze_moe_routers)
         if output_head == "value":
             # Loads the checkpoint into the bare model, then swaps the head; _build skips its own load.
             hooks.append(make_value_head_hook(recipe, checkpoint_path))
@@ -1267,6 +1270,19 @@ def _release_ddp_autograd_refs(chunk: MegatronModule) -> None:
         handle.remove()
     chunk.remove_forward_pre_hook_handles.clear()
     chunk.grad_accs.clear()
+
+
+def _freeze_moe_routers(model: list[MegatronModule]) -> list[MegatronModule]:
+    """Pre-wrap hook for ``recipe.freeze_moe_router``: fix the router weights of the main model's MoE layers.
+
+    Routers inside MTP layers stay trainable. A router's expert bias is a buffer that gradient
+    finalization updates outside autograd, so it is not affected.
+    """
+    for chunk in model:
+        for module in chunk.modules():
+            if isinstance(module, Router) and not module.is_mtp_layer:
+                module.weight.requires_grad_(False)
+    return model
 
 
 def _build_frozen_model(recipe: TrainingRecipe, pg_collection: ProcessGroupCollection) -> list[MegatronModule]:

@@ -150,6 +150,15 @@ policy = TrainingEngine.from_recipe(recipe, checkpoint_path=initial_checkpoint)
 
 Both paths use the same engine initialization and runtime checks. **The model argument selects the configuration; `checkpoint_path` supplies pretrained weights.** Omitting the checkpoint uses the model config's initialization.
 
+**Nemotron 3.5 Lightning, MXFP8:** `nemotron_3_5_lightning_text_rl_16gpu_mxfp8(hf_path=..., seq_length=73728)` in [recipes/nemotronh.py](recipes/nemotronh.py) runs the model with MXFP8 compute and MXFP8-stored weights at TP4/CP4/EP16 on 16 GPUs. It is not in the registry; build it and pass it to `from_recipe`. The recipe fields it sets are available to any recipe:
+
+- `te_precision_config_file`: a Megatron-Core per-module quantization recipe (YAML) that replaces the recipe's Python default, `model.quant_recipe`. Either way, the layers that `first_last_layers_bf16` keeps in BF16 get a BF16 rule in front of all others.
+- `freeze_moe_router`: fixes the router weights of the main model's MoE layers; MTP routers stay trainable.
+
+With router replay, `-1` in `routed_experts` at a real token marks a missing routing. The engine passes it on unchanged, so routing such a token is up to the `RouterReplay` the caller runs.
+
+With quantized weight storage, pass a Megatron checkpoint as `checkpoint_path`: the optimizer's FP32 master weights are then filled from the checkpoint's own values and the model's weights derived from them. An HF directory is rounded into the model first, and the master weights start from the rounded values (a warning says so).
+
 ### Data contract
 
 **The engine input is extensible; the boundary into Megatron is strict.** The default global-batch pipeline handles data preparation and output reconstruction for the caller.

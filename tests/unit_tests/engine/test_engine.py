@@ -5,6 +5,7 @@ import torch
 from megatron.core.distributed import DistributedDataParallel
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker, get_moe_metrics_tracker
+from megatron.core.transformer.moe.router import Router
 from megatron.core.transformer.moe.router_replay import RouterReplay
 
 from megatron.bridge.engine import AdamParams, Datum, ForwardBackwardOutput, TrainingEngine, topology_from_recipe
@@ -14,6 +15,7 @@ from megatron.bridge.engine.datum import NormalizationPolicy, PreparedMicrobatch
 from megatron.bridge.engine.engine import (
     Topology,
     _build_frozen_model,
+    _freeze_moe_routers,
     _release_ddp_autograd_refs,
     _SharedRuntime,
 )
@@ -124,6 +126,7 @@ def test_check_supported_accepts_baseline_shape():
         (lambda r: setattr(r.model, "seq_length", None), "seq_length"),
         (lambda r: setattr(r, "batch_layout", "sbhd"), "batch_layout"),
         (lambda r: setattr(r, "mtp_target_scope", "response"), "mtp_target_scope"),
+        (lambda r: setattr(r, "freeze_moe_router", True), "freeze_moe_router needs an MoE model"),
     ],
 )
 def test_check_supported_rejects_each_violation(mutate, message):
@@ -828,3 +831,26 @@ def test_frozen_engine_builds_through_bridge_without_ddp(monkeypatch):
     model = _build_frozen_model(recipe, "pg")
     assert calls == [(recipe, "pg", False)]
     assert not any(parameter.requires_grad for parameter in model[0].parameters())
+
+
+class _StubRouter(Router):
+    def __init__(self, is_mtp_layer: bool) -> None:
+        torch.nn.Module.__init__(self)
+        self.is_mtp_layer = is_mtp_layer
+        self.weight = torch.nn.Parameter(torch.zeros(2, 2))
+
+    def routing(self, logits):
+        return logits
+
+    def forward(self, input):
+        return input
+
+
+def test_freeze_moe_routers_fixes_only_the_main_models_router_weights():
+    chunk = torch.nn.Module()
+    chunk.main_router = _StubRouter(is_mtp_layer=False)
+    chunk.mtp_router = _StubRouter(is_mtp_layer=True)
+    chunk.linear = torch.nn.Linear(2, 2)
+    assert _freeze_moe_routers([chunk]) == [chunk]
+    assert not chunk.main_router.weight.requires_grad
+    assert chunk.mtp_router.weight.requires_grad and chunk.linear.weight.requires_grad

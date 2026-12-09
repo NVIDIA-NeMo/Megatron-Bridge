@@ -27,6 +27,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from megatron.core.quantization.quant_config import GlobMatcher, RecipeConfig
+from megatron.core.quantization.utils import load_quantization_recipe
 from megatron.training.models.base import ModelConfig
 
 from megatron.bridge.models.model_provider import ModelProviderMixin
@@ -96,6 +98,15 @@ class TrainingRecipe:
         router_replay_layer_index: Maps the zero-based Megatron decoder layer index of an MoE layer to the
             layer index a generation backend records its routing under (the HF layer). ``None`` when the
             two are the same; a model whose Megatron layout splits one HF layer into several sets it.
+        freeze_moe_router: Keep the router weights of the main model's MoE layers fixed (``requires_grad``
+            off, set before the model is wrapped). Routers inside MTP layers stay trainable. With
+            ``router_replay`` the expert choice is fixed already, but the router's scores at those experts
+            still receive gradients unless this is set.
+        te_precision_config_file: Path of a Megatron-Core per-module quantization recipe (YAML: named
+            Transformer Engine settings blocks plus ordered module-name rules, first match wins), readable
+            on every rank. When set it replaces ``model.quant_recipe``, the recipe's Python default.
+            Either way the layers ``mixed_precision.first_last_layers_bf16`` keeps in BF16 get a BF16 rule
+            in front of all others.
     """
 
     model: ModelConfig | ModelProviderMixin
@@ -114,6 +125,8 @@ class TrainingRecipe:
     router_replay: bool = False
     lora_target_modules: list[str] = field(default_factory=lambda: list(BRIDGE_LORA_TARGET_MODULES))
     router_replay_layer_index: Callable[[int], int] | None = None
+    freeze_moe_router: bool = False
+    te_precision_config_file: str | None = None
 
 
 SUPPORTED_BATCH_LAYOUTS = ("thd", "bshd")
@@ -231,8 +244,72 @@ def check_supported(recipe: TrainingRecipe) -> None:
             problems.append("router_replay needs an MoE model (model.num_moe_experts)")
         if getattr(recipe.model, "moe_router_load_balancing_type", "aux_loss") in ("sinkhorn",):
             problems.append("router_replay is not supported with sinkhorn routing (it bypasses the replay hook)")
+    if getattr(recipe, "freeze_moe_router", False) and not getattr(recipe.model, "num_moe_experts", None):
+        problems.append("freeze_moe_router needs an MoE model (model.num_moe_experts)")
     if problems:
         raise ValueError("Recipe is not supported by TrainingEngine:\n  - " + "\n  - ".join(problems))
+
+
+def _unquantized_config_key(quant_recipe: RecipeConfig) -> str:
+    """Name of the settings block of ``quant_recipe`` that quantizes nothing, in training and evaluation."""
+    keys = []
+    for key, config in quant_recipe.configs.items():
+        training = config.get("training_recipe", {})
+        phases = (training, config.get("evaluation_recipe", training))
+        if all(
+            phase.get("fp8_quantization_recipe") is None and phase.get("fp4_quantization_recipe") is None
+            for phase in phases
+        ):
+            keys.append(str(key))
+    if "bf16" in keys:
+        return "bf16"
+    if len(keys) != 1:
+        raise ValueError(
+            "first_last_layers_bf16 with a per-module quantization recipe needs one settings block that "
+            f"quantizes nothing (or one named 'bf16'); found {keys}."
+        )
+    return keys[0]
+
+
+def keep_boundary_layers_bf16(model: ModelConfig | ModelProviderMixin) -> None:
+    """Put a BF16 rule for every boundary layer in front of ``model.quant_recipe``'s rules, in place.
+
+    ``first_last_layers_bf16`` keeps the first ``num_layers_at_start_in_bf16`` and the last
+    ``num_layers_at_end_in_bf16`` layers out of quantization. A per-module rule such as "expert
+    projections use MXFP8" matches by module name and so matches those layers too. One rule
+    ``*.layers.<index>.*`` per boundary layer, selecting the recipe's unquantized settings block and
+    placed first (the first match wins), states the global setting in the per-module rules. Rules
+    that are already present are not added again. Does nothing without a per-module recipe or with
+    ``first_last_layers_bf16`` off.
+
+    Args:
+        model: Finalized model config; its ``quant_recipe`` is edited.
+
+    Raises:
+        ValueError: With pipeline parallelism (module names are stage-local there), or when the recipe
+            has no single unquantized settings block.
+    """
+    quant_recipe = getattr(model, "quant_recipe", None)
+    if quant_recipe is None or not getattr(model, "first_last_layers_bf16", False):
+        return
+    if (getattr(model, "pipeline_model_parallel_size", 1) or 1) > 1:
+        # TODO(pp): a stage names its layers from 0; the rules need each stage's layer offset.
+        raise ValueError(
+            "A per-module quantization recipe with first_last_layers_bf16 is not supported with pipeline parallelism."
+        )
+    num_layers = int(model.num_layers)
+    leading = int(model.num_layers_at_start_in_bf16)
+    trailing = int(model.num_layers_at_end_in_bf16)
+    layers = sorted({*range(leading), *range(num_layers - trailing, num_layers)})
+    key = _unquantized_config_key(quant_recipe)
+    present = {
+        matcher.pattern
+        for matcher in quant_recipe.matchers
+        if isinstance(matcher, GlobMatcher) and matcher.config_key == key
+    }
+    patterns = [f"*.layers.{layer}.*" for layer in layers]
+    rules = [GlobMatcher(pattern, key) for pattern in patterns if pattern not in present]
+    quant_recipe.matchers = rules + quant_recipe.matchers
 
 
 def finalize_recipe(recipe: TrainingRecipe) -> None:
@@ -278,10 +355,14 @@ def finalize_recipe(recipe: TrainingRecipe) -> None:
     if hasattr(recipe.optimizer, "finalize"):
         recipe.optimizer.finalize()
     validate_cuda_graph_configuration(model)
+    if recipe.te_precision_config_file is not None:
+        model.quant_recipe = load_quantization_recipe(recipe.te_precision_config_file)
     model.finalize()
     # finalize derives the GTP sizes from the weight-shard counts, which a recipe may set instead.
     if is_gtp_remat_active(model):
         raise ValueError(f"Recipe is not supported by TrainingEngine:\n  - {GTP_NOT_SUPPORTED}")
+    # After finalize: a hybrid model's num_layers is derived there.
+    keep_boundary_layers_bf16(model)
     if recipe.rng.te_rng_tracker or model.use_te_rng_tracker:
         model.use_te_rng_tracker = recipe.rng.te_rng_tracker = True
 
