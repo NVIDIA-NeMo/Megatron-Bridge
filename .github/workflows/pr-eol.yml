@@ -15,6 +15,8 @@
 name: PR end-of-life policy
 
 on:
+  issue_comment:
+    types: [created]
   pull_request_target:
     types: [opened, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
@@ -23,13 +25,17 @@ permissions: {}
 
 jobs:
   targets:
-    if: github.repository == 'NVIDIA-NeMo/Megatron-Bridge'
+    if: >-
+      github.repository == 'NVIDIA-NeMo/Megatron-Bridge' &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request && startsWith(github.event.comment.body, '/deprecation')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       pull-requests: read
     outputs:
       buckets: ${{ steps.targets.outputs.buckets }}
+      notice_pr: ${{ steps.targets.outputs.notice_pr }}
     steps:
       - name: Select pull requests
         id: targets
@@ -39,6 +45,24 @@ jobs:
             // Never check out or execute code from a pull request in this workflow.
             const buckets = numbers => [...new Set(numbers.map(number => number % 16))];
             const event = context.payload;
+            if (context.eventName === 'issue_comment') {
+              core.setOutput('buckets', '[]');
+              if (!event.issue?.pull_request || event.comment?.body?.trim() !== '/deprecation'
+                  || event.comment?.user?.type !== 'User') {
+                return;
+              }
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                ...context.repo,
+                username: event.comment.user.login,
+              });
+              if (!['write', 'maintain', 'admin'].includes(data.permission)) {
+                core.info('Only maintainers with write access can request a deprecation notice.');
+                return;
+              }
+              core.setOutput('notice_pr', String(event.issue.number));
+              core.setOutput('buckets', JSON.stringify(buckets([event.issue.number])));
+              return;
+            }
             if (context.eventName === 'pull_request_target') {
               if (['labeled', 'unlabeled'].includes(event.action) && event.label?.name !== '26.12') {
                 core.setOutput('buckets', '[]');
@@ -69,6 +93,8 @@ jobs:
     concurrency:
       group: mbridge-eol-bucket-${{ matrix.bucket }}
       cancel-in-progress: false
+      # Preserve individual /deprecation requests alongside automatic policy runs.
+      queue: max
     permissions:
       pull-requests: write
       issues: write
@@ -77,26 +103,20 @@ jobs:
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           PR_BUCKET: ${{ matrix.bucket }}
+          NOTICE_PR: ${{ needs.targets.outputs.notice_pr }}
         with:
           script: |
+            const noticeOnly = Boolean(process.env.NOTICE_PR);
             async function applyPolicy(number) {
               const { data: pr } = await github.rest.pulls.get({
                 ...context.repo,
                 pull_number: number,
               });
               // Use current state, not a queued event's draft flag or labels.
-              if (pr.state !== 'open' || pr.labels.some(label => label.name === '26.12')) {
+              if (pr.state !== 'open' || (!noticeOnly && pr.labels.some(label => label.name === '26.12'))) {
                 core.info(`Leaving PR #${number} unchanged: closed or approved for NeMo 26.12.`);
                 return;
               }
-              if (!pr.draft) {
-                await github.graphql(`mutation($id: ID!) {
-                  convertPullRequestToDraft(input: {pullRequestId: $id}) {
-                    pullRequest { isDraft }
-                  }
-                }`, { id: pr.node_id });
-              }
-
               const marker = '<!-- megatron-bridge-eol-policy -->';
               const comments = await github.paginate(github.rest.issues.listComments, {
                 ...context.repo,
@@ -104,26 +124,36 @@ jobs:
                 per_page: 100,
               });
               // A contributor cannot suppress the notice by copying its marker.
-              if (comments.some(comment => comment.user?.login === 'github-actions[bot]'
+              if (!comments.some(comment => comment.user?.login === 'github-actions[bot]'
                   && comment.user?.type === 'Bot' && comment.body?.includes(marker))) {
-                return;
+                await github.rest.issues.createComment({
+                  ...context.repo,
+                  issue_number: number,
+                  body: [
+                    marker,
+                    'Thank you for your contribution. Megatron Bridge is in maintenance mode ahead of its end of life and consolidation into Megatron-LM.',
+                    '',
+                    'Only critical bug fixes are accepted here. This repository will become a public archive on **December 21, 2026**.',
+                    '',
+                    'Please submit this change to [NVIDIA/Megatron-LM](https://github.com/NVIDIA/Megatron-LM) unless it is explicitly required in Megatron-Bridge for the **NeMo 26.12 release**. For a 26.12 exception, explain why the change must land here and ask a maintainer to apply the `26.12` label. Repository policy requires PRs without that exception to remain in draft.',
+                    '',
+                    'See the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) and [consolidation announcement](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) for details.',
+                  ].join('\n'),
+                });
               }
-              await github.rest.issues.createComment({
-                ...context.repo,
-                issue_number: number,
-                body: [
-                  marker,
-                  'Thank you for your contribution. Megatron Bridge is in maintenance mode ahead of its end of life and consolidation into Megatron-LM.',
-                  '',
-                  'Please submit this change to [NVIDIA/Megatron-LM](https://github.com/NVIDIA/Megatron-LM) unless it is explicitly required in Megatron-Bridge for the **NeMo 26.12 release**. For a 26.12 exception, explain why the change must land here and ask a maintainer to apply the `26.12` label. PRs without that exception are kept in draft.',
-                  '',
-                  'See the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) and [consolidation announcement](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) for details.',
-                ].join('\n'),
-              });
+              // A draft-conversion permission failure must not suppress the notice.
+              // The explicit command posts only the notice; it does not change PR state.
+              if (!noticeOnly && !pr.draft) {
+                await github.graphql(`mutation($id: ID!) {
+                  convertPullRequestToDraft(input: {pullRequestId: $id}) {
+                    pullRequest { isDraft }
+                  }
+                }`, { id: pr.node_id });
+              }
             }
-            // Pending concurrency jobs may be replaced. Reconcile the entire bucket
-            // so a later event also handles PRs from any replaced event or sweep.
-            const prs = await github.paginate(github.rest.pulls.list, {
+            // Automatic events reconcile their bucket. Explicit commands touch only
+            // the requested PR and share the lock to avoid duplicate bot notices.
+            const prs = noticeOnly ? [{ number: Number(process.env.NOTICE_PR) }] : await github.paginate(github.rest.pulls.list, {
               ...context.repo,
               state: 'open',
               per_page: 100,

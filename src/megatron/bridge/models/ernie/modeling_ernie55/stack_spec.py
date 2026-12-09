@@ -125,6 +125,10 @@ def _ernie55_hca_layer_spec(mcore_layer: ModuleSpec) -> ModuleSpec:
     latents, whatever ``qk_layernorm`` says). Every RMSNorm (input, q/kv latents, compressor) is built
     through :func:`~megatron.bridge.models.ernie.modeling_ernie55.norm.ernie55_rmsnorm`, which picks the
     reference arithmetic under ``ernie_reference_rmsnorm``.
+
+    The grouped output projection keeps Megatron-Core's 2-D parameter implementation. Its TE
+    ``BatchedLinear`` implementation owns a 3-D weight whose Muon path ignores split-QKV layouts;
+    ERNIE needs per-output-group updates and the legacy parameter name for HF conversion.
     """
     from megatron.core.extensions.transformer_engine import TELinear, TENorm
 
@@ -146,6 +150,10 @@ def _ernie55_hca_layer_spec(mcore_layer: ModuleSpec) -> ModuleSpec:
         },
         linear_output_gate=TELinear,
     )
+    if hasattr(attention.submodules, "linear_o_group_proj"):
+        # Keep the per-group Muon blocks and HF mapping contract, including when TE is installed.
+        # Older Megatron-Core versions have only the 2-D implementation and no spec slot.
+        attention.submodules.linear_o_group_proj = None
     # Megatron-Core's core builder accepts a partial (as well as a ModuleSpec).
     _use_ernie55_compressor_norm(core_submodules.compressor, TENorm)
     attention.submodules.core_attention = functools.partial(

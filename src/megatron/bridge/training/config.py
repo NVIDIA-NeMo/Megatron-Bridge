@@ -154,6 +154,9 @@ class OptimizerConfig(MCoreOptimizerConfig):
     synchronization, and the optimizer representation used by existing checkpoints.
     Shard-aligned buffers are opt-in and require compatible parameter routing.
     This setting has no effect unless ``use_layer_wise_distributed_optimizer`` is enabled.
+    On MCore versions with the string-valued ``layer_wise_param_layout``, this
+    Bridge option also sets that field during normalization (False -> ``compact``,
+    True -> ``padded``), keeping model buffers and optimizer state consistent.
     """
 
     def __post_init__(self) -> None:
