@@ -68,7 +68,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--address", default="127.0.0.1", help="Host of trainer rank 0")
     parser.add_argument("--port", type=int, required=True, help="Refit rendezvous; the command store uses port + 1")
     parser.add_argument("--rank", type=int, default=0, help="This rank among the rollout ranks")
-    parser.add_argument("--rollout-world", type=int, required=True, help="Rollout ranks, one TP-1 vLLM engine each")
+    parser.add_argument("--rollout-world", type=int, required=True, help="Rollout ranks")
+    parser.add_argument("--rollout-tp", type=int, default=1, help="Rollout tensor parallelism")
     parser.add_argument("--out", required=True, help="Directory for the reference export")
     parser.add_argument("--tp", type=int, default=1, help="Trainer tensor parallelism")
     parser.add_argument("--ep", type=int, default=1, help="Trainer expert parallelism")
@@ -214,9 +215,8 @@ def run_trainer(args: argparse.Namespace) -> None:
     failures = []
 
     start = time.perf_counter()
-    ticket = engine.prepare_rollout(
-        RolloutLayout(args.rollout_world), execution_batch_bytes=args.execution_batch_mb << 20
-    )
+    rollout_layout = RolloutLayout(args.rollout_world, tensor_parallel_size=args.rollout_tp)
+    ticket = engine.prepare_rollout(rollout_layout, execution_batch_bytes=args.execution_batch_mb << 20)
     if rank0:
         rollout.store.set("refit/ticket", ticket)
     plan = engine.connect_rollout()
@@ -291,13 +291,28 @@ def run_trainer(args: argparse.Namespace) -> None:
 # ---- rollout ----------------------------------------------------------------------------------------------
 
 
+def _model_runner(llm):
+    for path in (
+        "llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner",
+        "llm_engine.model_executor.driver_worker.worker.model_runner",
+    ):
+        obj = llm
+        for attr in path.split("."):
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                break
+        if obj is not None:
+            return obj
+    raise AttributeError("Could not locate vLLM's in-process model_runner")
+
+
 def _snapshot(runner) -> dict[str, torch.Tensor]:
     return {name: param.detach().cpu().clone() for name, param in runner.model.named_parameters()}
 
 
-def _load(runner, weights, loader: str) -> None:
+def _load(runner, weights, loader: str, *, sharded_names: frozenset[str] = frozenset()) -> None:
     if loader == "selective":
-        vllm_weights.load_weights(runner, weights)
+        vllm_weights.load_weights(runner, weights, sharded_names=sharded_names)
     elif loader == "load_weights":
         runner.model.load_weights(weights=weights)
     else:
@@ -326,25 +341,40 @@ def _check(runner, path: str, loader: str) -> dict:
 
 
 def run_rollout(args: argparse.Namespace) -> None:
-    """One TP-1 vLLM engine that runs the trainer's commands."""
+    """One rollout rank (standalone TP-1, or one worker of a TP>1 vLLM engine via torchrun)."""
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # keep the engine core, and its model, in this process
     from vllm import LLM
 
-    torch.cuda.set_device(0)
+    rollout_rank = args.rank
+    llm_kwargs = {}
+    if args.rollout_tp > 1:
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        rollout_rank = args.rank + int(os.environ.get("RANK", "0"))
+        torch.cuda.set_device(local_rank)
+        llm_kwargs["distributed_executor_backend"] = "external_launcher"
+    else:
+        torch.cuda.set_device(0)
+
+    tp_group_id = rollout_rank // args.rollout_tp
+    num_tp_groups = args.rollout_world // args.rollout_tp
     llm = LLM(
         model=args.hf_path,
+        tensor_parallel_size=args.rollout_tp,
         load_format="dummy",
         enforce_eager=True,
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_model_len=args.seq_length,
         enable_prefix_caching=False,
-        seed=args.rank,
+        seed=tp_group_id,
         dtype="bfloat16",
+        **llm_kwargs,
     )
-    runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
+    runner = _model_runner(llm)
     store = _open_store(args.address, args.port, 4 * 3600.0, is_master=False)
     ticket = store.get("refit/ticket")
-    receiver = RefitReceiver(ticket, args.rank, RolloutLayout(args.rollout_world))
+    layout = RolloutLayout(args.rollout_world, tensor_parallel_size=args.rollout_tp)
+    receiver = RefitReceiver(ticket, rollout_rank, layout)
+    sharded_names = frozenset(spec.resolved_name for spec in receiver.plan.specs if spec.dst_shard_dim is not None)
 
     step = 0
     while (command := _get(store, f"command/{step}")) is not None:
@@ -362,23 +392,25 @@ def run_rollout(args: argparse.Namespace) -> None:
                         return
                     yield item[0].resolved_name, item[1]
 
-            _load(runner, timed(), args.loader)
+            _load(runner, timed(), args.loader, sharded_names=sharded_names)
             loaded = time.perf_counter() - start
             receiver.synchronize()
             torch.cuda.synchronize()
             result = time.perf_counter() - start
             logger.info(
-                f"[refit] rollout rank {args.rank}: refit {step}: host in receive {in_receive[0] * 1e3:.1f} ms, "
+                f"[refit] rollout rank {rollout_rank}: refit {step}: host in receive {in_receive[0] * 1e3:.1f} ms, "
                 f"load returned at {loaded * 1e3:.1f} ms, landed at {result * 1e3:.1f} ms"
             )
         elif command["op"] == "generate":
-            result = _generate(llm, dict(command, prompts=command["prompts"][args.rank :: args.rollout_world]))
+            mine = command["prompts"][tp_group_id::num_tp_groups]
+            records = _generate(llm, dict(command, prompts=mine))
+            result = records if rollout_rank % args.rollout_tp == 0 else []
         else:
             result = _check(runner, command["path"], args.loader)
-        _post(store, f"result/{step}/{args.rank}", result)
-        logger.info(f"[refit] rollout rank {args.rank}: {command['op']} {step} done")
+        _post(store, f"result/{step}/{rollout_rank}", result)
+        logger.info(f"[refit] rollout rank {rollout_rank}: {command['op']} {step} done")
         step += 1
-    store.set(f"left/{args.rank}", b"")
+    store.set(f"left/{rollout_rank}", b"")
     receiver.close()
 
 

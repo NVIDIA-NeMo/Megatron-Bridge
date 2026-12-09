@@ -15,7 +15,8 @@ sharing one runtime.
   tokens (TP1 CP8 EP16, 16 GPUs minimum). Other models, other GPU families (GB200, H100), and smaller
   context buckets with less context parallelism (fewer GPUs) need entries and a gate run each.
 - **Megatron FSDP v2** (`TODO(mfsdp-v2)`, `recipes/base.py`): FSDP wrappers are rejected; the engine must
-  zero and scale gradients through the optimizer and run the cross-replica reduction on demand.
+  zero and scale gradients through the optimizer, run the cross-replica reduction on demand, and support
+  NCCL M2N refit (`prepare_rollout` / `connect_rollout` / `refit`) from FSDP-sharded parameters.
 - **GTP weight rematerialization** (`TODO(gtp)`, `recipes/base.py`): a recipe that shards weights
   beyond tensor parallelism (`tensor_parallel_num_weight_shards`,
   `expert_tensor_parallel_num_weight_shards`) is rejected. It has never been run through the engine:

@@ -21,6 +21,7 @@ from megatron.bridge.engine.refit import (
     _build_m2n_plan,
     _decode_ticket,
     _encode_ticket,
+    _pack_waves,
 )
 
 
@@ -115,5 +116,14 @@ def test_replicated_expert_targets_emit_one_spec_per_destination_block():
     # Rollout EP2 over 4 ranks: expert 3 lives on rollout ranks 5 and 7, one spec per contiguous block.
     plan = _plan(RolloutLayout(world_size=4, expert_parallel_size=2))
     assert [spec.effective_dst_mesh for spec in _specs(plan, "experts.3.down_proj.weight")] == [((5,),), ((7,),)]
+    # Duplicate source reads of replicated experts split into separate overlap-free m2n.group() waves.
+    waves = _pack_waves([(spec, None, None) for spec in plan.batches[0]])
+    assert len(waves) == 2
+    assert [
+        spec.effective_dst_mesh for spec, _, _ in waves[0] if spec.resolved_name == "experts.3.down_proj.weight"
+    ] == [((5,),)]
+    assert [
+        spec.effective_dst_mesh for spec, _, _ in waves[1] if spec.resolved_name == "experts.3.down_proj.weight"
+    ] == [((7,),)]
     (dense,) = _specs(plan, "mlp.gate_proj.weight")
     assert dense.src_ranks == (0, 1) and dense.effective_dst_mesh == ((4, 5, 6, 7),)

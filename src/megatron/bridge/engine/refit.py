@@ -290,6 +290,37 @@ class _CompiledSide:
     member: bool
 
 
+def _pack_waves(
+    compiled: list[tuple[RefitSpec, _CompiledSide, _CompiledSide]],
+) -> list[list[tuple[RefitSpec, _CompiledSide, _CompiledSide]]]:
+    """Partition a batch's compiled specs into overlap-free ``m2n.group()`` waves.
+
+    NCCL M2N rejects two entries in the same ``m2n.group()`` that read or write the same buffer
+    on any rank (for example, one trainer expert sent to two non-contiguous rollout ranks under
+    EP replication, which cannot be merged into a single contiguous ``ncclMesh_t``). Greedy wave
+    packing keeps disjoint entries in one group and schedules duplicate accesses in follow-up
+    groups within the same batch.
+    """
+    waves: list[list[tuple[RefitSpec, _CompiledSide, _CompiledSide]]] = []
+    wave_src: list[set[tuple[str, int]]] = []
+    wave_dst: list[set[tuple[str, int]]] = []
+    for item in compiled:
+        spec = item[0]
+        src_keys = {(spec.resolved_name, r) for r in spec.src_ranks}
+        dst_keys = {(spec.resolved_name, r) for r in spec.dst_ranks}
+        for idx, (used_src, used_dst) in enumerate(zip(wave_src, wave_dst)):
+            if used_src.isdisjoint(src_keys) and used_dst.isdisjoint(dst_keys):
+                waves[idx].append(item)
+                used_src.update(src_keys)
+                used_dst.update(dst_keys)
+                break
+        else:
+            waves.append([item])
+            wave_src.append(src_keys)
+            wave_dst.append(dst_keys)
+    return waves
+
+
 class _Channel:
     """Single-communicator NCCL M2N channel executing a batched ``RefitPlan`` on a side stream."""
 
@@ -303,6 +334,7 @@ class _Channel:
         self.aborted = False
         self.stream = torch.cuda.Stream()
         self.batches = [[self._compile(spec) for spec in batch] for batch in plan.batches]
+        self.waves = [_pack_waves(compiled) for compiled in self.batches]
 
     @classmethod
     def connect(cls, plan: RefitPlan, nccl_id: bytes, rank: int, *, is_source: bool) -> _Channel:
@@ -342,25 +374,28 @@ class _Channel:
         sources: Mapping[str, torch.Tensor],
         destinations: Mapping[str, torch.Tensor],
     ) -> None:
-        """Record one batch's specs as a single ``m2n.group()`` on ``self.stream``."""
+        """Record one batch's specs as overlap-free ``m2n.group()`` wave(s) on ``self.stream``."""
         from nccl import m2n
 
-        with m2n.group():
-            for spec, src, dst in self.batches[batch]:
-                descriptors = []
-                for side, buffers in ((src, sources), (dst, destinations)):
-                    buffer = buffers[spec.resolved_name] if side.member else None
-                    if buffer is not None:
-                        if buffer.dtype != spec.dtype or tuple(buffer.shape) != side.shape:
-                            raise ValueError(
-                                f"{spec.resolved_name}: buffer {tuple(buffer.shape)} {buffer.dtype}, "
-                                f"expected {side.shape} {spec.dtype}."
+        for wave in self.waves[batch]:
+            with m2n.group():
+                for spec, src, dst in wave:
+                    descriptors = []
+                    for side, buffers in ((src, sources), (dst, destinations)):
+                        buffer = buffers[spec.resolved_name] if side.member else None
+                        if buffer is not None:
+                            if buffer.dtype != spec.dtype or tuple(buffer.shape) != side.shape:
+                                raise ValueError(
+                                    f"{spec.resolved_name}: buffer {tuple(buffer.shape)} {buffer.dtype}, "
+                                    f"expected {side.shape} {spec.dtype}."
+                                )
+                            buffer = buffer.view(side.wire_shape)
+                        descriptors.append(
+                            m2n.DistTensor(
+                                buffer, side.wire_shape, spec.dtype, mesh=side.mesh, placements=side.placements
                             )
-                        buffer = buffer.view(side.wire_shape)
-                    descriptors.append(
-                        m2n.DistTensor(buffer, side.wire_shape, spec.dtype, mesh=side.mesh, placements=side.placements)
-                    )
-                self.handle.reshard(self.comm, *descriptors, stream=self.stream)
+                        )
+                    self.handle.reshard(self.comm, *descriptors, stream=self.stream)
 
     def fence(self, watchdog: _Watchdog | None) -> RefitHandle:
         handle = RefitHandle(self.stream.record_event(), watchdog)
