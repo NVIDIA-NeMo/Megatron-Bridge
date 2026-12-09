@@ -39,6 +39,7 @@ class CallArgs(TypedDict, total=False):
     body: str
     per_page: int
     state: str
+    username: str
 
 
 class Call(TypedDict, total=False):
@@ -75,13 +76,16 @@ const core = {
   setFailed: message => {result.error = message;},
 };
 process.env.PR_BUCKET = '10';
+process.env.NOTICE_PR = input.noticePr || '';
 const method = name => async args => {
   result.calls.push({name, args});
   if (input.fail === name) throw new Error(`API failure: ${name}`);
+  if (name === 'getPermission') return {data: {permission: input.permission || 'read'}};
   return name === 'get' ? {data: input.prs?.find(pr => pr.number === args.pull_number) || input.pr} : {};
 };
 const github = {
   rest: {
+    repos: {getCollaboratorPermissionLevel: method('getPermission')},
     pulls: {get: method('get'), list: method('list')},
     issues: {listComments: method('listComments'), createComment: method('createComment')},
   },
@@ -130,18 +134,18 @@ class EOLWorkflowTests(unittest.TestCase):
         """Apply policy to a fresh open PR unless a test overrides its live state."""
         return execute(self.script, dict({"pr": self.pr}, **overrides))
 
-    def test_ready_pr_is_drafted_then_notified(self) -> None:
+    def test_ready_pr_is_notified_then_drafted(self) -> None:
         result = self.apply()
         self.assertNotIn("error", result)
         self.assertEqual(
             [call["name"] for call in result["calls"]],
-            ["paginatePulls", "get", "graphql", "paginateComments", "createComment"],
+            ["paginatePulls", "get", "paginateComments", "createComment", "graphql"],
         )
-        mutation = result["calls"][2]
+        mutation = result["calls"][-1]
         self.assertIn("convertPullRequestToDraft", mutation["query"])
         self.assertEqual(mutation["variables"], {"id": "PR_42"})
         self.assertEqual(result["calls"][1]["args"]["pull_number"], 42)
-        body = result["calls"][-1]["args"]["body"]
+        body = result["calls"][-2]["args"]["body"]
         self.assertIn("\n\nPlease submit", body)
         self.assertNotIn("\\n", body)
         for expected in (
@@ -149,7 +153,8 @@ class EOLWorkflowTests(unittest.TestCase):
             "https://github.com/NVIDIA/Megatron-LM",
             "NeMo 26.12 release",
             "ask a maintainer to apply the `26.12` label",
-            "PRs without that exception are kept in draft",
+            "Repository policy requires PRs without that exception to remain in draft",
+            "December 21, 2026",
             "https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html",
             "https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888",
         ):
@@ -172,7 +177,7 @@ class EOLWorkflowTests(unittest.TestCase):
 
     def test_other_labels_do_not_exempt_pr(self) -> None:
         self.pr["labels"] = [{"name": "bug"}, {"name": "performance/release"}]
-        self.assertEqual(self.apply()["calls"][-1]["name"], "createComment")
+        self.assertEqual(self.apply()["calls"][-2]["name"], "createComment")
 
     def test_only_bot_owned_marker_deduplicates_notice(self) -> None:
         body = "<!-- megatron-bridge-eol-policy -->"
@@ -192,14 +197,14 @@ class EOLWorkflowTests(unittest.TestCase):
 
     def test_missing_comment_author_does_not_suppress_notice(self) -> None:
         result = self.apply(comments=[{"body": "<!-- megatron-bridge-eol-policy -->", "user": None}])
-        self.assertEqual(result["calls"][-1]["name"], "createComment")
+        self.assertEqual(result["calls"][-2]["name"], "createComment")
 
     def test_api_failure_propagates(self) -> None:
         for method in ("get", "graphql", "createComment"):
             with self.subTest(method=method):
                 result = self.apply(fail=method)
                 self.assertIn("EOL policy failed for PRs: 42", result["error"])
-                if method != "createComment":
+                if method == "get":
                     self.assertNotIn("createComment", [call["name"] for call in result["calls"]])
 
     def test_pr_event_targets_its_stable_bucket(self) -> None:
@@ -244,8 +249,59 @@ class EOLWorkflowTests(unittest.TestCase):
         self.assertNotIn("58", result["error"])
         gets = [call["args"]["pull_number"] for call in result["calls"] if call["name"] == "get"]
         self.assertEqual(gets, [42, 58])
-        self.assertEqual(result["calls"][-1]["name"], "createComment")
-        self.assertEqual(result["calls"][-1]["args"]["issue_number"], 58)
+        self.assertEqual(result["calls"][-2]["name"], "createComment")
+        self.assertEqual(result["calls"][-2]["args"]["issue_number"], 58)
+
+    def test_draft_permission_failure_still_posts_notice(self) -> None:
+        result = self.apply(fail="graphql")
+        self.assertIn("error", result)
+        self.assertEqual([call["name"] for call in result["calls"]][-2:], ["createComment", "graphql"])
+
+    def test_notice_command_checks_current_permission(self) -> None:
+        script = TARGETS["steps"][0]["with"]["script"]
+        payload = {
+            "issue": {"number": 42, "pull_request": {}},
+            "comment": {"body": "/deprecation", "user": {"login": "maintainer", "type": "User"}},
+        }
+        for permission in ("read", "triage", "none", "write", "maintain", "admin"):
+            with self.subTest(permission=permission):
+                result = execute(script, {"event": "issue_comment", "payload": payload, "permission": permission})
+                allowed = permission in {"write", "maintain", "admin"}
+                self.assertEqual(result["outputs"]["buckets"], "[10]" if allowed else "[]")
+                self.assertEqual(result["outputs"].get("notice_pr"), "42" if allowed else None)
+                self.assertEqual(result["calls"][0]["args"]["username"], "maintainer")
+        result = execute(script, {"event": "issue_comment", "payload": payload, "fail": "getPermission"})
+        self.assertIn("error", result)
+        self.assertEqual(result["outputs"]["buckets"], "[]")
+
+    def test_noncommands_issues_and_bot_comments_are_ignored(self) -> None:
+        script = TARGETS["steps"][0]["with"]["script"]
+        for issue, body, kind in (
+            ({"number": 42}, "/deprecation", "User"),
+            ({"number": 42, "pull_request": {}}, "please /deprecation", "User"),
+            ({"number": 42, "pull_request": {}}, "/deprecation extra", "User"),
+            ({"number": 42, "pull_request": {}}, "/deprecation\nmalicious code", "User"),
+            ({"number": 42, "pull_request": {}}, "/deprecation", "Bot"),
+        ):
+            payload = {"issue": issue, "comment": {"body": body, "user": {"login": "contributor", "type": kind}}}
+            result = execute(script, {"event": "issue_comment", "payload": payload, "permission": "admin"})
+            self.assertEqual(result["outputs"]["buckets"], "[]")
+            self.assertEqual(result["calls"], [])
+
+    def test_notice_only_touches_requested_pr_without_drafting(self) -> None:
+        self.pr["labels"] = [{"name": "26.12"}]
+        other_pr = dict(self.pr, number=58)
+        result = self.apply(noticePr="42", prs=[self.pr, other_pr])
+        self.assertNotIn("error", result)
+        self.assertEqual([call["name"] for call in result["calls"]], ["get", "paginateComments", "createComment"])
+        self.assertEqual(result["calls"][-1]["args"]["issue_number"], 42)
+        comments = [
+            {"body": "<!-- megatron-bridge-eol-policy -->", "user": {"login": "github-actions[bot]", "type": "Bot"}}
+        ]
+        result = self.apply(noticePr="42", comments=comments)
+        self.assertEqual([call["name"] for call in result["calls"]], ["get", "paginateComments"])
+        self.pr["state"] = "closed"
+        self.assertEqual([call["name"] for call in self.apply(noticePr="42")["calls"]], ["get"])
 
     def test_workflow_security_and_event_contract(self) -> None:
         # PyYAML's YAML 1.1 loader treats the unquoted `on` key as True.
@@ -255,14 +311,15 @@ class EOLWorkflowTests(unittest.TestCase):
         )
         self.assertIn("workflow_dispatch", events)
         self.assertEqual(WORKFLOW["permissions"], {})
-        self.assertEqual(TARGETS["if"], "github.repository == 'NVIDIA-NeMo/Megatron-Bridge'")
+        self.assertIn("github.repository == 'NVIDIA-NeMo/Megatron-Bridge'", TARGETS["if"])
+        self.assertEqual(events["issue_comment"]["types"], ["created"])
         self.assertEqual(TARGETS["permissions"], {"pull-requests": "read"})
         self.assertEqual(POLICY["permissions"], {"pull-requests": "write", "issues": "write"})
         self.assertEqual(POLICY["needs"], "targets")
         self.assertEqual(POLICY["if"], "needs.targets.outputs.buckets != '[]'")
         self.assertEqual(
             POLICY["concurrency"],
-            {"group": "mbridge-eol-bucket-${{ matrix.bucket }}", "cancel-in-progress": False},
+            {"group": "mbridge-eol-bucket-${{ matrix.bucket }}", "cancel-in-progress": False, "queue": "max"},
         )
         for job in WORKFLOW["jobs"].values():
             for step in job["steps"]:
