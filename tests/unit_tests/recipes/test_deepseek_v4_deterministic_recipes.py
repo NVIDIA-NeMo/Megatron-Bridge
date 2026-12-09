@@ -15,10 +15,14 @@
 """Contract tests for the deterministic DeepSeek-V4-Flash GB200 recipes."""
 
 import dataclasses
+import importlib.util
+import sys
+from pathlib import Path
 
 import pytest
 
 import megatron.bridge.recipes as recipes
+from megatron.bridge.models.deepseek.deepseek_v4_data import FixedTHDMockDatasetConfig
 from megatron.bridge.recipes.deepseek.gb200 import deepseek_v4 as gb200_deepseek_v4
 from megatron.bridge.recipes.utils.environment_utils import COMMON_RECIPE_ENV_VARS, DETERMINISM_ENV_VARS
 from tests.unit_tests.recipes.recipe_test_utils import DeepSeekV4BuilderOnlyBridge, patch_recipe_module_global
@@ -26,18 +30,54 @@ from tests.unit_tests.recipes.recipe_test_utils import DeepSeekV4BuilderOnlyBrid
 
 pytestmark = pytest.mark.unit
 
-# (base recipe, deterministic recipe)
+_BF16_DET = "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config"
+
+# (base recipe, deterministic recipe, fused mHC with the Triton backend)
 _RECIPE_PAIRS = [
+    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config", _BF16_DET, False),
     (
-        "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config",
-        "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config",
+        "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config",
+        "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_deterministic_config",
+        False,
+    ),
+    (
+        "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config",
+        "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config",
+        False,
     ),
     (
         "deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config",
         "deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_deterministic_config",
+        True,
     ),
 ]
-_DETERMINISTIC_RECIPES = [det for _, det in _RECIPE_PAIRS]
+
+# Variants of the BF16 PP=8 deterministic recipe: (recipe, model fields that differ from it).
+_TOPOLOGY_VARIANTS = [
+    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_ep4_deterministic_config", {"expert_model_parallel_size": 4}),
+    (
+        "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_vpp_deterministic_config",
+        {
+            "pipeline_model_parallel_size": 4,
+            "virtual_pipeline_model_parallel_size": 4,
+            "expert_model_parallel_size": 16,
+        },
+    ),
+    (
+        "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config",
+        {
+            "pipeline_model_parallel_size": 4,
+            "context_parallel_size": 2,
+            "attention_cp_layout": "contiguous",
+            "linear_cp_layout": "contiguous",
+        },
+    ),
+]
+
+# Fields that follow from the pipeline topology rather than being set by the variant itself.
+_TOPOLOGY_DERIVED_FIELDS = {"hybrid_layer_pattern", "pipeline_model_parallel_layout"}
+
+_DETERMINISTIC_RECIPES = [det for _, det, _ in _RECIPE_PAIRS] + [name for name, _ in _TOPOLOGY_VARIANTS]
 
 # The only model fields the deterministic recipes may change relative to their base recipe.
 _DETERMINISM_MODEL_FIELDS = {
@@ -75,9 +115,19 @@ def _changed_model_fields(base, other) -> set[str]:
     return outer | nested
 
 
-@pytest.mark.parametrize(("base_name", "det_name"), _RECIPE_PAIRS)
+def _assert_mhc(cfg, fused: bool) -> None:
+    assert cfg.model.use_fused_mhc is fused
+    if fused:
+        assert cfg.model.mhc_norm_eps_inside_sqrt is False
+        assert cfg.model.mhc_fused_backend == "triton"
+    else:
+        assert cfg.model.mhc_norm_eps_inside_sqrt is True
+        assert cfg.model.mhc_fused_backend == "auto"
+
+
+@pytest.mark.parametrize(("base_name", "det_name", "fused_mhc"), _RECIPE_PAIRS)
 def test_deterministic_recipe_is_base_plus_determinism_overrides(
-    base_name: str, det_name: str, monkeypatch: pytest.MonkeyPatch
+    base_name: str, det_name: str, fused_mhc: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     base = _build(base_name, monkeypatch)
     cfg = _build(det_name, monkeypatch)
@@ -86,9 +136,7 @@ def test_deterministic_recipe_is_base_plus_determinism_overrides(
     assert cfg.model.cross_entropy_loss_fusion is False
     assert cfg.model.moe_router_aux_loss_fusion is False
     assert cfg.comm_overlap.tp_comm_overlap is False
-    assert cfg.model.use_fused_mhc is True
-    assert cfg.model.mhc_norm_eps_inside_sqrt is False
-    assert cfg.model.mhc_fused_backend == "triton"
+    _assert_mhc(cfg, fused_mhc)
 
     # Determinism-relevant base settings the recipes keep on purpose.
     for field in (
@@ -102,20 +150,24 @@ def test_deterministic_recipe_is_base_plus_determinism_overrides(
         "dsa_indexer_use_sparse_loss",
         "cuda_graph_impl",
         "context_parallel_size",
+        "pipeline_model_parallel_size",
+        "virtual_pipeline_model_parallel_size",
+        "expert_model_parallel_size",
     ):
         assert getattr(cfg.model, field) == getattr(base.model, field), field
     assert cfg.model.context_parallel_size == 1
     assert cfg.model.dsa_kernel_backend == "cudnn"
-    assert cfg.model.dsa_indexer_use_sparse_loss is True
 
     # Every other model field is the base recipe's. Fields that differ between two builds of the base
     # (objects without value equality) are left out.
     unstable = _changed_model_fields(base, _build(base_name, monkeypatch))
     changed = _changed_model_fields(base, cfg) - unstable
-    assert {"deterministic_mode", "cross_entropy_loss_fusion", "mhc_fused_backend"} <= changed
+    assert {"deterministic_mode", "cross_entropy_loss_fusion"} <= changed
     assert changed <= _DETERMINISM_MODEL_FIELDS
     assert cfg.train.global_batch_size == base.train.global_batch_size
     assert cfg.train.micro_batch_size == base.train.micro_batch_size
+    assert type(cfg.dataset) is type(base.dataset)
+    assert cfg.mixed_precision == base.mixed_precision
 
     # The base recipe's environment, with the determinism values taking precedence.
     base_env = {k: v for k, v in base.env_vars.items() if k != "NVTE_ALLOW_NONDETERMINISTIC_ALGO"}
@@ -124,21 +176,61 @@ def test_deterministic_recipe_is_base_plus_determinism_overrides(
     assert cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == "0"
 
 
+@pytest.mark.parametrize(("base_name", "det_name", "fused_mhc"), _RECIPE_PAIRS)
+def test_deterministic_recipe_param_gather_overlap(
+    base_name: str, det_name: str, fused_mhc: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _build(det_name, monkeypatch)
+    # Before MCore #7337 mHC reads its projection weight without waiting for an overlapped parameter
+    # all-gather. Only the MXFP8 library recipe, which requires a newer MCore, keeps the overlap.
+    overlap = det_name == "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config"
+    assert cfg.ddp.overlap_param_gather is overlap
+    assert cfg.optimizer.overlap_param_gather is overlap
+    assert cfg.comm_overlap.overlap_param_gather in (overlap, None)
+
+
+@pytest.mark.parametrize(("det_name", "expected"), _TOPOLOGY_VARIANTS)
+def test_deterministic_topology_variant_only_changes_topology(
+    det_name: str, expected: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref = _build(_BF16_DET, monkeypatch)
+    cfg = _build(det_name, monkeypatch)
+
+    for field, value in expected.items():
+        assert getattr(cfg.model, field) == value, field
+    unstable = _changed_model_fields(ref, _build(_BF16_DET, monkeypatch))
+    changed = _changed_model_fields(ref, cfg) - unstable
+    assert changed <= set(expected) | _TOPOLOGY_DERIVED_FIELDS
+    assert cfg.env_vars == ref.env_vars
+    assert cfg.ddp.overlap_param_gather is False
+    _assert_mhc(cfg, fused=False)
+
+    if cfg.model.context_parallel_size > 1:
+        assert isinstance(cfg.dataset, FixedTHDMockDatasetConfig)
+        assert cfg.dataset.seq_length == cfg.model.seq_length
+        assert cfg.dataset.vocab_size == cfg.model.vocab_size
+    else:
+        assert type(cfg.dataset) is type(ref.dataset)
+
+
 @pytest.mark.parametrize("det_name", _DETERMINISTIC_RECIPES)
 @pytest.mark.parametrize("fused_mhc_supported", [True, False])
-def test_deterministic_recipe_pins_fused_mhc_regardless_of_build_host(
+def test_deterministic_recipe_pins_mhc_regardless_of_build_host(
     det_name: str, fused_mhc_supported: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _build(det_name, monkeypatch, fused_mhc_supported=fused_mhc_supported)
+    ref = _build(det_name, monkeypatch, fused_mhc_supported=not fused_mhc_supported)
 
-    assert cfg.model.use_fused_mhc is True
-    assert cfg.model.mhc_norm_eps_inside_sqrt is False
-    assert cfg.model.mhc_fused_backend == "triton"
+    assert cfg.model.use_fused_mhc is ref.model.use_fused_mhc
+    assert cfg.model.mhc_norm_eps_inside_sqrt is ref.model.mhc_norm_eps_inside_sqrt
+    assert cfg.model.mhc_fused_backend == ref.model.mhc_fused_backend
     cfg.model.validate()
     # Fused mHC rejects mhc_norm_eps_inside_sqrt, and an explicit backend requires fused mHC; only
     # finalize() checks both. The cuDNN DSA kernels need a Blackwell device at finalize(); the mHC
-    # checks do not.
+    # checks do not. The MXFP8 recipes pad router outputs for FP8, which needs the FP8 setting that the
+    # mixed-precision config copies onto the model only at launch.
     cfg.model.dsa_kernel_backend = "none"
+    cfg.model.moe_router_padding_for_fp8 = False
     cfg.model.finalize()
 
 
@@ -147,3 +239,17 @@ def test_deterministic_recipe_is_exported(det_name: str) -> None:
     recipe = getattr(gb200_deepseek_v4, det_name)
     assert getattr(recipes, det_name) is recipe
     assert getattr(recipes.deepseek, det_name) is recipe
+
+
+def test_packed_cp_recipe_uses_dsv4_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = Path(__file__).resolve().parents[3] / "scripts" / "training" / "recipe_metadata.py"
+    spec = importlib.util.spec_from_file_location("dsv4_det_recipe_metadata", path)
+    metadata = importlib.util.module_from_spec(spec)
+    # The module's dataclasses resolve their string annotations through sys.modules[cls.__module__].
+    monkeypatch.setitem(sys.modules, spec.name, metadata)
+    spec.loader.exec_module(metadata)
+
+    assert (
+        metadata.RECIPE_FORWARD_STEPS["deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config"]
+        == "dsv4_step"
+    )

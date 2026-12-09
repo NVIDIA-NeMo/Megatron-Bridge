@@ -20,6 +20,7 @@ from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
     deepseek_v4_supports_blackwell_fused_kernels,
     set_deepseek_v4_pipeline_model_parallel_layout,
 )
+from megatron.bridge.models.deepseek.deepseek_v4_data import FixedTHDMockDatasetConfig
 from megatron.bridge.recipes.common import _pretrain_common
 from megatron.bridge.recipes.deepseek.h100.deepseek_v4 import (
     DEEPSEEK_V4_FLASH_HF_PATH,
@@ -143,20 +144,40 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config() -> ConfigContainer:
     return cfg
 
 
-def _apply_deepseek_v4_determinism_overrides(cfg: ConfigContainer) -> None:
-    """Apply the shared determinism overrides and select the Triton backend for fused mHC.
+def _apply_deepseek_v4_determinism_overrides(cfg: ConfigContainer, *, fused_mhc: bool) -> None:
+    """Apply the shared determinism overrides and pin the mHC implementation.
 
-    Deterministic DeepSeek-V4 training needs an SM10x GPU (see the recipe docstrings), so fused mHC
-    is turned on here instead of being derived from the GPU of the host that builds the config.
-    The default ``auto`` backend picks cuTile kernels where cuTile is installed, and Megatron-Core
-    does not pin cuTile's autotuned tile choice in deterministic mode. It pins Triton's. The mHC
-    operations that have no Triton kernel (the h_aggregate backward and the fused projection,
-    RMS norm and compute_h) run their native torch implementation instead of cuTile.
+    The mHC implementation is pinned here instead of being derived from the GPU of the host that
+    builds the config. The fused ``auto`` backend picks cuTile kernels where cuTile is installed,
+    and Megatron-Core does not pin cuTile's autotuned tile choice in deterministic mode. It pins
+    Triton's, so fused mHC uses the Triton backend.
+
+    Args:
+        cfg: Recipe config to modify in place.
+        fused_mhc: If True, use fused mHC with the Triton backend. The mHC operations that have no
+            Triton kernel (the h_aggregate backward and the fused projection, RMS norm and
+            compute_h) then run their native torch implementation. That projection keeps an FP32
+            copy of the residual stream for backward, about 3 GiB per microbatch for each pipeline
+            stage of the full model. If False, use unfused mHC, which recomputes that projection
+            in backward instead. Unfused mHC puts the norm epsilon inside the square root, as the
+            Hugging Face checkpoint does.
+
+    The parameter all-gather of the distributed optimizer also runs synchronously. Until MCore
+    #7337, mHC reads its projection weight without waiting for an overlapped parameter
+    all-gather, so a rank could compute with the previous step's weight.
     """
     apply_determinism_overrides(cfg)
-    cfg.model.use_fused_mhc = True
-    cfg.model.mhc_norm_eps_inside_sqrt = False  # fused mHC only supports eps outside the sqrt
-    cfg.model.mhc_fused_backend = "triton"
+    cfg.ddp.overlap_param_gather = False
+    cfg.optimizer.overlap_param_gather = False
+    if cfg.comm_overlap is not None:
+        cfg.comm_overlap.overlap_param_gather = False
+    cfg.model.use_fused_mhc = fused_mhc
+    if fused_mhc:
+        cfg.model.mhc_norm_eps_inside_sqrt = False  # fused mHC only supports eps outside the sqrt
+        cfg.model.mhc_fused_backend = "triton"
+    else:
+        cfg.model.mhc_norm_eps_inside_sqrt = True
+        cfg.model.mhc_fused_backend = "auto"  # an explicit backend requires fused mHC
 
 
 def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> ConfigContainer:
@@ -164,8 +185,9 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> Config
 
     Wraps :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config` and applies
     :func:`~megatron.bridge.recipes.utils.determinism_utils.apply_determinism_overrides`, then turns
-    on fused mHC with its Triton backend. All other settings stay the base recipe's. The base recipe
-    turns fused mHC on only when the host that builds the config has an SM10x GPU.
+    fused mHC off. All other settings stay the base recipe's. Fused mHC with the Triton backend
+    keeps an FP32 copy of the residual stream for each in-flight microbatch, and with PP=8 that ran
+    pipeline stage 0 out of memory on GB200. Unfused mHC recomputes it in backward.
 
     Requirements:
 
@@ -174,11 +196,11 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> Config
     - Transformer Engine >= 2.20. Earlier versions have a write race in the fused MoE permute
       backward (router-probability gradient), and this recipe keeps permute fusion on.
 
-    Packed (THD) sequences and context parallelism do not support deterministic mode at the
-    current Megatron-Core pin, so this recipe keeps the base recipe's unpacked, CP=1 layout.
+    For packed (THD) sequences with context parallelism, use
+    :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config`.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config()
-    _apply_deepseek_v4_determinism_overrides(cfg)
+    _apply_deepseek_v4_determinism_overrides(cfg, fused_mhc=False)
 
     # Keep the exact process environment visible on the recipe.
     cfg.env_vars = {
@@ -186,6 +208,62 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> Config
         **DETERMINISM_ENV_VARS,
         "NVTE_CPU_OFFLOAD_V1": 1,
     }
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_ep4_deterministic_config() -> ConfigContainer:
+    """Return the deterministic DeepSeek-V4-Flash BF16 64-GPU config with a smaller EP group (PP=8, EP=4).
+
+    Same as :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`, except that
+    each expert-parallel group spans one node (EP=4) and the experts are data-parallel over two
+    groups. The requirements are the same.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
+    cfg.model.expert_model_parallel_size = 4
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_vpp_deterministic_config() -> ConfigContainer:
+    """Return the deterministic DeepSeek-V4-Flash BF16 64-GPU config with an interleaved pipeline.
+
+    Same as :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`, except that
+    it uses PP=4 with four virtual stages per rank (VPP=4) and EP=16. Each EP group spans four
+    nodes, so they must share one NVLink domain for HybridEP. The requirements are the same.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
+    cfg.model.pipeline_model_parallel_size = 4
+    cfg.model.virtual_pipeline_model_parallel_size = 4
+    cfg.model.expert_model_parallel_size = 16
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config() -> ConfigContainer:
+    """Return the deterministic DeepSeek-V4-Flash BF16 64-GPU config with packed sequences and CP=2.
+
+    Same as :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`, except that
+    it uses PP=4, EP=8 and context parallelism CP=2 on packed (THD) sequences. The data is
+    :class:`~megatron.bridge.models.deepseek.deepseek_v4_data.FixedTHDMockDatasetConfig`: one
+    synthetic document and one pad token in each pack. Run it with the ``dsv4_step`` forward step.
+
+    Requirements, in addition to those of the PP=8 recipe:
+
+    - Megatron-Core a8eb64673c (PR #8194) or later. Older commits reject deterministic mode with
+      packed sequences or context parallelism.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
+    cfg.model.pipeline_model_parallel_size = 4
+    cfg.model.context_parallel_size = 2
+    # dsv4_step supplies contiguous tokens at the HybridModel boundary and at each attention layer.
+    cfg.model.attention_cp_layout = "contiguous"
+    cfg.model.linear_cp_layout = "contiguous"
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
+    cfg.dataset = FixedTHDMockDatasetConfig(
+        seq_length=cfg.model.seq_length,
+        vocab_size=cfg.model.vocab_size,
+        seed=1234,
+        metadata_capacity=8,
+    )
     return cfg
 
 
@@ -302,6 +380,26 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config() -> ConfigContainer:
     return cfg
 
 
+def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_deterministic_config() -> ConfigContainer:
+    """Return a deterministic DeepSeek-V4-Flash MXFP8 pretrain config for 64 GB200 GPUs (PP=8, EP=8).
+
+    Wraps :func:`deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config` and applies the same
+    determinism overrides and unfused mHC as
+    :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`. All other settings
+    stay the base recipe's. The requirements are the same.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config()
+    _apply_deepseek_v4_determinism_overrides(cfg, fused_mhc=False)
+
+    # Keep the exact process environment visible on the recipe.
+    cfg.env_vars = {
+        **COMMON_RECIPE_ENV_VARS,
+        **DETERMINISM_ENV_VARS,
+        "NVTE_CPU_OFFLOAD_V1": 1,
+    }
+    return cfg
+
+
 def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> ConfigContainer:
     """Return the scalable real-training DeepSeek V4 Flash GB200 config.
 
@@ -357,6 +455,37 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> ConfigConta
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 0,
         "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
     }
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config() -> ConfigContainer:
+    """Return the deterministic MXFP8 library DeepSeek-V4-Flash config for 64 GB200 GPUs.
+
+    Wraps :func:`deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config` (PP=4, VPP=4, EP=16,
+    FP8 parameter all-gather staged in gradient buffers) and applies the same determinism
+    overrides and unfused mHC as
+    :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`. All other settings
+    stay the base recipe's.
+
+    Requirements, in addition to those of the BF16 recipe:
+
+    - Megatron-Core d6911a4801 (PR #7769) or later. Earlier commits accumulate the router
+      probability gradient of the Transformer Engine operation-fuser grouped MLP with atomic
+      adds, which is not deterministic, and nothing reports it. The PR also applies the
+      probabilities after FC2, so the numerics differ from the non-deterministic recipe.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config()
+    _apply_deepseek_v4_determinism_overrides(cfg, fused_mhc=False)
+    # The FP8 parameter all-gather is staged in gradient buffers, which keeps it overlapped. The
+    # required Megatron-Core includes #7337, so mHC waits for it.
+    cfg.ddp.overlap_param_gather = True
+    cfg.optimizer.overlap_param_gather = True
+    if cfg.comm_overlap is not None:
+        cfg.comm_overlap.overlap_param_gather = True
+
+    # Keep the base recipe's environment. DETERMINISM_ENV_VARS replaces its
+    # NVTE_ALLOW_NONDETERMINISTIC_ALGO with the string "0".
+    cfg.env_vars = {**cfg.env_vars, **DETERMINISM_ENV_VARS}
     return cfg
 
 
@@ -578,11 +707,10 @@ def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_deterministic_config() -> C
     - Transformer Engine >= 2.20. Earlier versions have a write race in the fused MoE permute
       backward (router-probability gradient), and this recipe keeps permute fusion on.
 
-    Packed (THD) sequences and context parallelism do not support deterministic mode at the
-    current Megatron-Core pin, so this recipe keeps the base recipe's unpacked, CP=1 layout.
+    The proxy keeps the base recipe's unpacked, CP=1 layout.
     """
     cfg = deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config()
-    _apply_deepseek_v4_determinism_overrides(cfg)
+    _apply_deepseek_v4_determinism_overrides(cfg, fused_mhc=True)
 
     # Keep the exact process environment visible on the recipe. NVTE_ALLOW_NONDETERMINISTIC_ALGO
     # comes from DETERMINISM_ENV_VARS.
