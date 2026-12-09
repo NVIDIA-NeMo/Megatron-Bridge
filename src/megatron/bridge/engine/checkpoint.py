@@ -65,8 +65,10 @@ from megatron.bridge.training.utils.checkpoint_utils import (
     get_checkpoint_name,
     get_checkpoint_run_config_filename,
     is_checkpoint_iteration_directory,
+    is_hf_checkpoint_dir,
     read_train_state,
 )
+from megatron.bridge.utils.common_utils import warn_rank_0
 
 
 _RUN_CONFIG_MODEL_KEYS = (
@@ -177,16 +179,24 @@ def _check_lora_settings(path: str, peft: PEFT | None) -> None:
         )
 
 
-def _engine_checkpoint_config(pretrained_checkpoint: str | None) -> CheckpointConfig:
+def _engine_checkpoint_config(
+    pretrained_checkpoint: str | None, *, load_main_params_from_ckpt: bool = False
+) -> CheckpointConfig:
     return CheckpointConfig(
         save=None,
         load=None,
         pretrained_checkpoint=pretrained_checkpoint,
         load_optim=False,
         load_rng=False,
+        load_main_params_from_ckpt=load_main_params_from_ckpt,
         ckpt_format="torch_dist",
         fully_parallel_save=True,
     )
+
+
+def _stores_quantized_weights(recipe: TrainingRecipe) -> bool:
+    """Whether the model's weights are stored quantized (FP8 or FP4), with FP32 masters in the optimizer."""
+    return bool(getattr(recipe.ddp, "fp8_param_gather", False) or getattr(recipe.ddp, "fp4_param_gather", False))
 
 
 def _checkpoint_state(
@@ -218,8 +228,25 @@ def load_pretrained_weights(
     given the optimizer. Without it the masters keep their initialization values and the first
     ``optim_step`` would overwrite the model from them. Loading into a bare model before the optimizer
     exists (``optimizer=None``) is fine too: the masters are then built from the loaded weights.
+
+    When the weights are stored quantized (FP8 or FP4 parameters), a checkpoint value is rounded on its
+    way into the model, so a master built from the model would start from the rounded value. For a
+    Megatron checkpoint the masters are therefore filled from the checkpoint's own tensors
+    (``load_main_params_from_ckpt``); the engine derives the model's weights from them once the build is
+    complete. An HF checkpoint, and a load into a bare model, still start the masters from the rounded
+    weights.
     """
-    checkpoint_config = _engine_checkpoint_config(checkpoint_path)
+    masters_from_checkpoint = False
+    if _stores_quantized_weights(recipe):
+        masters_from_checkpoint = optimizer is not None and not is_hf_checkpoint_dir(checkpoint_path)
+        if not masters_from_checkpoint:
+            # TODO(hf-main-params): pass the HF importer's unquantized tensors to the optimizer's master weights
+            warn_rank_0(
+                f"Weights are stored quantized and {checkpoint_path} is loaded "
+                f"{'into a model without an optimizer' if optimizer is None else 'from an HF directory'}: the "
+                "optimizer's FP32 master weights start from the quantized values, not from the checkpoint's."
+            )
+    checkpoint_config = _engine_checkpoint_config(checkpoint_path, load_main_params_from_ckpt=masters_from_checkpoint)
     checkpoint_config.finalize()
     manager = create_checkpoint_manager(checkpoint_config)
     manager.load(

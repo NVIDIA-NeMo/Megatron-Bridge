@@ -16,13 +16,14 @@ def _clean_registry():
 
 
 def _microbatch(routed: torch.Tensor | None) -> PreparedMicrobatch:
-    ids = torch.zeros(1, 4, dtype=torch.int64)
+    shape = (1, 4) if routed is None else tuple(routed.shape[:2])
+    ids = torch.zeros(shape, dtype=torch.int64)
     return PreparedMicrobatch(
         input_ids=ids,
         target_ids=ids,
         position_ids=ids,
-        loss_mask=torch.ones(1, 4),
-        padding_mask=torch.zeros(1, 4, dtype=torch.bool),
+        loss_mask=torch.ones(shape),
+        padding_mask=torch.zeros(shape, dtype=torch.bool),
         packed_seq_params=None,
         routed_experts=routed,
     )
@@ -52,7 +53,9 @@ def test_arm_forward_sets_targets_per_layer_and_fills_padding():
     routed = torch.full((1, 4, 2, 3), -1, dtype=torch.int64)
     routed[0, :2, 0] = torch.tensor([[5, 6, 7], [8, 9, 10]])
     routed[0, :2, 1] = torch.tensor([[1, 2, 3], [4, 5, 6]])
-    state.arm_forward(_microbatch(routed), None)
+    microbatch = _microbatch(routed)
+    microbatch.padding_mask[0, 2:] = True
+    state.arm_forward(microbatch, None)
     layer0, layer1 = state.routers
     assert layer0.router_replay_action is RouterReplayAction.REPLAY_FORWARD
     assert layer0.target_topk_idx.tolist() == [[5, 6, 7], [8, 9, 10], [0, 1, 2], [0, 1, 2]]
@@ -159,3 +162,15 @@ def test_arm_forward_orders_bshd_tokens_sequence_major():
     state.arm_forward(_microbatch(routed), None)
     # Megatron routers flatten [s, b]: token order s0b0, s0b1, s1b0, ...
     assert state.routers[0].target_topk_idx[:, 0].tolist() == [0, 3, 1, 4, 2, 5]
+
+
+def test_arm_forward_keeps_the_missing_routing_of_real_tokens():
+    state = _build(1)
+    routed = torch.full((1, 4, 1, 3), -1, dtype=torch.int64)
+    routed[0, 0, 0] = torch.tensor([5, 6, 7])
+    microbatch = _microbatch(routed)
+    microbatch.padding_mask[0, 3] = True
+    state.arm_forward(microbatch, None)
+    # Tokens 1 and 2 are real and have no routing: their -1 rows go to MCore's RouterReplay unchanged.
+    # The padded token 3 still gets the placeholder routing.
+    assert state.routers[0].target_topk_idx.tolist() == [[5, 6, 7], [-1, -1, -1], [-1, -1, -1], [0, 1, 2]]

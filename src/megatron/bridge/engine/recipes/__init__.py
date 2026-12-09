@@ -20,6 +20,7 @@ from megatron.bridge.engine.recipes.base import (
     finalize_recipe,
     min_gpus,
 )
+from megatron.bridge.engine.recipes.nemotronh import nemotron_3_5_lightning_text_rl_16gpu_mxfp8
 from megatron.bridge.engine.recipes.qwen35 import (
     qwen35_text_35b_a3b_rl_16gpu_gb200_bf16,
     qwen35_vl_35b_a3b_rl_16gpu_gb200_bf16,
@@ -45,6 +46,7 @@ __all__ = [
     "detect_hardware",
     "finalize_recipe",
     "min_gpus",
+    "nemotron_3_5_lightning_text_rl_16gpu_mxfp8",
     "qwen35_text_35b_a3b_rl_16gpu_gb200_bf16",
     "qwen35_vl_35b_a3b_rl_16gpu_gb200_bf16",
     "resolve_recipe",

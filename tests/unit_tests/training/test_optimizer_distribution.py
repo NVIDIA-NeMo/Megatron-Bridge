@@ -176,7 +176,11 @@ def test_model_setup_forwards_layerwise_layout(builder, name, layerwise, param_l
             _build_distributed_model(cfg, Mock())
             kwargs = model.provide_distributed_model.call_args.kwargs
     assert kwargs["use_layer_wise_distributed_optimizer"] is (name not in ("adam", "sgd"))
-    assert kwargs["use_layer_wise_param_layout"] is (True if param_layout is None else param_layout)
+    shard_aligned = True if param_layout is None else param_layout
+    if builder:
+        assert kwargs["layer_wise_param_layout"] == ("padded" if shard_aligned else "compact")
+    else:
+        assert kwargs["use_layer_wise_param_layout"] is shard_aligned
 
 
 @pytest.mark.parametrize("name,layerwise", [("adam", False), ("muon", True)])

@@ -66,7 +66,8 @@ class Datum:
             backend (truncated importance sampling). Optional, all-or-none.
         routed_experts: strict when present. ``[T, num_moe_layers, topk]`` integer expert ids the
             generation backend routed each input position to, MoE layers in model order (rollout routing
-            replay); any integer dtype, every entry a valid id (no sentinel: a Datum has no padding).
+            replay); any integer dtype. ``-1`` marks a token without a recorded routing; the engine passes
+            it on unchanged, so routing such a token is up to the ``RouterReplay`` the caller runs.
             Optional, all-or-none; the engine replays it when the recipe has ``router_replay`` set and
             rejects it otherwise.
         loss_inputs: loose values, strict transport. Custom token-aligned ``[T, ...]`` tensors for the
@@ -123,8 +124,9 @@ class PreparedMicrobatch:
         rollout_logprobs: strict when present. ``[B, T_local]`` float32; see ``Datum``.
         routed_experts: strict when present. ``[B, T_local, num_moe_layers, topk]`` int64
             expert ids per token in the model's MoE-layer order,
-            ``-1`` only at padded positions (``padding_mask`` True; the engine substitutes a valid routing
-            there), a valid id everywhere else. When set, the engine replays these choices in every MoE
+            ``-1`` at padded positions (``padding_mask`` True; the engine substitutes a valid routing
+            there). At a real token ``-1`` marks a missing routing and is passed on unchanged; see
+            ``Datum``. When set, the engine replays these choices in every MoE
             router instead of the router's own top-k (rollout routing replay); it requires
             ``recipe.router_replay`` and must be set for every microbatch of a call or for none.
         loss_inputs: loose values, strict transport. ``[B, T_local, ...]`` each: the Datums' custom
@@ -448,5 +450,6 @@ def _check_routed_experts(label: str, value: Any, length: int, trailing: tuple[i
         )
     if value.is_floating_point() or value.is_complex() or value.dtype == torch.bool:
         raise ValueError(f"{label} must hold integer expert ids, got {value.dtype}.")
-    if bool((value < 0).any()):
-        raise ValueError(f"{label} must hold a valid expert id at every position (Datums have no padding).")
+    # An unsigned tensor holds no negative id; comparing it with -1 would wrap around.
+    if value.dtype.is_signed and bool((value < -1).any()):
+        raise ValueError(f"{label} must hold expert ids or -1 (no recorded routing).")

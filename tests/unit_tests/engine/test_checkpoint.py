@@ -9,6 +9,7 @@ from megatron.bridge.engine.accumulation import AccumulationWindow
 from megatron.bridge.engine.checkpoint import (
     _CheckpointConfigView,
     checkpoint_root,
+    load_pretrained_weights,
     read_user_state,
     save_engine_state,
     user_state_file,
@@ -40,6 +41,38 @@ def test_run_config_yaml_carries_topology_and_save_flags(tmp_path):
     assert run_config["model"]["context_parallel_size"] == 8
     assert run_config["checkpoint"]["save_optim"] is True and run_config["checkpoint"]["save_rng"] is True
     assert run_config["checkpoint"]["fully_parallel_save"] is checkpoint.fully_parallel_save
+
+
+def test_load_pretrained_weights_fills_masters_from_a_megatron_checkpoint_of_quantized_weights(monkeypatch, tmp_path):
+    configs = []
+    monkeypatch.setattr(
+        "megatron.bridge.engine.checkpoint.create_checkpoint_manager",
+        lambda config: SimpleNamespace(load=lambda context: configs.append(config)),
+    )
+    monkeypatch.setattr("megatron.bridge.engine.checkpoint._checkpoint_state", lambda recipe, config: None)
+    monkeypatch.setattr(
+        "megatron.bridge.engine.checkpoint.sync_hybrid_device_optimizer_fp32_master_copies", lambda optimizer: None
+    )
+
+    def recipe(quantized):
+        return SimpleNamespace(ddp=SimpleNamespace(fp8_param_gather=quantized, fp4_param_gather=False))
+
+    path, optimizer = str(tmp_path), object()
+    # Weights stored quantized: the masters take the checkpoint's own values (Megatron format only).
+    load_pretrained_weights(recipe(True), [], optimizer, path)
+    assert configs[-1].load_main_params_from_ckpt is True
+    assert configs[-1].load_optim is False and configs[-1].pretrained_checkpoint == path
+    load_pretrained_weights(recipe(False), [], optimizer, path)
+    assert configs[-1].load_main_params_from_ckpt is False
+    # A bare model has no masters yet, and an HF directory has no state dict to fill them from.
+    with pytest.warns(UserWarning, match="without an optimizer"):
+        load_pretrained_weights(recipe(True), [], None, path)
+    assert configs[-1].load_main_params_from_ckpt is False
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"")
+    with pytest.warns(UserWarning, match="from an HF directory"):
+        load_pretrained_weights(recipe(True), [], optimizer, path)
+    assert configs[-1].load_main_params_from_ckpt is False
 
 
 def test_user_state_sidecar_round_trip(tmp_path):

@@ -3,12 +3,21 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
+import torch
+import yaml
+from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
 from megatron.training.models.base import ModelConfig
-from transformers import AutoConfig, Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
+from transformers import AutoConfig, NemotronHConfig, Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.engine.recipes import qwen35, registry
-from megatron.bridge.engine.recipes.base import data_parallel_size, is_multimodal, min_gpus
+from megatron.bridge.engine.recipes import nemotronh, qwen35, registry
+from megatron.bridge.engine.recipes.base import (
+    data_parallel_size,
+    finalize_recipe,
+    is_multimodal,
+    keep_boundary_layers_bf16,
+    min_gpus,
+)
 from megatron.bridge.engine.recipes.registry import (
     RecipeEntry,
     apply_recipe_overrides,
@@ -284,3 +293,179 @@ def test_qwen35_vl_recipe_builds_a_builder_backed_config(monkeypatch, tmp_path):
     # The vision-freeze overrides and LoRA's target scoping read these flags from the recipe's config.
     assert recipe.model.freeze_vision_model is False
     assert recipe.model.vision_recompute_granularity == "full"
+
+
+def _rules(quant_recipe):
+    return [(matcher.pattern, matcher.config_key) for matcher in quant_recipe.matchers]
+
+
+def _quant_recipe(unquantized=("bf16",)):
+    configs = {name: {"training_recipe": {"override_quantized_autocast": True}} for name in unquantized}
+    configs["mxfp8"] = {"training_recipe": {"fp8_quantization_recipe": "mxfp8"}}
+    matchers = {"all": {"config": "mxfp8", "type": "glob", "pattern": "*", "enabled": True}}
+    return RecipeConfig.from_config_dict({"configs": configs, "matchers": matchers})
+
+
+def _boundary_model(quant_recipe, **overrides):
+    settings = dict(
+        quant_recipe=quant_recipe,
+        first_last_layers_bf16=True,
+        num_layers=6,
+        num_layers_at_start_in_bf16=1,
+        num_layers_at_end_in_bf16=2,
+        pipeline_model_parallel_size=1,
+    )
+    return SimpleNamespace(**{**settings, **overrides})
+
+
+def test_keep_boundary_layers_bf16_puts_one_rule_per_boundary_layer_first():
+    quant_recipe = _quant_recipe()
+    model = _boundary_model(quant_recipe)
+    keep_boundary_layers_bf16(model)
+    boundary = [("*.layers.0.*", "bf16"), ("*.layers.4.*", "bf16"), ("*.layers.5.*", "bf16")]
+    assert _rules(quant_recipe) == [*boundary, ("*", "mxfp8")]
+    # The first match wins: a boundary layer's modules are BF16, every other module follows the recipe.
+    for path, key in [
+        ("decoder.layers.5.mlp.linear_fc1", "bf16"),
+        ("decoder.layers.3.mlp.linear_fc1", "mxfp8"),
+        ("decoder.layers.50.mlp.linear_fc1", "mxfp8"),
+    ]:
+        assert quant_recipe.match_to_config_key(MatchContext(module_path=path, layer_number=None)) == key
+    # Rules that are already there are not added again.
+    keep_boundary_layers_bf16(model)
+    assert _rules(quant_recipe) == [*boundary, ("*", "mxfp8")]
+
+
+def test_keep_boundary_layers_bf16_follows_the_global_setting():
+    quant_recipe = _quant_recipe()
+    keep_boundary_layers_bf16(_boundary_model(quant_recipe, first_last_layers_bf16=False))
+    assert _rules(quant_recipe) == [("*", "mxfp8")]
+    keep_boundary_layers_bf16(_boundary_model(None))  # no per-module recipe: nothing to edit
+    # The only unquantized settings block is used whatever its name; two of them are ambiguous.
+    named = _quant_recipe(unquantized=("plain",))
+    keep_boundary_layers_bf16(_boundary_model(named, num_layers_at_start_in_bf16=0, num_layers_at_end_in_bf16=1))
+    assert _rules(named) == [("*.layers.5.*", "plain"), ("*", "mxfp8")]
+    with pytest.raises(ValueError, match="quantizes nothing"):
+        keep_boundary_layers_bf16(_boundary_model(_quant_recipe(unquantized=("plain", "other"))))
+    with pytest.raises(ValueError, match="pipeline"):
+        keep_boundary_layers_bf16(_boundary_model(_quant_recipe(), pipeline_model_parallel_size=2))
+
+
+# The ten per-module rules of the Lightning MXFP8 recipe, in match order.
+_LIGHTNING_RULES = [
+    ("*mtp*", "bf16"),
+    ("*mlp.experts*linear_fc[12]", "mxfp8"),
+    ("*mlp.linear_fc[12]", "mxfp8"),
+    ("*mlp.shared_experts.linear_fc[12]", "mxfp8"),
+    ("*mlp.fc[12]_latent_proj", "mxfp8"),
+    ("*self_attention.linear_qkv", "mxfp8"),
+    ("*self_attention.linear_proj", "mxfp8"),
+    ("*mixer.in_proj", "bf16"),
+    ("*mixer.out_proj", "mxfp8"),
+    ("*", "bf16"),
+]
+
+
+def _tiny_nemotron_h_config():
+    # A small Nemotron-H MoE model with one MTP block: eight layers, so the last four are 4 to 7.
+    config = NemotronHConfig(
+        hidden_size=256,
+        intermediate_size=512,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=32,
+        mamba_num_heads=8,
+        mamba_head_dim=32,
+        ssm_state_size=16,
+        n_groups=2,
+        chunk_size=256,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        moe_shared_expert_intermediate_size=256,
+        vocab_size=1024,
+        hybrid_override_pattern="MEM*EM-E",
+        num_hidden_layers=8,
+        num_nextn_predict_layers=1,
+        mtp_hybrid_override_pattern="*E",
+        max_position_embeddings=8192,
+        dtype="bfloat16",
+    )
+    config.architectures = ["NemotronHForCausalLM"]
+    return config
+
+
+def _lightning_recipe(monkeypatch, config=None, **kwargs):
+    loads = []
+    config = config or _tiny_nemotron_h_config()
+    monkeypatch.setattr(
+        nemotronh.AutoConfig, "from_pretrained", lambda path, **options: loads.append((path, options)) or config
+    )
+    recipe = nemotronh.nemotron_3_5_lightning_text_rl_16gpu_mxfp8(hf_path="/models/lightning", **kwargs)
+    assert loads == [("/models/lightning", {"revision": None})]
+    return recipe
+
+
+def test_lightning_recipe_builds_the_mxfp8_execution_settings(monkeypatch):
+    recipe = _lightning_recipe(monkeypatch, seq_length=4096)
+    model = recipe.model
+    assert isinstance(model, ModelConfig)
+    assert (model.seq_length, model.tensor_model_parallel_size, model.context_parallel_size) == (4096, 4, 4)
+    assert (model.expert_model_parallel_size, model.expert_tensor_parallel_size) == (16, 1)
+    assert min_gpus(recipe) == 16
+    assert model.sequence_parallel and model.logit_dtype is torch.float32
+    assert (model.mtp_num_layers, model.mtp_detach_heads, model.mtp_normalize_loss_by_main_tokens) == (5, True, True)
+    assert (model.moe_router_load_balancing_type, model.moe_shared_expert_overlap) == ("none", False)
+    assert (model.recompute_granularity, model.recompute_method, model.recompute_num_layers) == ("full", "uniform", 1)
+    assert _rules(model.quant_recipe) == _LIGHTNING_RULES
+    # Global precision lives in the MixedPrecisionConfig: finalize_recipe copies it over the model's fields.
+    precision = recipe.mixed_precision
+    assert (precision.fp8, precision.fp8_recipe, precision.fp8_param_gather) == ("e4m3", "mxfp8", True)
+    assert precision.reuse_grad_buf_for_mxfp8_param_ag and not precision.grad_reduce_in_fp32
+    assert precision.first_last_layers_bf16
+    assert (precision.num_layers_at_start_in_bf16, precision.num_layers_at_end_in_bf16) == (0, 4)
+    assert recipe.optimizer.use_precision_aware_optimizer and recipe.optimizer.adam_beta2 == 0.999
+    assert recipe.router_replay and recipe.freeze_moe_router
+    assert not recipe.pad_to_max_length
+    assert recipe.router_replay_layer_index is None and recipe.te_precision_config_file is None
+    # TrainingEngine.from_recipe deep-copies the recipe; the copy must keep the per-module rules.
+    assert _rules(copy.deepcopy(recipe).model.quant_recipe) == _LIGHTNING_RULES
+
+
+def test_lightning_recipe_validates_its_inputs(monkeypatch):
+    with pytest.raises(ValueError, match="divisible by 1024"):
+        nemotronh.nemotron_3_5_lightning_text_rl_16gpu_mxfp8(hf_path="/models/lightning", seq_length=4000)
+    with pytest.raises(ValueError, match="max_position_embeddings"):
+        _lightning_recipe(monkeypatch, seq_length=16384)
+    with pytest.raises(ValueError, match="Nemotron-H"):
+        _lightning_recipe(monkeypatch, config=SimpleNamespace(model_type="qwen3_5_moe_text"), seq_length=4096)
+
+
+def test_finalize_recipe_states_the_bf16_boundary_layers_in_the_lightning_rules(monkeypatch, tmp_path):
+    boundary = [(f"*.layers.{layer}.*", "bf16") for layer in (4, 5, 6, 7)]
+    recipe = _lightning_recipe(monkeypatch, seq_length=4096)
+    finalize_recipe(recipe)
+    model = recipe.model
+    assert _rules(model.quant_recipe) == [*boundary, *_LIGHTNING_RULES]
+    assert (model.fp8, model.fp8_recipe, model.fp8_param) == ("e4m3", "mxfp8", True)
+    assert model.first_last_layers_bf16 and model.num_layers_at_end_in_bf16 == 4
+    assert recipe.ddp.fp8_param_gather and not recipe.ddp.grad_reduce_in_fp32
+    assert model.moe_enable_routing_replay and model.calculate_per_token_loss
+
+    # A file replaces the Python default; the boundary layers are stated in front of its rules too.
+    precision_file = tmp_path / "precision.yaml"
+    precision_file.write_text(
+        yaml.safe_dump(
+            {
+                "configs": {
+                    "bf16": {"training_recipe": {"override_quantized_autocast": True}},
+                    "mxfp8": {"training_recipe": {"fp8_quantization_recipe": "mxfp8"}},
+                },
+                "matchers": {"all": {"config": "mxfp8", "type": "glob", "pattern": "*", "enabled": True}},
+            }
+        )
+    )
+    recipe = _lightning_recipe(monkeypatch, seq_length=4096)
+    apply_recipe_overrides(recipe, {"te_precision_config_file": str(precision_file)})
+    finalize_recipe(recipe)
+    assert _rules(recipe.model.quant_recipe) == [*boundary, ("*", "mxfp8")]

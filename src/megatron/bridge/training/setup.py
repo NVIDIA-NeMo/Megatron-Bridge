@@ -600,6 +600,18 @@ def _register_setup_pre_wrap_hook(
     _register_pre_wrap_hook(model_cfg, hook)
 
 
+def _layer_wise_param_layout(optimizer_config: Any) -> str:
+    """Return Megatron Core's name of the optimizer config's LayerWise buffer layout.
+
+    Bridge's ``OptimizerConfig.use_layer_wise_param_layout`` selects the shard-aligned ("padded") layout
+    over the compact one. A Megatron Core config has no such flag and names the layout itself.
+    """
+    use_layout = getattr(optimizer_config, "use_layer_wise_param_layout", None)
+    if use_layout is None:
+        return optimizer_config.layer_wise_param_layout
+    return "padded" if use_layout else "compact"
+
+
 def _freeze_base_model_for_mtp(model: list[MegatronModule]) -> list[MegatronModule]:
     """Freeze backbone parameters and router bias updates before distributed wrapping."""
     for model_chunk in model:
@@ -646,8 +658,13 @@ def _build_distributed_model(
             use_layer_wise_distributed_optimizer=uses_layer_wise_optimizer(cfg.optimizer),
             use_megatron_fsdp=cfg.ddp.use_megatron_fsdp,
             use_torch_fsdp2=cfg.dist.use_torch_fsdp2,
-            use_layer_wise_param_layout=getattr(cfg.optimizer, "use_layer_wise_param_layout", False),
         )
+        # Megatron Core's builders take the LayerWise layout by name; Bridge's providers take the flag.
+        layer_wise_param_layout = _layer_wise_param_layout(cfg.optimizer)
+        if isinstance(model_config, ModelConfig):
+            wrap_kwargs["layer_wise_param_layout"] = layer_wise_param_layout
+        else:
+            wrap_kwargs["use_layer_wise_param_layout"] = layer_wise_param_layout == "padded"
     else:
         # The FSDP flags only defer device placement to the wrapper, so an unwrapped model must not set them.
         wrap_kwargs = dict(ddp_config=None, wrap_with_ddp=False)
