@@ -183,10 +183,17 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> Config
       backward (router-probability gradient), and this recipe keeps permute fusion on.
     - The ``cuda-tile`` package, for the cuTile mHC kernels.
 
-    Two runs match bit for bit only on the same rack layout. Megatron-Core sums the squared
-    gradient norm over all ranks with an NCCL all-reduce, and its ring order follows the NVLink
-    racks of the allocation. A different order can change the norm, and so the gradient-clipping
-    factor, by one ULP.
+    Two runs on different allocations match bit for bit only when the allocations meet two
+    conditions. Each GB200 or GB300 NVL72 rack is one NVLink domain, and NCCL ring sums that
+    span racks add in an order that follows the rack layout:
+
+    - Each data-parallel gradient reduce-scatter group must sit inside one rack. In this recipe a
+      group is 8 ranks on 2 consecutive nodes, so launch with a Slurm ``--segment`` that is a
+      multiple of 2. Each recipe below gives its own group size.
+    - The squared gradient norm is all-reduced over all 64 ranks. Megatron-Core sums it in a
+      fixed rank order only with Megatron-LM PR #10418 and ``optimizer.deterministic_mode``.
+      Without that change, two runs match only on the same rack layout, because the norm, and so
+      the gradient-clipping factor, can change by one ULP.
 
     For packed (THD) sequences with context parallelism, use
     :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config`.
@@ -208,7 +215,8 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_ep4_deterministic_config() -> Co
 
     Same as :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`, except that
     each expert-parallel group spans one node (EP=4) and the experts are data-parallel over two
-    groups. The requirements are the same.
+    groups. The requirements and the rack-layout conditions are the same, with ``--segment`` a
+    multiple of 2.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
     cfg.model.expert_model_parallel_size = 4
@@ -221,6 +229,8 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_vpp_deterministic_config() -> Co
     Same as :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`, except that
     it uses PP=4 with four virtual stages per rank (VPP=4) and EP=16. Each EP group spans four
     nodes, so they must share one NVLink domain for HybridEP. The requirements are the same.
+    Each data-parallel gradient group is 16 ranks on 4 nodes, so launch with a Slurm
+    ``--segment`` that is a multiple of 4.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
     cfg.model.pipeline_model_parallel_size = 4
@@ -242,6 +252,10 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config()
 
     - Megatron-Core a8eb64673c (PR #8194) or later. Older commits reject deterministic mode with
       packed sequences or context parallelism.
+
+    Each data-parallel times context-parallel gradient group is 16 ranks on 4 nodes, so launch
+    with a Slurm ``--segment`` that is a multiple of 4. With ``--segment=2`` a group can span two
+    racks, and the gradients of runs on different allocations then differ from step 1 on.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
     cfg.model.pipeline_model_parallel_size = 4
@@ -378,7 +392,8 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_deterministic_config() -> Confi
     Wraps :func:`deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config` and applies the same
     determinism overrides and cuTile mHC as
     :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`. All other settings
-    stay the base recipe's. The requirements and the rack-layout limit are the same.
+    stay the base recipe's. The requirements and the rack-layout conditions are the same, with
+    ``--segment`` a multiple of 2.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config()
     _apply_deepseek_v4_determinism_overrides(cfg)
@@ -465,6 +480,9 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config() 
       probability gradient of the Transformer Engine operation-fuser grouped MLP with atomic
       adds, which is not deterministic, and nothing reports it. The PR also applies the
       probabilities after FC2, so the numerics differ from the non-deterministic recipe.
+
+    Each data-parallel gradient group is 16 ranks on 4 nodes, so launch with a Slurm
+    ``--segment`` that is a multiple of 4.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config()
     _apply_deepseek_v4_determinism_overrides(cfg)
