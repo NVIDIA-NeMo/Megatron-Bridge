@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core import process_groups_config
 from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules
 from torch import nn
@@ -134,6 +135,23 @@ def test_constructor_registers_frozen_packed_parameters():
     assert fc2.parallel_mode == "row" and fc2.in_features == INTER and fc2.out_features == HIDDEN
     assert fc2.weight_packed0.partition_dim == 1 and fc2.weight_block_scale0.partition_dim == 1
     assert not fc2.weight_global_scale0.tensor_model_parallel
+
+
+def test_constructor_supports_core_without_global_group_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pg_collection = _fake_pg_collection()
+    monkeypatch.delattr(process_groups_config, "warn_global_process_group_fallback", raising=False)
+    monkeypatch.setattr(
+        process_groups_config.ProcessGroupCollection,
+        "use_mpu_process_groups",
+        classmethod(lambda cls: pg_collection),
+    )
+    with caplog.at_level(logging.WARNING):
+        module = NVFP4ColumnParallelGroupedLinear(E, HIDDEN, 2 * INTER, config=_config())
+    assert module._pg_collection is pg_collection
+    assert "global process groups" in caplog.text
+    assert module.weight_packed0.shape == (2 * INTER, HIDDEN // 2)
 
 
 def test_expert_parallel_parameters_use_the_expert_data_parallel_topology():

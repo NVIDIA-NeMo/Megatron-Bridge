@@ -41,9 +41,10 @@ import logging
 from typing import Callable, Iterable, Optional, Sequence, Tuple
 
 import torch
+from megatron.core import process_groups_config
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
-from megatron.core.process_groups_config import ProcessGroupCollection, warn_global_process_group_fallback
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules
@@ -213,7 +214,14 @@ class NVFP4GroupedLinear(MegatronModule):
             raise ValueError(f"num_gemms must be positive, got {num_gemms}")
 
         if pg_collection is None:
-            warn_global_process_group_fallback(type(self).__name__)
+            # Older supported Core dev pins predate this diagnostic helper.
+            warn_fallback = getattr(process_groups_config, "warn_global_process_group_fallback", None)
+            if warn_fallback is not None:
+                warn_fallback(type(self).__name__)
+            else:
+                logger.warning(
+                    "%s is using global process groups; pass pg_collection explicitly.", type(self).__name__
+                )
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         self._pg_collection = pg_collection
         self.name = name
