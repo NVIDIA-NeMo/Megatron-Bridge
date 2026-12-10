@@ -67,6 +67,7 @@ _TOPOLOGY_VARIANTS = [
             "context_parallel_size": 2,
             "attention_cp_layout": "contiguous",
             "linear_cp_layout": "contiguous",
+            "calculate_per_token_loss": True,
         },
     ),
 ]
@@ -240,10 +241,13 @@ def test_deterministic_topology_variant_only_changes_topology(
     _assert_cutile_mhc(cfg)
 
     if cfg.model.context_parallel_size > 1:
+        # Per-token loss normalization; Megatron-Core requires it without in-collective averaging.
+        assert cfg.ddp.average_in_collective is False
         assert isinstance(cfg.dataset, FixedTHDMockDatasetConfig)
         assert cfg.dataset.seq_length == cfg.model.seq_length
         assert cfg.dataset.vocab_size == cfg.model.vocab_size
     else:
+        assert cfg.ddp.average_in_collective == ref.ddp.average_in_collective
         assert type(cfg.dataset) is type(ref.dataset)
 
 

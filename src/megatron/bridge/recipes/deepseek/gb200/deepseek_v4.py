@@ -267,9 +267,14 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config()
     - Megatron-Core a8eb64673c (PR #8194) or later. Older commits reject deterministic mode with
       packed sequences or context parallelism.
 
-    Each data-parallel times context-parallel gradient group is 16 ranks on 4 nodes, so launch
-    with a Slurm ``--segment`` that is a multiple of 4. With ``--segment=2`` a group can span two
-    racks, and the gradients of runs on different allocations then differ from step 1 on.
+    The pad token leaves the two context ranks with different numbers of valid targets, so the
+    loss is normalized by the valid-token count summed over all ranks
+    (``calculate_per_token_loss``). Megatron-Core then needs ``average_in_collective=False``.
+
+    Each data-parallel times context-parallel gradient group is 16 ranks on 4 nodes. Without
+    Megatron-LM PR #10429, launch with a Slurm ``--segment`` that is a multiple of 4. With
+    ``--segment=2`` a group can span two racks, and the gradients of runs on different
+    allocations then differ from step 1 on.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
     cfg.model.pipeline_model_parallel_size = 4
@@ -277,6 +282,9 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config()
     # dsv4_step supplies contiguous tokens at the HybridModel boundary and at each attention layer.
     cfg.model.attention_cp_layout = "contiguous"
     cfg.model.linear_cp_layout = "contiguous"
+    # Weight every valid token the same, whichever context rank holds it.
+    cfg.model.calculate_per_token_loss = True
+    cfg.ddp.average_in_collective = False
     set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
     cfg.dataset = FixedTHDMockDatasetConfig(
         seq_length=cfg.model.seq_length,
