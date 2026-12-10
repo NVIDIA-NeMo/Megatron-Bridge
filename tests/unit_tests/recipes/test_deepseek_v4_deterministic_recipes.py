@@ -32,23 +32,20 @@ pytestmark = pytest.mark.unit
 
 _BF16_DET = "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config"
 
-# (base recipe, deterministic recipe, fused mHC with the Triton backend)
+# (base recipe, deterministic recipe)
 _RECIPE_PAIRS = [
-    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config", _BF16_DET, False),
+    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config", _BF16_DET),
     (
         "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config",
         "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_deterministic_config",
-        False,
     ),
     (
         "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config",
         "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config",
-        False,
     ),
     (
         "deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config",
         "deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_deterministic_config",
-        True,
     ),
 ]
 
@@ -77,7 +74,7 @@ _TOPOLOGY_VARIANTS = [
 # Fields that follow from the pipeline topology rather than being set by the variant itself.
 _TOPOLOGY_DERIVED_FIELDS = {"hybrid_layer_pattern", "pipeline_model_parallel_layout"}
 
-_DETERMINISTIC_RECIPES = [det for _, det, _ in _RECIPE_PAIRS] + [name for name, _ in _TOPOLOGY_VARIANTS]
+_DETERMINISTIC_RECIPES = [det for _, det in _RECIPE_PAIRS] + [name for name, _ in _TOPOLOGY_VARIANTS]
 
 # The only model fields the deterministic recipes may change relative to their base recipe.
 _DETERMINISM_MODEL_FIELDS = {
@@ -115,19 +112,15 @@ def _changed_model_fields(base, other) -> set[str]:
     return outer | nested
 
 
-def _assert_mhc(cfg, fused: bool) -> None:
-    assert cfg.model.use_fused_mhc is fused
-    if fused:
-        assert cfg.model.mhc_norm_eps_inside_sqrt is False
-        assert cfg.model.mhc_fused_backend == "triton"
-    else:
-        assert cfg.model.mhc_norm_eps_inside_sqrt is True
-        assert cfg.model.mhc_fused_backend == "auto"
+def _assert_cutile_mhc(cfg) -> None:
+    assert cfg.model.use_fused_mhc is True
+    assert cfg.model.mhc_norm_eps_inside_sqrt is False
+    assert cfg.model.mhc_fused_backend == "cutile"
 
 
-@pytest.mark.parametrize(("base_name", "det_name", "fused_mhc"), _RECIPE_PAIRS)
+@pytest.mark.parametrize(("base_name", "det_name"), _RECIPE_PAIRS)
 def test_deterministic_recipe_is_base_plus_determinism_overrides(
-    base_name: str, det_name: str, fused_mhc: bool, monkeypatch: pytest.MonkeyPatch
+    base_name: str, det_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     base = _build(base_name, monkeypatch)
     cfg = _build(det_name, monkeypatch)
@@ -136,7 +129,7 @@ def test_deterministic_recipe_is_base_plus_determinism_overrides(
     assert cfg.model.cross_entropy_loss_fusion is False
     assert cfg.model.moe_router_aux_loss_fusion is False
     assert cfg.comm_overlap.tp_comm_overlap is False
-    _assert_mhc(cfg, fused_mhc)
+    _assert_cutile_mhc(cfg)
 
     # Determinism-relevant base settings the recipes keep on purpose.
     for field in (
@@ -176,9 +169,9 @@ def test_deterministic_recipe_is_base_plus_determinism_overrides(
     assert cfg.env_vars["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == "0"
 
 
-@pytest.mark.parametrize(("base_name", "det_name", "fused_mhc"), _RECIPE_PAIRS)
+@pytest.mark.parametrize(("base_name", "det_name"), _RECIPE_PAIRS)
 def test_deterministic_recipe_param_gather_overlap(
-    base_name: str, det_name: str, fused_mhc: bool, monkeypatch: pytest.MonkeyPatch
+    base_name: str, det_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _build(det_name, monkeypatch)
     # Before MCore #7337 mHC reads its projection weight without waiting for an overlapped parameter
@@ -203,7 +196,7 @@ def test_deterministic_topology_variant_only_changes_topology(
     assert changed <= set(expected) | _TOPOLOGY_DERIVED_FIELDS
     assert cfg.env_vars == ref.env_vars
     assert cfg.ddp.overlap_param_gather is False
-    _assert_mhc(cfg, fused=False)
+    _assert_cutile_mhc(cfg)
 
     if cfg.model.context_parallel_size > 1:
         assert isinstance(cfg.dataset, FixedTHDMockDatasetConfig)
