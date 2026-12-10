@@ -15,14 +15,10 @@
 """Contract tests for the deterministic DeepSeek-V4-Flash GB200 recipes."""
 
 import dataclasses
-import importlib.util
-import sys
-from pathlib import Path
 
 import pytest
 
 import megatron.bridge.recipes as recipes
-from megatron.bridge.models.deepseek.deepseek_v4_data import FixedTHDMockDatasetConfig
 from megatron.bridge.recipes.deepseek.gb200 import deepseek_v4 as gb200_deepseek_v4
 from megatron.bridge.recipes.utils.environment_utils import COMMON_RECIPE_ENV_VARS, DETERMINISM_ENV_VARS
 from tests.unit_tests.recipes.recipe_test_utils import DeepSeekV4BuilderOnlyBridge, patch_recipe_module_global
@@ -58,16 +54,6 @@ _TOPOLOGY_VARIANTS = [
             "pipeline_model_parallel_size": 4,
             "virtual_pipeline_model_parallel_size": 4,
             "expert_model_parallel_size": 16,
-        },
-    ),
-    (
-        "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config",
-        {
-            "pipeline_model_parallel_size": 4,
-            "context_parallel_size": 2,
-            "attention_cp_layout": "contiguous",
-            "linear_cp_layout": "contiguous",
-            "calculate_per_token_loss": True,
         },
     ),
 ]
@@ -240,15 +226,8 @@ def test_deterministic_topology_variant_only_changes_topology(
     assert cfg.ddp.overlap_param_gather is False
     _assert_cutile_mhc(cfg)
 
-    if cfg.model.context_parallel_size > 1:
-        # Per-token loss normalization; Megatron-Core requires it without in-collective averaging.
-        assert cfg.ddp.average_in_collective is False
-        assert isinstance(cfg.dataset, FixedTHDMockDatasetConfig)
-        assert cfg.dataset.seq_length == cfg.model.seq_length
-        assert cfg.dataset.vocab_size == cfg.model.vocab_size
-    else:
-        assert cfg.ddp.average_in_collective == ref.ddp.average_in_collective
-        assert type(cfg.dataset) is type(ref.dataset)
+    assert cfg.ddp.average_in_collective == ref.ddp.average_in_collective
+    assert type(cfg.dataset) is type(ref.dataset)
 
 
 @pytest.mark.parametrize("det_name", _DETERMINISTIC_RECIPES)
@@ -277,17 +256,3 @@ def test_deterministic_recipe_is_exported(det_name: str) -> None:
     recipe = getattr(gb200_deepseek_v4, det_name)
     assert getattr(recipes, det_name) is recipe
     assert getattr(recipes.deepseek, det_name) is recipe
-
-
-def test_packed_cp_recipe_uses_dsv4_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    path = Path(__file__).resolve().parents[3] / "scripts" / "training" / "recipe_metadata.py"
-    spec = importlib.util.spec_from_file_location("dsv4_det_recipe_metadata", path)
-    metadata = importlib.util.module_from_spec(spec)
-    # The module's dataclasses resolve their string annotations through sys.modules[cls.__module__].
-    monkeypatch.setitem(sys.modules, spec.name, metadata)
-    spec.loader.exec_module(metadata)
-
-    assert (
-        metadata.RECIPE_FORWARD_STEPS["deepseek_v4_flash_pretrain_64gpu_gb200_bf16_packed_cp_deterministic_config"]
-        == "dsv4_step"
-    )
