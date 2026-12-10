@@ -160,9 +160,14 @@ def _apply_deepseek_v4_determinism_overrides(cfg: ConfigContainer) -> None:
     #7337, mHC reads its projection weight without waiting for an overlapped parameter
     all-gather, so a rank could compute with the previous step's weight.
 
-    Megatron-LM PR #10418 adds ``OptimizerConfig.deterministic_mode``, which sums the squared
-    gradient norm over all ranks in a fixed rank order. The helper sets it only when the
-    installed Megatron-Core has the field.
+    Two Megatron-LM PRs add fields that make the gradient sums independent of how the ranks are
+    placed on NVLink racks. The helper sets each field only when the installed Megatron-Core has
+    it:
+
+    - #10418 adds ``OptimizerConfig.deterministic_mode``. It sums the squared gradient norm over
+      all ranks in a fixed rank order.
+    - #10429 adds ``DistributedDataParallelConfig.deterministic_mode``. It reduce-scatters the
+      data-parallel gradients in a fixed rank order.
     """
     apply_determinism_overrides(cfg)
     cfg.ddp.overlap_param_gather = False
@@ -172,8 +177,9 @@ def _apply_deepseek_v4_determinism_overrides(cfg: ConfigContainer) -> None:
     cfg.model.use_fused_mhc = True
     cfg.model.mhc_norm_eps_inside_sqrt = False  # fused mHC only supports eps outside the sqrt
     cfg.model.mhc_fused_backend = "cutile"
-    if any(field.name == "deterministic_mode" for field in dataclasses.fields(cfg.optimizer)):
-        cfg.optimizer.deterministic_mode = True
+    for sub_config in (cfg.optimizer, cfg.ddp):
+        if any(field.name == "deterministic_mode" for field in dataclasses.fields(sub_config)):
+            sub_config.deterministic_mode = True
 
 
 def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> ConfigContainer:

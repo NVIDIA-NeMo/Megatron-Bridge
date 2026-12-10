@@ -182,34 +182,45 @@ def test_deterministic_recipe_param_gather_overlap(
     assert cfg.comm_overlap.overlap_param_gather in (overlap, None)
 
 
+# Megatron-LM #10418 adds OptimizerConfig.deterministic_mode; #10429 adds the DDP config field.
+_DETERMINISTIC_MODE_SUB_CONFIGS = ["optimizer", "ddp"]
+
+
+@pytest.mark.parametrize("sub_config", _DETERMINISTIC_MODE_SUB_CONFIGS)
 @pytest.mark.parametrize("det_name", _DETERMINISTIC_RECIPES)
-def test_deterministic_recipe_sets_optimizer_deterministic_mode_if_supported(
-    det_name: str, monkeypatch: pytest.MonkeyPatch
+def test_deterministic_recipe_sets_sub_config_deterministic_mode_if_supported(
+    det_name: str, sub_config: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cfg = _build(det_name, monkeypatch)
-    if any(field.name == "deterministic_mode" for field in dataclasses.fields(cfg.optimizer)):
-        assert cfg.optimizer.deterministic_mode is True
+    config = getattr(_build(det_name, monkeypatch), sub_config)
+    if any(field.name == "deterministic_mode" for field in dataclasses.fields(config)):
+        assert config.deterministic_mode is True
     else:
-        # The installed Megatron-Core predates Megatron-LM #10418: no attribute is added.
-        assert not hasattr(cfg.optimizer, "deterministic_mode")
+        # The installed Megatron-Core predates the Megatron-LM PR that adds the field: no attribute is added.
+        assert not hasattr(config, "deterministic_mode")
 
 
-def test_determinism_overrides_set_optimizer_deterministic_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Stand in for a Megatron-Core with Megatron-LM #10418 by adding the field to the optimizer config.
+@pytest.mark.parametrize("sub_config", _DETERMINISTIC_MODE_SUB_CONFIGS)
+def test_determinism_overrides_set_sub_config_deterministic_mode(
+    sub_config: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Stand in for a Megatron-Core that has the field by adding it to the config class.
     cfg = _build("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config", monkeypatch)
+    config = getattr(cfg, sub_config)
     with_field = dataclasses.make_dataclass(
-        "OptimizerConfigWithDeterministicMode",
+        f"{type(config).__name__}WithDeterministicMode",
         [("deterministic_mode", bool, dataclasses.field(default=False))],
-        bases=(type(cfg.optimizer),),
+        bases=(type(config),),
     )
-    cfg.optimizer = with_field(
-        **{field.name: getattr(cfg.optimizer, field.name) for field in dataclasses.fields(cfg.optimizer) if field.init}
+    setattr(
+        cfg,
+        sub_config,
+        with_field(**{field.name: getattr(config, field.name) for field in dataclasses.fields(config) if field.init}),
     )
-    assert cfg.optimizer.deterministic_mode is False
+    assert getattr(cfg, sub_config).deterministic_mode is False
 
     gb200_deepseek_v4._apply_deepseek_v4_determinism_overrides(cfg)
 
-    assert cfg.optimizer.deterministic_mode is True
+    assert getattr(cfg, sub_config).deterministic_mode is True
 
 
 @pytest.mark.parametrize(("det_name", "expected"), _TOPOLOGY_VARIANTS)
