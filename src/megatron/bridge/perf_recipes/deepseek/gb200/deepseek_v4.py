@@ -114,16 +114,8 @@ def _build_deepseek_v4_flash_gb200_fp8mx() -> ConfigContainer:
     return cfg
 
 
-def deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_config() -> ConfigContainer:
-    """DeepSeek V4 Flash pretrain: 128× GB200, MXFP8, full-iteration CUDA graph, NCCL EP."""
-    cfg = _build_deepseek_v4_flash_gb200_fp8mx()
-    _enable_ncclep(cfg)
-    # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
-    # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
-    cfg.model.moe_use_grouped_tensor = True
-    # Each manual collection walks every tracked Python object; host RSS stays flat at this interval.
-    cfg.train.manual_gc_interval = 500
-
+def _enable_deepseek_v4_flash_mok(cfg: ConfigContainer) -> None:
+    """MoK megakernel settings shared by the GB200, GB300 and VRNVL72 DeepSeek V4 Flash recipes."""
     # MoK runs dispatch, the routed and shared experts, and combine as one megakernel, so EP
     # communication overlaps expert compute. It needs non-interleaved FC1 weights, no op fuser,
     # and its own expert padding instead of the paged stash and rank capacity factor.
@@ -140,6 +132,19 @@ def deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_config() -> ConfigContainer:
     cfg.model.moe_mlp_glu_interleave_size = None
     cfg.model.moe_paged_stash = False
     cfg.model.moe_expert_rank_capacity_factor = None
+
+
+def deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_config() -> ConfigContainer:
+    """DeepSeek V4 Flash pretrain: 128× GB200, MXFP8, full-iteration CUDA graph, NCCL EP."""
+    cfg = _build_deepseek_v4_flash_gb200_fp8mx()
+    _enable_ncclep(cfg)
+    # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
+    # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
+    cfg.model.moe_use_grouped_tensor = True
+    # Each manual collection walks every tracked Python object; host RSS stays flat at this interval.
+    cfg.train.manual_gc_interval = 500
+
+    _enable_deepseek_v4_flash_mok(cfg)
 
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
