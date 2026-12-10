@@ -98,6 +98,7 @@ def _apply_gpt_oss_20b_common_configs(cfg: ConfigContainer) -> None:
     cfg.model.pipeline_model_parallel_size = 1
     cfg.model.position_embedding_type = "rope"
     cfg.model.seq_length = 8192
+    cfg.dataset.seq_length = 8192
     cfg.model.virtual_pipeline_model_parallel_size = None
     cfg.model.use_te_rng_tracker = True
     cfg.model.tp_only_amax_red = True
