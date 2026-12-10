@@ -188,7 +188,6 @@ def test_nemotron_3_super_mxfp8_uses_full_iteration_stack(
             1.2,
             True,
         ),
-        (nemotron_3_super_pretrain_64gpu_b300_nvfp4_config, 1, 8, None, None, 1.5, 1.2, False),
         (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, None, None, 1.5, 1.2, False),
         (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, None, None, 1.5, 1.2, False),
         (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16, None, None, 1.5, 1.2, False),
@@ -234,3 +233,14 @@ def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
         cfg.model.virtual_pipeline_model_parallel_size,
         cfg.model.expert_model_parallel_size,
     ) == (expected_tp, 1, None, expected_ep)
+
+
+def test_nemotron_3_super_b300_nvfp4_uses_scoped_graphs_with_selective_recompute() -> None:
+    cfg = nemotron_3_super_pretrain_64gpu_b300_nvfp4_config()
+
+    assert cfg.model.cuda_graph_impl == "transformer_engine"
+    assert cfg.model.cuda_graph_scope == ["attn", "mamba", "moe_router", "moe_preprocess"]
+    assert cfg.model.recompute_granularity == "selective"
+    assert cfg.model.recompute_modules == ["moe_act", "layernorm"]
+    assert cfg.env_vars["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert cfg.env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] == 1
