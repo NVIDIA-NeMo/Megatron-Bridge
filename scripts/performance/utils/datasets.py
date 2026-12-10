@@ -81,6 +81,8 @@ def create_c4_dataset_config(
     persistent_workers=True,
     index_mapping_dir=None,
     random_seed=1234,
+    fast_cache_load=False,
+    defer_npy_index_mmap=False,
 ):
     """Create C4 dataset configuration for Megatron-Bridge.
 
@@ -133,8 +135,8 @@ def create_c4_dataset_config(
         data_sharding=True,
         dataloader_type="single",
         create_attention_mask=False,
-        fast_cache_load=True,
-        defer_npy_index_mmap=True,
+        fast_cache_load=fast_cache_load,
+        defer_npy_index_mmap=defer_npy_index_mmap,
         num_workers=num_workers,
         pin_memory=pin_memory,
         persistent_workers=persistent_workers,
