@@ -135,6 +135,15 @@ NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... logits_loss_gate.py --parquet /data/packe
     --num-packs 4 --num-candidates 16
 ```
 
+### `refit_vllm.py` (refit to vllm on other GPUs: performance and accuracy)
+
+A trainer on M GPUs (`--tp/--ep/--pp`, optionally `--fp8` or `--lora`) perturbs its weights and refits N
+TP-1 vllm engines started separately (one `refit_vllm.py rollout --rank r` per GPU). It times each refit
+on both sides (the rollout's time includes `reload_weights`) next to `export(streaming=True)`; checks that
+vllm samples scored by `forward_only` stay within `--max-logprob-diff` of vllm's logprobs (skipped with
+`--fp8`); and that every vllm parameter equals, bit for bit, what the same engine holds after loading the
+trainer's export. Prints `REFIT VLLM PASSED`. The launch is in the module docstring.
+
 ### `grpo_vllm.py` (GRPO + truncated importance sampling, vllm colocated)
 
 Per round: refresh vllm's weights from the policy's streaming export, offload the policy, sample
@@ -173,6 +182,21 @@ Knobs:
   a job time limit (save, exit) so a chained job can resume; the W&B run id is the run name, so chained
   jobs append to one run.
 
+- `--rollout-world N` runs vllm on N GPUs of its own instead of colocated: start
+  `vllm_rollout_remote.py` once per rollout GPU next to the trainer. The weight refresh is a refit through
+  the refit API (`connect_rollout` once, `refit()` every round, enqueued so the policy's scoring overlaps
+  the transfer), the policy stays resident, and prompts and samples go through a TCP store on rank 0
+  (`--rollout-port + 1`). The rollout's `--max-model-len` must cover `--max-prompt-tokens` plus
+  `--max-tokens`; pass `--rollout-address <rank 0 host>` (trainer) and `--address` (rollout) across
+  nodes. `--router-replay` and `--measure-merge-every` need the colocated rollout.
+
+  ```bash
+  CUDA_VISIBLE_DEVICES=0,1,2,3 ... -m torch.distributed.run --nproc-per-node 4 grpo_vllm.py \
+      <arguments above> --rollout-world 4 --rollout-port 29600 &
+  for r in 0 1 2 3; do CUDA_VISIBLE_DEVICES=$((r + 4)) python vllm_rollout_remote.py --rank $r \
+      --rollout-world 4 --port 29600 --hf-path <hf path> --max-model-len 128064 & done; wait
+  ```
+
 Each round prints one JSON line (`[grpo] {...}`) with reward, accuracy, response length, truncation,
 train-versus-vllm logprob agreement, clip and TIS fractions, grad norms, timings and the held-out
 numbers, mirrored to W&B when a project is given.
@@ -205,6 +229,9 @@ the reference with `forward_only(disable_adapters=True)`, after the critic's upd
   `without_routing` strips the field for engines that should route natively).
 - `dapo_math_reward.py`: verl's DAPO scorer, copied unchanged (Minerva-style `Answer:` extraction
   first, then the last `\boxed{}`).
+- `vllm_rollout_remote.py`: vllm on its own GPUs. `RemoteVllmRollout` is the trainer's drop-in for
+  `VllmRollout` (refresh by refit, generation through a TCP store on rank 0); run as a script, it is one
+  rollout rank (a TP-1 vllm engine that loads each refit with `reload_weights`).
 - `vllm_rollout.py`: vllm 0.29 in the training process (`distributed_executor_backend="external_launcher"`,
   one data-parallel replica per rank, `async_scheduling=False`), weight refresh through the runner's
   layerwise reload from `engine.export(streaming=True)`, sleep level 2 between rounds, and sharded
