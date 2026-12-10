@@ -37,10 +37,11 @@ def estimate_language_flops(
     As in Core's model-owned estimators, trainable matrix work costs three
     forward passes when backward is included. Detached indexer projections
     run only forward. Standard blocks follow the pinned Core conventions:
-    GDN recurrence is approximate, QSA uses a dense attention
-    surrogate, and indexer scoring, norms, lookups, PLE convolution, router
-    scoring, communication and optimizer work are excluded. Freezing the PLE
-    lookup table does not remove its trainable projections.
+    GDN recurrence is approximate. With uniform configured-length sequences,
+    QSA discounts causal pairs beyond the selection budget; otherwise it uses
+    the dense attention surrogate. Indexer scoring, norms, lookups, PLE
+    convolution, router scoring, communication and optimizer work are excluded.
+    Freezing the PLE lookup table does not remove its trainable projections.
     """
     c = config
     tokens = batch_size * c.seq_length if seqlen_sum is None else seqlen_sum
@@ -86,14 +87,26 @@ def estimate_language_flops(
     forward += 2 * tokens * c.hidden_size * vocab
 
     indexer = 0
-    if c.qsa_indexer_n_heads is not None and (
-        c.qsa_force_sparse or c.seq_length > c.qsa_indexer_budget + c.qsa_indexer_compress_ratio - 1
-    ):
-        warnings.warn(
-            "Qwen4 FLOPs use a dense-attention surrogate outside the QSA selection shortcut; "
-            "sparse attention and indexer score work are not accurately accounted for.",
-            UserWarning,
-            stacklevel=2,
-        )
-        indexer = attention_layers * QSAIndexer.estimate_flops(transformer, **stats)
+    if c.qsa_indexer_n_heads is not None:
+        block_size = c.qsa_indexer_compress_ratio
+        budget = c.qsa_indexer_budget // block_size * block_size
+        if c.qsa_force_sparse or c.seq_length > budget + block_size - 1:
+            if tokens == batch_size * c.seq_length and squares == batch_size * c.seq_length**2:
+                # A full block first consumes budget at its last token. Past
+                # the budget, each additional full block drops one more block
+                # per query. The visible partial block does not consume budget.
+                excess_queries = max(c.seq_length - budget - block_size + 1, 0)
+                groups, tail = divmod(excess_queries, block_size)
+                excluded_pairs = block_size * (block_size * groups * (groups + 1) // 2 + tail * (groups + 1))
+                query_width = transformer.num_attention_heads * transformer.kv_channels
+                forward -= 4 * batch_size * attention_layers * query_width * excluded_pairs
+            else:
+                warnings.warn(
+                    "Qwen4 FLOPs use a dense-attention surrogate for nonuniform sequence lengths; "
+                    "aggregate sequence statistics do not determine the QSA selection count.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            indexer = attention_layers * QSAIndexer.estimate_flops(transformer, **stats)
+
     return float(forward * (3 if include_backward else 1) + indexer)
