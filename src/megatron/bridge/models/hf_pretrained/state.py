@@ -617,6 +617,19 @@ class SafeTensorsStateSource(StateSource):
         if self._key_to_filename_map_cache is not None:
             return self._key_to_filename_map_cache
 
+        if self._resolved_path_cache is None and not self._lazy_hub and not Path(self.model_name_or_path).is_dir():
+            from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
+
+            # Exports can preserve the reference model's sharding from the index alone.
+            try:
+                index = self._download_file("model.safetensors.index.json")
+            except (EntryNotFoundError, HfHubHTTPError, ValueError):
+                pass  # Keep snapshot discovery for unindexed remote checkpoints.
+            else:
+                if self._cached_get_key_to_filename_map(index.parent):
+                    self._resolved_path_cache = index.parent
+                    self._lazy_hub = True
+
         # First, try to load from the index file.
         key_map = self._cached_get_key_to_filename_map(self.path)
         if key_map:
@@ -790,11 +803,9 @@ class SafeTensorsStateSource(StateSource):
                     file_to_keys_map[filename].append(key)
 
             for filename, keys_in_file in file_to_keys_map.items():
-                file_path = (
-                    self._download_file(filename)
-                    if self._lazy_hub and not Path(self.model_name_or_path).is_dir()
-                    else self.path / filename
-                )
+                file_path = self.path / filename
+                if self._lazy_hub and not file_path.is_file() and not Path(self.model_name_or_path).is_dir():
+                    file_path = self._download_file(filename)
                 if file_path.exists():
                     for attempt in range(max_retries):
                         f = self._get_handle(file_path)
