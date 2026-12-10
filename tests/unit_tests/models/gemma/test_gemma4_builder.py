@@ -134,6 +134,7 @@ class TestGemma4ModelConfigFromHF:
         assert transformer.per_layer_embed_dim == 32
         assert transformer.per_layer_embed_vocab_size == 1024
         assert transformer.scale_embeddings_by_hidden_size is True
+        assert transformer.qk_layernorm is True
         assert transformer.activation_func is fast_gelu
 
     def test_moe_architecture_fields(self):

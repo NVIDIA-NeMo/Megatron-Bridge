@@ -98,6 +98,7 @@ class TestGemma4DenseProviderDefaults:
             ("make_vocab_size_divisible_by", 128),
             ("normalization", "RMSNorm"),
             ("layernorm_epsilon", 1e-6),
+            ("qk_layernorm", True),
             ("window_size", (511, 0)),
             ("window_attn_skip_freq", 6),
             ("sliding_window_rope_base", 10_000.0),
