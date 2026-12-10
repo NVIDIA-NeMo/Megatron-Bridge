@@ -525,6 +525,9 @@ def deepseek_v4_flash_sft_openmath_thinking_packed_gb200_config() -> ConfigConta
 
     cfg = deepseek_v4_flash_sft_openmath_thinking_packed_config()
 
+    # Fixed-length padding makes the GB200 packed recipe safe for fused mHC.
+    cfg.model.use_fused_mhc = deepseek_v4_supports_blackwell_fused_kernels()
+    cfg.model.mhc_norm_eps_inside_sqrt = not cfg.model.use_fused_mhc
     cfg.model.dsa_kernel_backend = "cudnn"
 
     cfg.model.moe_token_dispatcher_type = "flex"

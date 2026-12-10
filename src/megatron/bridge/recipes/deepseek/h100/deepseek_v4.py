@@ -301,9 +301,8 @@ def deepseek_v4_flash_pretrain_32gpu_h100_bf16_muon_config() -> ConfigContainer:
 def deepseek_v4_flash_sft_32gpu_h100_bf16_config() -> ConfigContainer:
     """DeepSeek-V4-Flash full SFT, MTP enabled, Hopper-safe.
 
-    Runs unchanged on Hopper (H100/H200) and Blackwell (B200/GB200). Fused mHC
-    is enabled only on Blackwell. Full parameter training on unpacked (SBHD)
-    sequences with Adam/bf16.
+    Full parameter training on unpacked (SBHD) sequences with Adam/bf16.
+    Use unfused mHC on both Hopper and Blackwell for variable-length inputs.
     """
     cfg = _sft_common()
     cfg.model = AutoBridge.from_hf_pretrained(DEEPSEEK_V4_FLASH_HF_PATH, trust_remote_code=True).get_model_config()
@@ -320,13 +319,14 @@ def deepseek_v4_flash_sft_32gpu_h100_bf16_config() -> ConfigContainer:
     cfg.model.params_dtype = torch.bfloat16
     cfg.model.seq_length = 4096
 
-    # --- attention / kernels: fused mHC on Blackwell, unfused mHC on Hopper, unfused DSA ---
+    # --- attention / kernels: unfused mHC and DSA ---
     cfg.model.transformer_impl = "transformer_engine"
     cfg.model.attention_backend = None
     cfg.model.dsa_kernel_backend = "none"
     cfg.model.apply_rope_fusion = True
-    cfg.model.use_fused_mhc = deepseek_v4_supports_blackwell_fused_kernels()
-    cfg.model.mhc_norm_eps_inside_sqrt = not cfg.model.use_fused_mhc  # fused mHC only supports eps outside the sqrt
+    # cuTile mHC backward cannot handle all short, variable-length batches.
+    cfg.model.use_fused_mhc = False
+    cfg.model.mhc_norm_eps_inside_sqrt = True
     cfg.model.dsa_indexer_loss_coeff = 0.0
     cfg.model.dsa_indexer_use_sparse_loss = False
 
@@ -372,7 +372,7 @@ def deepseek_v4_flash_no_mtp_sft_32gpu_h100_bf16_config() -> ConfigContainer:
     """DeepSeek-V4-Flash full SFT with the MTP layer disabled, Hopper-safe.
 
     Same as :func:`deepseek_v4_flash_sft_config` but drops the Multi-Token
-    Prediction layer (fused mHC only on Blackwell, bf16, SBHD).
+    Prediction layer (unfused mHC, bf16, SBHD).
     """
     cfg = _sft_common()
     cfg.model = AutoBridge.from_hf_pretrained(DEEPSEEK_V4_FLASH_HF_PATH, trust_remote_code=True).get_model_config()
@@ -389,13 +389,14 @@ def deepseek_v4_flash_no_mtp_sft_32gpu_h100_bf16_config() -> ConfigContainer:
     cfg.model.params_dtype = torch.bfloat16
     cfg.model.seq_length = 4096
 
-    # --- attention / kernels: fused mHC on Blackwell, unfused mHC on Hopper, unfused DSA ---
+    # --- attention / kernels: unfused mHC and DSA ---
     cfg.model.transformer_impl = "transformer_engine"
     cfg.model.attention_backend = None
     cfg.model.dsa_kernel_backend = "none"
     cfg.model.apply_rope_fusion = True
-    cfg.model.use_fused_mhc = deepseek_v4_supports_blackwell_fused_kernels()
-    cfg.model.mhc_norm_eps_inside_sqrt = not cfg.model.use_fused_mhc  # fused mHC only supports eps outside the sqrt
+    # cuTile mHC backward cannot handle all short, variable-length batches.
+    cfg.model.use_fused_mhc = False
+    cfg.model.mhc_norm_eps_inside_sqrt = True
     cfg.model.dsa_indexer_loss_coeff = 0.0
     cfg.model.dsa_indexer_use_sparse_loss = False
 
@@ -447,7 +448,7 @@ def deepseek_v4_flash_no_mtp_sft_32gpu_h100_bf16_config() -> ConfigContainer:
     return cfg
 
 
-# NOTE: the SFT recipes enable fused mHC on Blackwell and fused rope on all supported GPUs.
+# NOTE: the SFT recipes enable fused RoPE on all supported GPUs.
 # The historical "fused-kernel SFT NaN" reports are both resolved: fused mHC was a confound,
 # and the fused-rope NaN was a bridge config-mapping bug fixed by rotary_percent=1.0 (#4271);
 # with that fix, full-model SFT with rope fusion matches the unfused control.
