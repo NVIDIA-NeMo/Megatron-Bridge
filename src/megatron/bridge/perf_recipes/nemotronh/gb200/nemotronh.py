@@ -252,6 +252,14 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_fp8mx_config(*, num_gpus: int = 256) 
     # Enable GTP sharding for the moe_latent_proj module
     cfg.model.gtp_remat_opt_in_modules = ["moe_latent_proj"]
 
+    # NOTE: Needs NVLS enabled and (NVIDIA/Megatron-LM#7533).
+    cfg.dist.gtp_remat_nccl_ub = True
+    cfg.dist.gtp_remat_nccl_ub_collectives = ["ag", "rs"]
+
+    # Mamba-2 training conv + SSD on the cuDNN frontend's CuTe DSL kernels.
+    # NOTE: Needs NVIDIA/Megatron-LM#9086 and nvidia-cudnn-frontend[cutedsl]>=1.33.0.
+    cfg.model.mamba_kernel_backend = "cudnn"
+
     cfg.model.cuda_graph_impl = "local"
     set_cuda_graph_modules(cfg.model, ["attn", "mamba", "moe_preprocess", "moe_router"])
     # TE attention requires TE's RNG tracker while MCore local graphs are capturing.
@@ -261,6 +269,10 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_fp8mx_config(*, num_gpus: int = 256) 
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
+
+    # enabling mxfp8 for the MoE dispatch and combine
+    cfg.model.moe_dispatch_fwd_dtype = "mxfp8"
+    cfg.model.moe_combine_bwd_dtype = "mxfp8"
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -274,8 +286,10 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_fp8mx_config(*, num_gpus: int = 256) 
         # to be reused during the CG capture, thus keeping the peak memory usage lower.
         "PYTORCH_CUDA_ALLOC_CONF": ("expandable_segments:True,graph_capture_record_stream_reuse:True"),
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
-        # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        # NCCL user-buffer and launch settings. NVLS backs the symmetric-memory GTP collectives.
+        "NCCL_NVLS_ENABLE": 1,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
         # Transformer Engine overlap settings for this model.
@@ -320,8 +334,10 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_fp8mx_deterministic_config(*, num_gpu
         "NCCL_GRAPH_REGISTER": 0,
         "PYTORCH_CUDA_ALLOC_CONF": ("expandable_segments:True,graph_capture_record_stream_reuse:True"),
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
-        # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        # NCCL user-buffer and launch settings. NVLS backs the symmetric-memory GTP collectives.
+        "NCCL_NVLS_ENABLE": 1,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
         # Transformer Engine overlap settings for this model.
@@ -398,6 +414,14 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_nvfp4_config(*, num_gpus: int = 256) 
     # requires a single distributed-optimizer instance.
     _apply_nemotron_3_ultra_gtp(cfg)
 
+    # NOTE: Needs NVLS enabled and (NVIDIA/Megatron-LM#7533).
+    cfg.dist.gtp_remat_nccl_ub = True
+    cfg.dist.gtp_remat_nccl_ub_collectives = ["ag", "rs"]
+
+    # Mamba-2 training conv + SSD on the cuDNN frontend's CuTe DSL kernels.
+    # NOTE: Needs NVIDIA/Megatron-LM#9086 and nvidia-cudnn-frontend[cutedsl]>=1.33.0.
+    cfg.model.mamba_kernel_backend = "cudnn"
+
     cfg.model.cuda_graph_impl = "local"
     set_cuda_graph_modules(cfg.model, ["attn", "mamba", "moe_preprocess", "moe_router"])
     # TE attention requires TE's RNG tracker while MCore local graphs are capturing.
@@ -420,8 +444,10 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_nvfp4_config(*, num_gpus: int = 256) 
         # to be reused during the CG capture, thus keeping the peak memory usage lower.
         "PYTORCH_CUDA_ALLOC_CONF": ("expandable_segments:True,graph_capture_record_stream_reuse:True"),
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
-        # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        # NCCL user-buffer and launch settings. NVLS backs the symmetric-memory GTP collectives.
+        "NCCL_NVLS_ENABLE": 1,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
         # Transformer Engine overlap settings for this model.
