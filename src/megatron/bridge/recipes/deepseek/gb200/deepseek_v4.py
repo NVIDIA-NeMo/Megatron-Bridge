@@ -13,6 +13,8 @@
 # limitations under the License.
 """GB200 pretraining, SFT, and PEFT recipes for DeepSeek V4 Flash."""
 
+import dataclasses
+
 import torch
 
 from megatron.bridge import AutoBridge
@@ -157,6 +159,10 @@ def _apply_deepseek_v4_determinism_overrides(cfg: ConfigContainer) -> None:
     The parameter all-gather of the distributed optimizer also runs synchronously. Until MCore
     #7337, mHC reads its projection weight without waiting for an overlapped parameter
     all-gather, so a rank could compute with the previous step's weight.
+
+    Megatron-LM PR #10418 adds ``OptimizerConfig.deterministic_mode``, which sums the squared
+    gradient norm over all ranks in a fixed rank order. The helper sets it only when the
+    installed Megatron-Core has the field.
     """
     apply_determinism_overrides(cfg)
     cfg.ddp.overlap_param_gather = False
@@ -166,6 +172,8 @@ def _apply_deepseek_v4_determinism_overrides(cfg: ConfigContainer) -> None:
     cfg.model.use_fused_mhc = True
     cfg.model.mhc_norm_eps_inside_sqrt = False  # fused mHC only supports eps outside the sqrt
     cfg.model.mhc_fused_backend = "cutile"
+    if any(field.name == "deterministic_mode" for field in dataclasses.fields(cfg.optimizer)):
+        cfg.optimizer.deterministic_mode = True
 
 
 def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> ConfigContainer:
