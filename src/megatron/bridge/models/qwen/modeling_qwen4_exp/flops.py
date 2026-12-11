@@ -49,9 +49,9 @@ def estimate_language_flops(
         raise ValueError("FLOPs require nonnegative batch and sequence statistics.")
     if tokens == 0:
         return 0.0
-    from megatron.core.ssm.gated_delta_net import GatedDeltaNet
-    from megatron.core.transformer.mlp import MLP
-    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.ssm.gated_delta_net.common import gdn_flops
+    from megatron.core.transformer.mlp import mlp_flops
+    from megatron.core.transformer.moe.moe_layer import moe_flops
 
     from .gated_residual import GatedResidualHyperConnection, GatedResidualOutputMixer
     from .per_layer_embedding import PerLayerEmbedding
@@ -68,15 +68,16 @@ def estimate_language_flops(
         if c.num_moe_experts is None
         else (len(range(0, c.num_layers, moe_frequency)) if isinstance(moe_frequency, int) else sum(moe_frequency))
     )
+    # Core's module estimators require live layers; these public helpers accept configs.
     forward = 0.0
-    for count, module in (
-        (gdn_layers, GatedDeltaNet),
-        (attention_layers, QwenSparseSelfAttention),
-        (moe_layers, MoELayer),
-        (c.num_layers - moe_layers, MLP),
-    ):
-        if count:
-            forward += count * module.estimate_flops(transformer, **stats)
+    if gdn_layers:
+        forward += gdn_layers * gdn_flops(transformer, tokens, use_gdn2=False)
+    if attention_layers:
+        forward += attention_layers * QwenSparseSelfAttention.estimate_flops(transformer, **stats)
+    if moe_layers:
+        forward += moe_layers * moe_flops(transformer, tokens)
+    if c.num_layers > moe_layers:
+        forward += (c.num_layers - moe_layers) * mlp_flops(transformer, tokens)
     forward += 2 * c.num_layers * GatedResidualHyperConnection.estimate_flops(transformer, **stats)
     forward += GatedResidualOutputMixer.estimate_flops(transformer, **stats)
     forward += len(c.ple_layer_ids or ()) * PerLayerEmbedding.estimate_flops(transformer, **stats)

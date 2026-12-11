@@ -631,7 +631,9 @@ class QwenSparseSelfAttention(Qwen3VLSelfAttention):
         seqlen_squared_sum_in_batch: float,
     ) -> float:
         """Use Core's causal dense surrogate; detached indexer work is separate."""
-        return SelfAttention.estimate_flops(
+        from megatron.core.transformer.attention import self_attention_flops
+
+        return self_attention_flops(
             config,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
