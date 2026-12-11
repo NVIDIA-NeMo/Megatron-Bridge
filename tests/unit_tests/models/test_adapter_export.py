@@ -2066,6 +2066,52 @@ class TestStreamSharedOuterAdapterWeights:
         for _, shape in results[False]:
             assert shape == (2, 4)
 
+    @patch(
+        "megatron.bridge.models.conversion.peft_bridge.parallel_state.get_expert_tensor_parallel_world_size",
+        return_value=2,
+    )
+    @patch(
+        "megatron.bridge.models.conversion.peft_bridge.parallel_state.get_expert_model_parallel_world_size",
+        return_value=1,
+    )
+    def test_per_expert_gate_up_b_is_not_split_over_expert_tp(self, _mock_ep, _mock_etp):
+        """The per-expert B is built at full width on every expert-TP rank, so it is already [gate; up]."""
+        bridge = self._make_bridge()
+        mi, r = 4, 2
+        linear_in = torch.randn(r, 8)
+        gate = torch.randn(2, mi, r)
+        up = torch.randn(2, mi, r)
+        mapping = MagicMock()
+
+        def lookup(name):
+            idx = name.rsplit(".weight", 1)[1]
+            return SimpleNamespace(
+                hf_param={
+                    "gate": f"model.layers.0.mlp.experts.{idx}.gate_proj.weight",
+                    "up": f"model.layers.0.mlp.experts.{idx}.up_proj.weight",
+                }
+            )
+
+        mapping.megatron_to_hf_lookup.side_effect = lookup
+
+        with (
+            patch.object(bridge, "_gather_expert_adapter_weight", return_value=None),
+            patch.object(bridge, "_select_expert_adapter_weight", side_effect=lambda w, g, i, n: w[i]),
+            patch("megatron.bridge.models.conversion.peft_bridge.is_expert_linear", return_value=True),
+        ):
+            out = self._run(
+                bridge, linear_in, torch.cat([gate, up], dim=1), num_experts=2, expand=False, mapping_registry=mapping
+            )
+
+        lora_b = {t.param_name: t.weight for t in out if t.param_name.endswith(".lora_B.weight")}
+        for expert in range(2):
+            torch.testing.assert_close(
+                lora_b[f"model.layers.0.mlp.experts.{expert}.gate_proj.lora_B.weight"], gate[expert]
+            )
+            torch.testing.assert_close(
+                lora_b[f"model.layers.0.mlp.experts.{expert}.up_proj.lora_B.weight"], up[expert]
+            )
+
     # ------------------------------------------------------------------
     # stack_3d_moe: vLLM 3D-MoE consumer layout (base_layer / bare 3D)
     # ------------------------------------------------------------------
