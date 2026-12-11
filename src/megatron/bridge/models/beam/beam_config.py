@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import ClassVar, Literal, Optional
 
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+from megatron.core.transformer.utils import is_layer_window_attention
 
 from megatron.bridge.models.beam.modeling_beam import validate_beam_config
 from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
@@ -66,9 +67,53 @@ class BeamTransformerConfig(TransformerConfig):
     adapters of a PEFT run train in bf16 on top. See ``docs/training/peft.md``."""
 
     def finalize(self) -> None:
-        """Run the deferred Megatron-Core post-init, then validate the Beam fields."""
+        """Resolve Beam's CP mode, then run deferred Core and Beam validation."""
+        infer_cp_mode = self.cp_comm_type is None or "cp_comm_type" in self._inferred_cp_inputs()
+        if infer_cp_mode:
+            self.cp_comm_type = None
+        self._configure_window_attention_cp()
         super().finalize()
+        if infer_cp_mode and self.cp_comm_type is not None:
+            self._inferred_cp_values["cp_comm_type"] = self.cp_comm_type
         validate_beam_config(self)
+
+    def _configure_window_attention_cp(self) -> None:
+        cp_size = self.context_parallel_size
+        if cp_size <= 1 or self.window_size is None or tuple(self.window_size) in ((-1, 0), (-1, -1)):
+            return
+
+        window_layers = [
+            layer
+            for layer in range(self.num_layers)
+            if is_layer_window_attention(self.window_size, self.window_attn_skip_freq, layer + 1)
+        ]
+        if not window_layers:
+            return
+
+        tp_size = self.tensor_model_parallel_size
+        query_heads = self.num_attention_heads // tp_size
+        # Core replicates KV groups when there are fewer KV groups than TP ranks.
+        kv_heads = max(1, (self.num_query_groups or self.num_attention_heads) // tp_size)
+        a2a_supported = query_heads % cp_size == 0 and kv_heads % cp_size == 0
+        if self.cp_comm_type is None:
+            self.cp_comm_type = "a2a" if a2a_supported and not self.batch_invariant_mode else "all_gather"
+            return
+
+        if isinstance(self.cp_comm_type, list):
+            # Core validates the per-layer list length during its deferred post-init.
+            modes = [self.cp_comm_type[layer] for layer in window_layers if layer < len(self.cp_comm_type)]
+        else:
+            modes = [self.cp_comm_type]
+        for mode in modes:
+            if mode == "a2a" and not a2a_supported:
+                raise ValueError(
+                    "Beam sliding-window attention with cp_comm_type='a2a' requires the TP-local query "
+                    "and KV head counts to divide evenly across CP ranks. Use cp_comm_type='all_gather'."
+                )
+            if mode not in ("a2a", "all_gather"):
+                raise ValueError(
+                    f"Beam sliding-window attention does not support cp_comm_type={mode!r}. Use 'a2a' or 'all_gather'."
+                )
 
 
 def beam_pipeline_layer_pattern(pattern: str, num_stages: int) -> str:
