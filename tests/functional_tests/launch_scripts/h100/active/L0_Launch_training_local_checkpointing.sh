@@ -23,7 +23,8 @@ export CUDA_VISIBLE_DEVICES="0,1"
 # Run each scenario in fresh workers so their test-owned WORLD and NCCL groups
 # are released at process exit instead of leaking into the next scenario.
 for test_case in \
-  "TestLocalCheckpointing::test_local_checkpoint_save_and_resume" \
+  "TestLocalCheckpointing::test_local_checkpoint_save_and_resume[adam]" \
+  "TestLocalCheckpointing::test_local_checkpoint_save_and_resume[muon]" \
   "TestLocalCheckpointing::test_local_checkpoint_save_resume_with_most_recent_k"; do
   uv run python -m torch.distributed.run --nproc_per_node=2 --nnodes=1 -m coverage run \
     --data-file="${REPO_ROOT}/.coverage" --source="${REPO_ROOT}" --parallel-mode \

@@ -6158,8 +6158,7 @@ class TestLayerWiseOptimizerCheckpointing:
     Covers the fix for https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/2805:
     - save_checkpoint must NOT write layer_wise_optimizer_*.pt for torch_dist/fsdp_dtensor
       formats because the optimizer state is already embedded in the distributed checkpoint.
-    - load_checkpoint must load layer_wise_optimizer_*.pt from the local checkpoint base
-      directory for LOCAL checkpoints.
+    - local and global checkpoints restore the embedded optimizer state without sidecar files.
     """
 
     # -----------------------------------------------------------------------
@@ -6266,71 +6265,46 @@ class TestLayerWiseOptimizerCheckpointing:
             non_persistent_ckpt=False,
         )
 
-        # For torch_dist format, save_state_dict_to_file must NOT be called.
-        mock_layer_wise_optim.save_state_dict_to_file.assert_not_called()
+        # Optimizer tensors are written by the distributed backend, without a sidecar.
+        assert all("layer_wise_optimizer_" not in str(call.args[1]) for call in mock_torch_save.call_args_list)
 
-    def test_save_local_checkpoint_uses_gtp_data_distribution_rank(self, save_checkpoint_fixtures):
-        """Local LayerWise checkpoint filenames include the GTP-remat rank."""
+    def test_save_local_checkpoint_embeds_optimizer_state(self, save_checkpoint_fixtures):
+        """Local checkpoints use the same sharded optimizer state as global saves."""
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
-        class StopAfterLayerWiseSave(Exception):
+        class ReachedStateConstruction(Exception):
             pass
 
         cfg = save_checkpoint_fixtures["mock_cfg"]
-        cfg.model = Mock()
         cfg.checkpoint.non_persistent_ckpt_type = "local"
         cfg.checkpoint.save_rng = False
-
-        pg_collection = Mock()
-        pg_collection.dp.rank.return_value = 2
-        data_distribution_group = Mock()
-        data_distribution_group.rank.return_value = 5
-
-        local_checkpoint_manager = Mock()
-        local_checkpoint_manager.local_ckpt_dir = "/ckpts/local_nonpersistent"
-        checkpointing_context = {"local_checkpoint_manager": local_checkpoint_manager}
-
-        optimizer = Mock(spec=LayerWiseDistributedOptimizer)
-        optimizer.__class__ = LayerWiseDistributedOptimizer
-        optimizer.is_stub_optimizer = False
-        optimizer.save_state_dict_to_file.side_effect = StopAfterLayerWiseSave
-
+        optimizer = Mock(spec=LayerWiseDistributedOptimizer, is_stub_optimizer=False)
         rerun_state_machine = Mock()
         rerun_state_machine.state_dict.return_value = {}
-
+        pg_collection = Mock()
         with (
             patch("megatron.bridge.training.checkpointing.fault_tolerance.on_checkpointing_start"),
+            patch("megatron.bridge.training.checkpointing.unwrap_model", return_value=[]),
+            patch("megatron.bridge.training.checkpointing.get_rerun_state_machine", return_value=rerun_state_machine),
             patch(
-                "megatron.bridge.training.checkpointing.unwrap_model",
-                return_value=save_checkpoint_fixtures["mock_model"],
-            ),
-            patch(
-                "megatron.bridge.training.checkpointing.get_rerun_state_machine",
-                return_value=rerun_state_machine,
-            ),
-            patch("megatron.bridge.training.checkpointing.maybe_save_dataloader_state"),
-            patch("megatron.bridge.training.checkpointing.ensure_directory_exists"),
-            patch(
-                "megatron.bridge.training.checkpointing.get_data_distribution_group",
-                return_value=data_distribution_group,
-            ) as mock_get_data_distribution_group,
-            pytest.raises(StopAfterLayerWiseSave),
+                "megatron.bridge.training.checkpointing.generate_state_dict", side_effect=ReachedStateConstruction
+            ) as build_state,
+            patch("torch.save") as save_sidecar,
+            pytest.raises(ReachedStateConstruction),
         ):
             save_checkpoint(
                 save_checkpoint_fixtures["mock_state"],
-                save_checkpoint_fixtures["mock_model"],
+                [],
                 optimizer,
                 save_checkpoint_fixtures["mock_scheduler"],
                 1000000,
-                checkpointing_context=checkpointing_context,
+                checkpointing_context={"local_checkpoint_manager": Mock(local_ckpt_dir="/ckpts/local")},
                 non_persistent_ckpt=True,
                 pg_collection=pg_collection,
             )
-
-        mock_get_data_distribution_group.assert_called_once_with(pg_collection, cfg.model)
-        optimizer.save_state_dict_to_file.assert_called_once_with(
-            "/ckpts/local_nonpersistent/layer_wise_optimizer_5.pt"
-        )
+        assert build_state.call_args.args[0].ckpt_format == "torch_dist"
+        assert build_state.call_args.args[2] is optimizer
+        save_sidecar.assert_not_called()
 
     # -----------------------------------------------------------------------
     # Load-side tests
@@ -6353,7 +6327,7 @@ class TestLayerWiseOptimizerCheckpointing:
     @patch("megatron.bridge.training.checkpointing._build_sharded_state_dict_metadata")
     @patch("os.path.exists")
     @patch("torch.distributed.is_initialized")
-    def test_load_local_checkpoint_calls_load_state_dict_from_file(
+    def test_load_local_checkpoint_uses_embedded_optimizer_state(
         self,
         mock_dist_init,
         mock_exists_os,
@@ -6374,12 +6348,7 @@ class TestLayerWiseOptimizerCheckpointing:
         mock_is_hf_checkpoint_dir,
         load_checkpoint_fixtures,
     ):
-        """load_checkpoint must call load_state_dict_from_file for LOCAL checkpoints.
-
-        For local (non-persistent) checkpoints the LayerWiseDistributedOptimizer state is
-        saved to a separate per-rank file in the local checkpoint base directory.
-        The load path must read that file back from local_checkpoint_manager.local_ckpt_dir.
-        """
+        """Local checkpoints restore optimizer state from their atomic checkpoint payload."""
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
         mock_layer_wise_optim = Mock(spec=LayerWiseDistributedOptimizer)
@@ -6427,6 +6396,7 @@ class TestLayerWiseOptimizerCheckpointing:
         mock_state_dict = {
             "checkpoint_version": 3.0,
             "model": {"param": "value"},
+            "optimizer": {"param_groups": []},
             "opt_param_scheduler": {"max_lr": 0.001},
         }
         # Return CheckpointType.LOCAL to trigger the LayerWise load path
@@ -6460,11 +6430,8 @@ class TestLayerWiseOptimizerCheckpointing:
                 pg_collection=mock_pg_collection,
             )
 
-        mock_get_data_distribution_group.assert_called_once_with(
-            mock_pg_collection, load_checkpoint_fixtures["mock_cfg"].model
-        )
-        expected_path = f"{local_ckpt_dir}/layer_wise_optimizer_5.pt"
-        mock_layer_wise_optim.load_state_dict_from_file.assert_called_once_with(expected_path)
+        mock_layer_wise_optim.load_state_dict.assert_called_once_with(mock_state_dict["optimizer"])
+        mock_get_data_distribution_group.assert_not_called()
 
     @patch("megatron.bridge.training.checkpointing.is_hf_checkpoint_dir", return_value=False)
     @patch("megatron.bridge.training.checkpointing._load_base_checkpoint")
@@ -6573,7 +6540,6 @@ class TestLayerWiseOptimizerCheckpointing:
 
         # Standard load_state_dict must be called; per-rank file loader must NOT be called.
         mock_layer_wise_optim.load_state_dict.assert_called_once_with(mock_state_dict["optimizer"])
-        mock_layer_wise_optim.load_state_dict_from_file.assert_not_called()
 
 
 class TestMaybeLoadDataloaderState:
