@@ -940,6 +940,27 @@ class TestTargetPrefixValidation:
         with pytest.raises(InstantiationException, match="bypass target validation"):
             instantiate(config)
 
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "megatron.training.config.target_allowlist",
+            "megatron.training.config.TargetAllowlist",
+            "megatron.training.config.TargetAllowlist.add_prefix",
+        ],
+    )
+    def test_instantiate_rejects_target_allowlist_references(self, target):
+        with pytest.raises(InstantiationException, match="exposes the target allowlist"):
+            instantiate({"_target_": target, "_call_": False})
+
+    def test_instantiate_rejects_partial_allowlist_mutator(self):
+        with pytest.raises(InstantiationException, match="exposes the target allowlist"):
+            instantiate({"_target_": "megatron.training.config.target_allowlist.disable", "_partial_": True})
+
+    @pytest.mark.parametrize("method", ["from_auto_config", "load_megatron_model"])
+    def test_instantiate_rejects_trust_bearing_bridge_method_aliases(self, method):
+        with pytest.raises(InstantiationException, match="bypass target validation"):
+            instantiate({"_target_": f"megatron.bridge.AutoBridge.{method}", "_call_": False})
+
     def test_instantiate_rejects_private_target_segments(self):
         """Test that configs cannot reach private target attributes."""
         config = {
