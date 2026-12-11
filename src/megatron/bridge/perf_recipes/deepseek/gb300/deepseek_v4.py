@@ -36,7 +36,7 @@ from megatron.bridge.recipes.utils.optimizer_utils import distributed_muon_with_
 from megatron.bridge.training.comm_overlap import CommOverlapConfig
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.training.mixed_precision import bf16_with_mxfp8_mixed
-from megatron.bridge.utils.cuda_graph import clear_cuda_graph_modules
+from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
 
 
 # 61 logical blocks: one attention layer (H: HCA, C: CSA) followed by one MoE layer (E).
@@ -122,9 +122,9 @@ def deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config() -> ConfigContainer:
     make it a performance benchmark, not a convergence recipe. No Hugging Face download
     is needed.
 
-    Runs eagerly on MCore main. The reference run also uses attention CUDA graphs and
-    overlaps the parameter gather; both need MCore #7337, so step time is not comparable
-    with it until this recipe adopts them.
+    Captures attention in Transformer Engine CUDA graphs, as the reference run does. The
+    reference run also overlaps the parameter gather, which needs MCore #7337, so step time
+    is not comparable with it until this recipe adopts that too.
     """
     cfg = _pretrain_common()
     cfg.model = DeepSeekV4HybridModelProvider(
@@ -235,13 +235,19 @@ def deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config() -> ConfigContainer:
     cfg.model.mhc_recompute_layer_num = 2
     cfg.model.fine_grained_activation_offloading = False
     cfg.model.offload_modules = None
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 0
+    # Attention-only Transformer Engine graphs. Each mHC attention sublayer captures its input
+    # layernorm and self-attention; the mHC aggregate, the mHC bias-dropout-add and the MoE
+    # sublayer stay eager, which selective mHC recompute requires.
+    cfg.model.cuda_graph_impl = "transformer_engine"
+    cfg.model.cuda_graph_warmup_steps = 1
+    cfg.model.mhc_recompute_attn_cuda_graph_split = True
+    cfg.model.use_te_rng_tracker = True
+    cfg.rng.te_rng_tracker = True
     cfg.model.use_transformer_engine_op_fuser = False
 
     cfg.mixed_precision = bf16_with_mxfp8_mixed()
     _benchmark_common(cfg, cross_entropy_impl="native")
-    clear_cuda_graph_modules(cfg.model)
+    set_cuda_graph_modules(cfg.model, ["attn"])
     cfg.mixed_precision.fp8_param_gather = True
     cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = True
     cfg.mixed_precision.grad_reduce_in_fp32 = True
@@ -334,6 +340,10 @@ def deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config() -> ConfigContainer:
         # parameter gather when a bucket's first two ranks own nothing (pytorch#200585). Select
         # the legacy backend until the image carries both upstream fixes.
         "TORCH_DIST_USE_NCCL2": 0,
+        # Not from the reference scripts. PyTorch 2.14 prints a C++ warning on every deprecated
+        # CUDAGraph.register_generator_state() call. TE layer-graph capture with PP>1 makes thousands
+        # per rank, and the stderr flood can stall ranks past the NCCL timeout, so keep only C++ errors.
+        "TORCH_CPP_LOG_LEVEL": "ERROR",
     }
     return cfg
 
@@ -380,6 +390,8 @@ def deepseek_v4_pro_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
         # Legacy NCCL backend; see the full recipe.
         "TORCH_DIST_USE_NCCL2": 0,
+        # Keep only C++ errors; see the full recipe.
+        "TORCH_CPP_LOG_LEVEL": "ERROR",
     }
     return cfg
 

@@ -98,6 +98,8 @@ def deepseek_v4_pro_pretrain_256gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
         # Legacy NCCL backend; see the GB300 recipe.
         "TORCH_DIST_USE_NCCL2": 0,
+        # Keep only C++ errors; see the GB300 recipe.
+        "TORCH_CPP_LOG_LEVEL": "ERROR",
     }
     return cfg
 
@@ -134,6 +136,8 @@ def deepseek_v4_pro_pretrain_64gpu_vrnvl72_fp8mx_proxy_config() -> ConfigContain
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
         # Legacy NCCL backend; see the GB300 recipe.
         "TORCH_DIST_USE_NCCL2": 0,
+        # Keep only C++ errors; see the GB300 recipe.
+        "TORCH_CPP_LOG_LEVEL": "ERROR",
     }
     return cfg
 
