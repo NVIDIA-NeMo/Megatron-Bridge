@@ -700,15 +700,40 @@ def test_cpu_rejects_unsupported_modes_before_moving(monkeypatch):
     engine = _unbuilt_engine()
     engine._recipe = SimpleNamespace(ddp=SimpleNamespace(nccl_ub=True), optimizer=SimpleNamespace())
     engine._optimizer = None
+    engine._model = []
     monkeypatch.setattr("megatron.bridge.engine.engine.offload_to_cpu", lambda *a, **k: pytest.fail("moved"))
     with pytest.raises(NotImplementedError, match="nccl_ub"):
         engine.cpu()
     assert engine.device == "cuda"
 
 
+def test_cpu_rejects_an_open_window_when_mxfp8_gathers_share_the_gradient_buffer(monkeypatch):
+    engine = _unbuilt_engine()
+    engine._recipe = SimpleNamespace(
+        ddp=SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True),
+        optimizer=SimpleNamespace(),
+    )
+    engine._model = []
+    engine._pending_save = None
+    engine._optimizer = None
+    engine._host_state = None
+    engine._window = AccumulationWindow()
+    engine._window.add(num_loss_tokens=10, num_samples=1, loss_sum=1.0)
+    moves = []
+    monkeypatch.setattr("megatron.bridge.engine.engine.offload_to_cpu", lambda *a, **k: moves.append(k) or 0)
+    with pytest.raises(NotImplementedError, match="open accumulation window"):
+        engine.cpu()
+    assert engine.device == "cuda" and moves == []
+    engine._window = AccumulationWindow()  # between updates the same recipe moves
+    engine.cpu()
+    assert engine.device == "cpu" and moves == [{"keep_gradients": False}]
+
+
 def test_overlapped_param_gathers_finish_before_weights_are_read_or_moved(monkeypatch):
     events = []
     overlapped, plain = (DistributedDataParallel.__new__(DistributedDataParallel) for _ in range(2))
+    for chunk in (overlapped, plain):
+        torch.nn.Module.__init__(chunk)  # cpu() walks the chunks' parameters
     overlapped.use_forward_hook, plain.use_forward_hook = True, False
     overlapped.start_param_sync = lambda force_sync: events.append(("gather", force_sync))
     plain.start_param_sync = lambda force_sync: pytest.fail("this chunk does not overlap its gathers")

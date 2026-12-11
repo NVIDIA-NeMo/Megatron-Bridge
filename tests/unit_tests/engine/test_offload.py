@@ -168,18 +168,93 @@ def test_non_distributed_mixed_precision_masters_move_too():
     assert master.device.type == "cuda" and _allocated() == resident
 
 
+@cuda_only
+def test_buffer_that_gathers_parameters_into_the_gradient_storage_is_counted_once():
+    # MXFP8 layout: param_data and grad_data are one tensor, which holds only the window's gradients.
+    buffer = _Buffer(BUFFER_NUMEL)
+    buffer.param_data = buffer.grad_data
+    chunk = DistributedDataParallel.__new__(DistributedDataParallel)
+    torch.nn.Module.__init__(chunk)
+    chunk.buffers, chunk.expert_parallel_buffers = [buffer], []
+    grads = buffer.grad_data.clone()
+    host = HostState()
+    resident = _allocated()
+    released = offload_to_cpu([chunk], None, host, keep_gradients=True)
+    assert released == grads.numel() * grads.element_size() and resident - _allocated() == released
+    assert reload_to_cuda([chunk], host) == released and _allocated() == resident
+    assert torch.equal(buffer.grad_data, grads) and buffer.param_data is buffer.grad_data
+
+
+@cuda_only
+def test_mxfp8_weights_move_through_transformer_engine():
+    tex = pytest.importorskip("transformer_engine_torch")
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
+
+    quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    chunk = torch.nn.Module()
+    for name in ("trainable", "frozen"):
+        weight = quantizer(torch.randn(256, 512, device="cuda", dtype=torch.bfloat16))
+        chunk.register_parameter(name, torch.nn.Parameter(weight, requires_grad=name == "trainable"))
+    check_movable(SimpleNamespace(ddp=SimpleNamespace(), optimizer=SimpleNamespace()), [chunk])
+    values = {name: p.data.dequantize().clone() for name, p in chunk.named_parameters()}
+    nbytes = sum(
+        t.numel() * t.element_size()
+        for p in chunk.parameters()
+        for t in p.data.get_metadata().values()
+        if isinstance(t, torch.Tensor)
+    )
+    host = HostState()
+    resident = _allocated()
+    for _ in range(2):  # a second cycle moves the same weights again
+        released = offload_to_cpu([chunk], None, host, keep_gradients=False)
+        assert released == nbytes and resident - _allocated() == nbytes
+        assert reload_to_cuda([chunk], host) == nbytes and _allocated() == resident
+        assert host.quantized == []
+        for name, parameter in chunk.named_parameters():
+            assert isinstance(parameter.data, MXFP8Tensor) and parameter.device.type == "cuda"
+            assert parameter.requires_grad == (name == "trainable")
+            assert torch.equal(parameter.data.dequantize(), values[name])
+
+
 @pytest.mark.parametrize(
     ("section", "flag"),
     [
-        ("ddp", "reuse_grad_buf_for_mxfp8_param_ag"),
         ("ddp", "nccl_ub"),
         ("optimizer", "optimizer_cpu_offload"),
-        ("optimizer", "use_precision_aware_optimizer"),
+        ("optimizer", "use_precision_aware_optimizer_no_fp8_or_ds_fp8"),
     ],
 )
 def test_check_movable_rejects_each_unsupported_mode(section, flag):
     recipe = SimpleNamespace(ddp=SimpleNamespace(), optimizer=SimpleNamespace())
-    check_movable(recipe, None)
+    check_movable(recipe, [])
     setattr(getattr(recipe, section), flag, True)
-    with pytest.raises(NotImplementedError, match=flag):
-        check_movable(recipe, None)
+    with pytest.raises(NotImplementedError, match=flag.removesuffix("_no_fp8_or_ds_fp8")):
+        check_movable(recipe, [])
+
+
+def test_check_movable_accepts_mxfp8_weights_with_mcore_master_weights():
+    # MXFP8 weights sharing the gradient buffer, and a precision-aware optimizer whose fp32 masters MCore keeps.
+    recipe = SimpleNamespace(
+        ddp=SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True),
+        optimizer=SimpleNamespace(
+            use_precision_aware_optimizer=True, use_precision_aware_optimizer_no_fp8_or_ds_fp8=False
+        ),
+    )
+    check_movable(recipe, [])
+
+
+@pytest.mark.parametrize(
+    ("helper", "message"),
+    [
+        ("is_nvfp4tensor", "NVFP4"),
+        ("is_float8tensor", "MXFP8 only"),
+        ("is_grouped_tensor", "moe_single_grouped_weight"),
+    ],
+)
+def test_check_movable_rejects_weights_it_cannot_move(monkeypatch, helper, message):
+    recipe = SimpleNamespace(ddp=SimpleNamespace(), optimizer=SimpleNamespace())
+    chunk = torch.nn.Linear(4, 4)
+    check_movable(recipe, [chunk])
+    monkeypatch.setattr(f"megatron.bridge.engine.offload.{helper}", lambda tensor: True)
+    with pytest.raises(NotImplementedError, match=message):
+        check_movable(recipe, [chunk])
