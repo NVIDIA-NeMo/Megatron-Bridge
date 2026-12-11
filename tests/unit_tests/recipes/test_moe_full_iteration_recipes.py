@@ -40,6 +40,7 @@ from megatron.bridge.perf_recipes.nemotronh import (
 )
 from megatron.bridge.perf_recipes.qwen import qwen3_235b_a22b_pretrain_256gpu_vrnvl72_nvfp4_config
 from megatron.bridge.training.config import ConfigContainer
+from megatron.bridge.utils.cuda_graph import cuda_graph_module_names
 from tests.unit_tests.recipes.recipe_test_utils import patch_recipe_construction_dependencies
 
 
@@ -238,7 +239,6 @@ def test_nemotron_3_super_vrnvl72_tunes_the_nccl_ep_stack(recipe: Callable[[], C
             ["moe_act", "layernorm"],
             1.2,
         ),
-        (nemotron_3_super_pretrain_64gpu_b300_nvfp4_config, 1, 8, True, False, None, None, 1.5),
         (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, True, False, None, None, 1.5),
         (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, True, False, None, None, 1.5),
         (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16, False, True, None, None, 1.5),
@@ -285,6 +285,17 @@ def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
         cfg.model.virtual_pipeline_model_parallel_size,
         cfg.model.expert_model_parallel_size,
     ) == (expected_tp, 1, None, expected_ep)
+
+
+def test_nemotron_3_super_b300_nvfp4_uses_scoped_graphs_with_selective_recompute() -> None:
+    cfg = nemotron_3_super_pretrain_64gpu_b300_nvfp4_config()
+
+    assert cfg.model.cuda_graph_impl == "transformer_engine"
+    assert cuda_graph_module_names(cfg.model) == ["attn", "mamba", "moe_router", "moe_preprocess"]
+    assert cfg.model.recompute_granularity == "selective"
+    assert cfg.model.recompute_modules == ["moe_act", "layernorm"]
+    assert cfg.env_vars["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert cfg.env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] == 1
 
 
 @pytest.mark.parametrize(
