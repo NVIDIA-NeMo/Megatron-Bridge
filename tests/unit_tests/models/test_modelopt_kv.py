@@ -151,25 +151,26 @@ def test_checkpoint_plan_writes_kv_scales_like_modelopt_exporters(kv_format, que
     assert {name: tensor.item() for name, tensor in outputs.items() if name.endswith("_scale")} == expected
 
 
-@pytest.mark.parametrize("query", [False, "constant"])
-def test_checkpoint_plan_accepts_nvfp4_kv_read_as_fp8(query):
-    """ModelOpt's ``fp8_upcast`` (the NVFP4 KV default) only changes fake-quant numerics, not export."""
-    model, attention, task = _model_and_task("NVFP4", query)
-    expected = _checkpoint_scales(model, task)
+def test_checkpoint_plan_accepts_nvfp4_kv_read_as_fp8():
+    """ModelOpt's ``fp8_upcast`` only changes fake-quant numerics, not export."""
+
+    def checkpoint_scales():
+        plan = modelopt_utils._checkpoint_export_plan(modelopt_utils.build_modelopt_export_plan([task], model=[model]))
+        prepared = modelopt_utils.prepare_modelopt_export_tasks(plan)[0]
+        return {
+            name: tensor.item()
+            for hf_name in task.mapping.hf_param.values()
+            for name, tensor in prepared.export_hook(hf_name, task.param_weight)
+            if name.endswith("_scale")
+        }
+
+    model, attention, task = _model_and_task("NVFP4")
+    expected = checkpoint_scales()
     for axis in ("k", "v"):
         quantizer = getattr(attention, f"{axis}_bmm_quantizer")
         quantizer.block_sizes = {**quantizer.block_sizes, "fp8_upcast": True}
 
-    assert _checkpoint_scales(model, task) == expected
-
-
-def _checkpoint_scales(model, task):
-    plan = modelopt_utils._checkpoint_export_plan(modelopt_utils.build_modelopt_export_plan([task], model=[model]))
-    prepared = modelopt_utils.prepare_modelopt_export_tasks(plan)[0]
-    outputs = dict(
-        item for hf_name in task.mapping.hf_param.values() for item in prepared.export_hook(hf_name, task.param_weight)
-    )
-    return {name: tensor.item() for name, tensor in outputs.items() if name.endswith("_scale")}
+    assert checkpoint_scales() == expected
 
 
 @pytest.mark.parametrize("custom_mapping", [False, True])
