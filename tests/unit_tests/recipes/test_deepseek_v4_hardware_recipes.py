@@ -192,6 +192,34 @@ def test_flash_mxfp8_recipe_uses_activation_offload_to_fit() -> None:
     assert cfg.env_vars["NVTE_CPU_OFFLOAD_V1"] == 1
 
 
+@pytest.mark.parametrize(
+    "recipe",
+    [recipes.deepseek_v4_flash_sft_config, recipes.deepseek_v4_flash_no_mtp_sft_config],
+)
+def test_unpacked_flash_sft_does_not_enable_fused_mhc_on_blackwell(
+    recipe: Callable[[], ConfigContainer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+
+    cfg = recipe()
+
+    assert cfg.dataset.enable_offline_packing is False
+    assert cfg.model.use_fused_mhc is False
+    assert cfg.model.mhc_norm_eps_inside_sqrt is True
+
+
+def test_fixed_length_packed_flash_sft_keeps_fused_mhc_on_blackwell(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+
+    cfg = flash_packed_sft_config()
+
+    assert cfg.dataset.dataset_kwargs["pad_to_max_length"] is True
+    assert cfg.model.use_fused_mhc is True
+    assert cfg.model.mhc_norm_eps_inside_sqrt is False
+
+
 def test_flash_packed_sft_recipe_uses_gb200_training_contract() -> None:
     cfg = flash_packed_sft_config()
 

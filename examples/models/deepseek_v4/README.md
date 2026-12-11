@@ -226,8 +226,10 @@ support remains a work in progress and is not supported on `main`:
 | `deepseek_v4_flash_sft_openmath_thinking_packed_config` | Offline-packed THD (WIP) | On | Portable base |
 | `deepseek_v4_flash_sft_openmath_thinking_packed_gb200_config` | Offline-packed THD (WIP) | On | 32-GPU GB200 |
 
-The recipes select fused mHC only when the runtime supports the Blackwell
-kernel; Hopper uses the unfused path, which matches DeepSeek-V4's mHC
+Unpacked SFT uses unfused mHC by default because the cuTile backward kernel
+requires a power-of-two token count for batches with fewer than 128 tokens.
+The fixed-length GB200 packed recipe can select fused mHC on Blackwell.
+Hopper uses the unfused path, which matches DeepSeek-V4's mHC
 normalization (see Known Limitations). The GB200 packed recipe additionally
 enables HybridEP, uneven-dispatch padding, DSA fusion, grouped GEMM, selective
 recompute, and attention activation offload.
