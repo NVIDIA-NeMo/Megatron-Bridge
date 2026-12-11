@@ -258,9 +258,10 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config() -> ConfigContainer:
 def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> ConfigContainer:
     """Return the scalable real-training DeepSeek V4 Flash GB200 config.
 
-    This 64-GPU variant uses PP4/VPP4, EP16, and selective recompute without
-    activation offload. Expert capacity, paged stash, CUDA graphs, and forced
-    load balancing remain disabled to preserve natural-routing training semantics.
+    This 64-GPU variant uses PP4/VPP4, EP16, and selective MLA and whole-MoE
+    recomputation without activation offload. Expert capacity, paged stash, CUDA
+    graphs, and forced load balancing remain disabled to preserve natural-routing
+    training semantics.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config()
 
@@ -282,7 +283,7 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> ConfigConta
     cfg.model.moe_hybridep_num_sms_preprocessing = 108
     cfg.model.moe_mlp_glu_interleave_size = 32
     cfg.model.use_transformer_engine_op_fuser = True
-    cfg.model.recompute_modules = ["mhc", "mla_up_proj"]
+    cfg.model.recompute_modules = ["mla_up_proj", "moe"]
     cfg.model.fine_grained_activation_offloading = False
     cfg.model.offload_modules = None
     cfg.model.fine_grained_offloading_max_inflight_offloads = None
