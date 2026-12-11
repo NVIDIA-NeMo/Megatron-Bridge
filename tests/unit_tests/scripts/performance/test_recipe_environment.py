@@ -953,6 +953,46 @@ def test_vrnvl72_argparse_overrides_keep_sm100_cuda_connection_count():
     assert recipe.env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] == 32
 
 
+@pytest.mark.parametrize(
+    ("dispatcher_backend", "expected"),
+    [("deepep", 32), ("deepepv2", 32), ("hybridep", 32), ("ncclep", 32), (None, 8)],
+)
+def test_argparse_overrides_set_flex_dispatcher_cuda_connection_count(dispatcher_backend, expected):
+    from utils.overrides import _apply_flat_cli_environment_compatibility
+
+    recipe = SimpleNamespace(
+        env_vars={"CUDA_DEVICE_MAX_CONNECTIONS": 1},
+        model=SimpleNamespace(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            context_parallel_size=1,
+            expert_model_parallel_size=8,
+            moe_flex_dispatcher_backend=dispatcher_backend,
+        ),
+    )
+    args = SimpleNamespace(
+        gpu="h100",
+        moe_a2a_overlap=None,
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=None,
+        context_parallel_size=None,
+        expert_model_parallel_size=None,
+        nccl_ub=None,
+        model_family_name="test_family",
+        model_recipe_name="test_model",
+        task="pretrain",
+    )
+
+    _apply_flat_cli_environment_compatibility(
+        recipe,
+        args,
+        base_dispatcher_backend=None,
+        base_moe_a2a_overlap=False,
+    )
+
+    assert recipe.env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] == expected
+
+
 def test_flat_explicit_argparse_compatibility_changes_only_legacy_coupled_values():
     from utils.overrides import _apply_flat_cli_environment_compatibility
 
@@ -1190,6 +1230,40 @@ def test_performance_parser_accepts_ncclep_dispatcher():
     action = next(action for action in parser._actions if action.dest == "moe_flex_dispatcher_backend")
 
     assert "ncclep" in action.choices
+
+
+def test_runner_accepts_deepepv2_dispatcher_override():
+    recipe = SimpleNamespace(
+        model=SimpleNamespace(
+            expert_model_parallel_size=8,
+            num_moe_experts=128,
+            moe_token_dispatcher_type="alltoall",
+            moe_flex_dispatcher_backend=None,
+            moe_shared_expert_overlap=True,
+        ),
+        ddp=SimpleNamespace(nccl_ub=False, fsdp_manual_registration=False),
+    )
+    args = SimpleNamespace(
+        expert_model_parallel_size=None,
+        nccl_ub=False,
+        moe_flex_dispatcher_backend="deepepv2",
+    )
+
+    effective_recipe = run_recipe._apply_recipe_overrides(recipe, args, [], environment_only=True)
+    effective_recipe = utils.finalize_config_overrides(effective_recipe)
+
+    assert effective_recipe.model.moe_token_dispatcher_type == "flex"
+    assert effective_recipe.model.moe_flex_dispatcher_backend == "deepepv2"
+    assert effective_recipe.model.moe_shared_expert_overlap is False
+
+
+def test_performance_parser_accepts_deepepv2_dispatcher():
+    from argument_parser import parse_cli_args
+
+    parser = parse_cli_args()
+    action = next(action for action in parser._actions if action.dest == "moe_flex_dispatcher_backend")
+
+    assert "deepepv2" in action.choices
 
 
 def test_runner_applies_determinism_before_environment_export():
