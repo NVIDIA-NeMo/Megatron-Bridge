@@ -78,6 +78,9 @@ class Gemma4DenseProvider(GPTModelProvider):
 
     normalization: str = "RMSNorm"
     layernorm_epsilon: float = 1e-6
+    # Gemma 4 dense attention always constructs Q/K norms. Core uses this
+    # flag to include their replicated weights in tensor-parallel gradient reduction.
+    qk_layernorm: bool = True
     gated_linear_unit: bool = True
     add_bias_linear: bool = False
     # fast_gelu == gelu(x, approximate='tanh'), already registered in ACTIVATION_FUNC_MAP
