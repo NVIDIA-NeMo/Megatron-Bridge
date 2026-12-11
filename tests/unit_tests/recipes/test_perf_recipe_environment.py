@@ -17,6 +17,7 @@
 import ast
 import re
 from pathlib import Path
+from textwrap import indent
 from types import SimpleNamespace
 
 import pytest
@@ -103,12 +104,23 @@ _DEEPSEEK_V4_PRO_REFERENCE_RECIPES = {
 
 def _function(path: Path, function_name: str) -> ast.FunctionDef:
     tree = ast.parse(path.read_text())
-    return next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == function_name)
+    function = next(
+        (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == function_name), None
+    )
+    assert function is not None, f"No local builder {function_name!r} in {path}"
+    return function
 
 
 def _explicit_environment(path: Path, function_name: str) -> dict[str, str | int | float | bool]:
-    """Read the literal env mapping written in a flat recipe builder."""
+    """Read an inline env mapping, following a direct return of a local shared builder."""
     function = _function(path, function_name)
+    statements = function.body[1:] if ast.get_docstring(function) is not None else function.body
+    if len(statements) == 1 and isinstance(statements[0], ast.Return):
+        # Only pure forwarding is supported; do not hide wrapper-side environment changes.
+        call = statements[0].value
+        assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        function = _function(path, call.func.id)
+        assert not function.decorator_list
     local_constants = {
         node.targets[0].id: node.value.value
         for node in function.body
@@ -160,6 +172,26 @@ def _explicit_environments():
                 yield path, node.name, _explicit_environment(path, node.name)
 
 
+@pytest.mark.parametrize(
+    "wrapper_body",
+    [
+        "return _missing_config()",
+        "return other_module._shared_config()",
+        "cfg = _shared_config()\ncfg.env_vars.clear()\nreturn cfg",
+    ],
+)
+def test_shared_environment_resolution_rejects_unsupported_wrappers(tmp_path: Path, wrapper_body: str) -> None:
+    path = tmp_path / "recipe.py"
+    path.write_text(
+        "def _shared_config():\n"
+        "    cfg.env_vars = {**COMMON_PERF_ENV_VARS, 'CUDA_DEVICE_MAX_CONNECTIONS': 1}\n"
+        "    return cfg\n\n"
+        "def recipe():\n" + indent(wrapper_body, "    ") + "\n"
+    )
+    with pytest.raises(AssertionError):
+        _explicit_environment(path, "recipe")
+
+
 def test_common_environment_defaults_are_small_and_universal():
     assert COMMON_PERF_ENV_VARS == {"TORCH_NCCL_HIGH_PRIORITY": 1}
 
@@ -203,7 +235,7 @@ def test_benchmark_common_disables_checkpoint_io_and_forces_moe_load_balancing()
     assert cfg.model.moe_router_force_load_balancing is True
 
 
-def test_every_flat_recipe_builder_declares_its_environment_inline():
+def test_every_flat_recipe_builder_declares_an_explicit_environment():
     invalid = []
 
     for path in _RECIPE_ROOT.glob("*/*/*.py"):
@@ -320,6 +352,11 @@ def test_explicit_environment_invariants_across_all_flat_recipes():
         (
             "kimi/gb300/kimi_k3.py",
             "kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config",
+            {"TORCH_DIST_USE_NCCL2": 0},
+        ),
+        (
+            "kimi/gb300/kimi_k3.py",
+            "kimi_k3_pretrain_256gpu_gb300_fp8mx_config",
             {"TORCH_DIST_USE_NCCL2": 0},
         ),
         (

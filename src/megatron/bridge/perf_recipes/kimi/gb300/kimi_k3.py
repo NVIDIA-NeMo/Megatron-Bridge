@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental native-Hybrid Kimi K3 8K MXFP8 proxy benchmark for 64 GB300 GPUs.
+"""Experimental native-Hybrid Kimi K3 8K MXFP8 benchmarks for GB300.
 
 Requires the pinned Megatron-Core dev stack, MoK, FLA Attention Residuals,
 and a compatible Emerging-Optimizers installation. These random-init mock-data
@@ -21,6 +21,7 @@ benchmarks force balanced expert routing and do not establish convergence.
 from dataclasses import fields
 
 from megatron.bridge.models.hybrid import BridgeHybridMLAModelConfig
+from megatron.bridge.models.kimi.kimi_k3_config import kimi_k3_pipeline_pattern
 from megatron.bridge.models.transformer_config import MLATransformerConfig
 from megatron.bridge.perf_recipes._common import _benchmark_common, _perf_precision
 from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
@@ -30,32 +31,41 @@ from megatron.bridge.training.tokenizers.config import TokenizerConfig
 from megatron.bridge.utils.activation_map import str_to_callable
 
 
-_PROXY_PATTERN = "KEKEKE+E" * 6
+_FULL_DECODER_PATTERN = (
+    "K-KEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+E"
+    "KEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+E"
+    "KEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+E"
+    "KEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+EKEKEKE+E+E"
+)
+_PROXY_DECODER_PATTERN = "KEKEKE+E" * 6
+_MTP_PATTERN = "+E"
 
 
-def kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer:
-    """Build a full-width, 24-block Kimi K3 proxy with PP1/EP64 and no MTP.
-
-    Requires the pinned MCore dev stack. Uses mock data and forced balanced
-    routing to validate execution and measure this reduced-depth workload.
-    The ordinary PP1 schedule does not emulate PP4's in-flight microbatches
-    or establish full-model memory fit, throughput or convergence.
-    """
+def _kimi_k3_config(*, decoder_pattern: str, pp_blocks: tuple[int, ...], mtp_pattern: str | None) -> ConfigContainer:
+    """Build a native-Hybrid benchmark with independent decoder depth, PP layout and MTP."""
     required = {"enable_attention_residuals", "attn_res_norm_fusion", "moe_megakernel_backend"}
     if not required.issubset({f.name for f in fields(MLATransformerConfig)}):
         raise RuntimeError("Kimi K3 performance recipes require scripts/switch_mcore.sh dev and its dependencies.")
 
-    pattern = _PROXY_PATTERN
+    if mtp_pattern not in (None, _MTP_PATTERN):
+        raise ValueError("Kimi K3 performance recipes support only no MTP or MTP1 ('+E').")
+    pipeline_size = len(pp_blocks)
+    pattern = kimi_k3_pipeline_pattern(decoder_pattern, pipeline_size=pipeline_size, blocks_per_stage=pp_blocks)
+    num_layers = len(pattern.replace("|", ""))
+    if mtp_pattern is not None:
+        pattern += f"/{mtp_pattern}"
     transformer = MLATransformerConfig(
-        num_layers=len(pattern),
+        num_layers=num_layers,
         hidden_size=7168,
         ffn_hidden_size=33792,
         num_attention_heads=96,
         kv_channels=64,
         init_method_std=0.02,
         tensor_model_parallel_size=1,
-        pipeline_model_parallel_size=1,
+        pipeline_model_parallel_size=pipeline_size,
         virtual_pipeline_model_parallel_size=None,
+        # Match the native CLI: release sent AttnRes payloads during PP warmup/1F1B.
+        deallocate_pipeline_outputs=True,
         expert_model_parallel_size=64,
         expert_tensor_parallel_size=1,
         context_parallel_size=1,
@@ -88,6 +98,7 @@ def kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer:
         mla_down_proj_fusion=False,
         no_rope_freq=1,
         enable_attention_residuals=True,
+        # AttnRes grouping is a model setting independent of the PP layout.
         attn_res_block_layers=24,
         attn_res_impl="fla",
         attn_res_norm_fusion=True,
@@ -127,7 +138,7 @@ def kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer:
         moe_router_padding_for_quantization=True,
         recompute_granularity="selective",
         recompute_modules=["gdn", "moe", "mlp", "mla_up_proj"],
-        mtp_num_layers=None,
+        mtp_num_layers=1 if mtp_pattern is not None else None,
         mtp_loss_scaling_factor=0.1,
         hidden_dropout=0.0,
         attention_dropout=0.0,
@@ -233,3 +244,25 @@ def kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer:
         "TORCH_DIST_USE_NCCL2": 0,
     }
     return cfg
+
+
+def kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer:
+    """Build a full-width, 24-block Kimi K3 proxy with PP1/EP64 and no MTP.
+
+    Requires the pinned MCore dev stack. Uses mock data and forced balanced
+    routing to validate execution and measure this reduced-depth workload.
+    The ordinary PP1 schedule does not emulate PP4's in-flight microbatches
+    or establish full-model memory fit, throughput or convergence.
+    """
+    return _kimi_k3_config(decoder_pattern=_PROXY_DECODER_PATTERN, pp_blocks=(24,), mtp_pattern=None)
+
+
+def kimi_k3_pretrain_256gpu_gb300_fp8mx_config() -> ConfigContainer:
+    """Build the full 93-block Kimi K3 benchmark with PP4/EP64 and MTP1.
+
+    Uses 256 GB300 GPUs, 8K sequences, GBS2048, MXFP8, MoK and Muon.
+    Requires the pinned MCore dev stack and compatible optional dependencies.
+    Random initialization, mock data and forced balanced routing make this
+    a performance benchmark rather than a convergence recipe.
+    """
+    return _kimi_k3_config(decoder_pattern=_FULL_DECODER_PATTERN, pp_blocks=(24, 24, 24, 21), mtp_pattern=_MTP_PATTERN)
