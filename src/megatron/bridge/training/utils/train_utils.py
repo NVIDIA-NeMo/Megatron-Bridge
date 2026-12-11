@@ -1636,20 +1636,24 @@ def report_throughput(
         train_config (TrainingConfig): model train config.
         iteration (int): current train iteration.
         seq_length (int): model sequence length.
-        history_wct (list): list of elapsed time per each iteration.
+        history_wct (list): cumulative wall-clock timestamps, one per recent
+            iteration, measured from the same origin.
         window_size (int, optional): Number of batches to use for a rolling average of throughput.
     Returns:
         Dictionary with throughput metrics.
     """
-    if len(history_wct) >= window_size:
-        history_iters = [i for i in range(iteration - window_size + 1, iteration + 1)]
-        history_samples = [i * train_config.global_batch_size for i in history_iters]
-        history_tokens = [i * seq_length for i in history_samples]
+    # Only the most recent `window_size + 1` timestamps may contribute to the
+    # rolling average. Taking them explicitly keeps the elapsed time and the
+    # elapsed batch/sample/token counts describing the same iterations.
+    wct_window = list(history_wct)[-(window_size + 1) :]
+    if len(wct_window) >= window_size:
+        # Each timestamp marks the end of one iteration, so N timestamps span
+        # N - 1 completed iterations.
+        elapsed_batches = len(wct_window) - 1
+        elapsed_samples = elapsed_batches * train_config.global_batch_size
+        elapsed_tokens = elapsed_samples * seq_length
         world_size = get_world_size_safe()
-        elapsed_batches = len(history_samples) - 1
-        elapsed_samples = int(history_samples[-1]) - int(history_samples[0])
-        elapsed_tokens = int(history_tokens[-1]) - int(history_tokens[0])
-        elapsed_wct = history_wct[-1] - history_wct[0]
+        elapsed_wct = wct_window[-1] - wct_window[0]
 
         # Skip throughput calculation if elapsed_wct is zero or negative
         # This can happen during checkpoint resumption when history_wct is reinitialized

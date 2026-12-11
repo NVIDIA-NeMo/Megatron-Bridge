@@ -2241,6 +2241,66 @@ class TestTrainingLog:
         assert throughput_report["throughput/micro_batch_size"] == 4
         assert throughput_report["throughput/device/samples_per_sec"] == 51.2
 
+    def test_report_throughput_full_window(self):
+        """Throughput stays correct once the rolling window is saturated.
+
+        ``train.py`` keeps the wall-clock timestamps in a ``deque`` bounded to
+        ``throughput_window_size + 1`` entries, so a saturated window spans
+        exactly ``window_size`` iterations. The reported rates must reflect the
+        timestamps actually used; deriving the batch count from ``window_size``
+        alone under-reports throughput by a factor of ``window_size / (window_size - 1)``.
+        """
+        global_batch_size = 64
+        micro_batch_size = 4
+        iteration = 100
+        seq_length = 4096
+        window_size = 5
+        # One second per iteration, plus the extra leading timestamp that makes
+        # `window_size` full iterations fit in the window.
+        history_wct = [float(i) for i in range(1, window_size + 2)]
+        train_config = MockTrainConfig(global_batch_size=global_batch_size, micro_batch_size=micro_batch_size)
+
+        throughput_report = report_throughput(
+            train_config=train_config,
+            iteration=iteration,
+            seq_length=seq_length,
+            history_wct=history_wct,
+            window_size=window_size,
+        )
+
+        assert throughput_report["throughput/batches_per_sec"] == 1.0
+        assert throughput_report["throughput/samples_per_sec"] == global_batch_size
+        assert throughput_report["throughput/device/batches_per_sec"] == 1.0
+        assert throughput_report["throughput/device/samples_per_sec"] == global_batch_size
+        assert throughput_report["throughput/tokens_per_sec"] == global_batch_size * seq_length
+        assert throughput_report["throughput/device/tokens_per_sec"] == global_batch_size * seq_length
+
+    def test_report_throughput_full_window_matches_first_window(self):
+        """A saturated window reports the same rate as the first full window."""
+        global_batch_size = 64
+        micro_batch_size = 4
+        seq_length = 4096
+        window_size = 4
+        train_config = MockTrainConfig(global_batch_size=global_batch_size, micro_batch_size=micro_batch_size)
+
+        def _rates(history_wct: list) -> dict:
+            return report_throughput(
+                train_config=train_config,
+                iteration=100,
+                seq_length=seq_length,
+                history_wct=history_wct,
+                window_size=window_size,
+            )
+
+        # First window: exactly `window_size` timestamps, 1 second per iteration.
+        first_window = _rates([float(i) for i in range(1, window_size + 1)])
+        # Saturated window: `window_size + 1` timestamps, same 1 second per iteration.
+        full_window = _rates([float(i) for i in range(1, window_size + 2)])
+
+        assert first_window["throughput/batches_per_sec"] == 1.0
+        assert full_window["throughput/batches_per_sec"] == 1.0
+        assert first_window["throughput/tokens_per_sec"] == full_window["throughput/tokens_per_sec"]
+
     @mock.patch("megatron.bridge.training.utils.train_utils.print_rank_0")
     def test_report_throughput_zero_elapsed_wct(self, mock_print_rank_0):
         """Test throughput metrics when elapsed_wct is zero (identical timestamps).
