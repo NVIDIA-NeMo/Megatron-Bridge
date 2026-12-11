@@ -243,6 +243,7 @@ def _kimi_k3_config(*, decoder_pattern: str, pp_blocks: tuple[int, ...], mtp_pat
         # Select the legacy backend until the image carries the upstream fix.
         "TORCH_DIST_USE_NCCL2": 0,
     }
+    cfg.forward_step = "megatron.bridge.training.gpt_step:forward_step"
     return cfg
 
 
