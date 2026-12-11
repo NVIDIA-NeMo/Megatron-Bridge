@@ -21,6 +21,11 @@ with a ``.data`` swap into a pinned host copy. The tensor objects keep their ide
 optimizer's param groups and state dict are keyed by. Host copies are allocated once per engine and
 reused on every later move.
 
+MXFP8 weights keep their bytes in Transformer Engine's quantized tensors, outside the DDP buffers
+(their buffer only receives the parameter all-gather, in the gradient storage). Transformer Engine
+moves them: ``.to("cpu")`` makes a host copy on every move, ``clear()`` frees the GPU side and
+assigning the copy to ``.data`` reloads it.
+
 Gradients are copied to the host only when an accumulation window is open and copied back after the
 reload. With a closed window they are freed and come back zeroed, which is the state a new window
 expects anyway.
@@ -34,6 +39,8 @@ from typing import Any
 
 import torch
 from megatron.core.distributed import DistributedDataParallel
+from megatron.core.fp4_utils import is_nvfp4tensor
+from megatron.core.fp8_utils import is_float8tensor, is_grouped_tensor, is_mxfp8tensor
 from megatron.core.transformer import MegatronModule
 
 
@@ -50,23 +57,44 @@ class HostState:
     hosts: dict[int, torch.Tensor] = field(default_factory=dict)
     # (tensor, original device) for every tensor currently swapped to the host.
     swapped: list[tuple[torch.Tensor, torch.device]] = field(default_factory=list)
+    # (parameter, host copy, bytes) for every MXFP8 weight currently on the host.
+    quantized: list[tuple[torch.nn.Parameter, torch.Tensor, int]] = field(default_factory=list)
 
 
-def check_movable(recipe: Any, optimizer: Any) -> None:
-    """Raise NotImplementedError for configurations whose buffers or optimizer cannot be moved yet."""
+def check_movable(recipe: Any, model: list[MegatronModule]) -> None:
+    """Raise NotImplementedError for configurations whose buffers, optimizer or weights cannot be moved yet."""
     ddp, optim_cfg = recipe.ddp, recipe.optimizer
-    if getattr(ddp, "reuse_grad_buf_for_mxfp8_param_ag", False):
-        # TODO(mxfp8): the all-gather buffer aliases gradient storage and cannot be resized.
-        raise NotImplementedError("cpu()/cuda() with reuse_grad_buf_for_mxfp8_param_ag=True is not supported yet.")
     if getattr(ddp, "nccl_ub", False):
         # TODO(nccl-ub): buffers registered in an NCCL memory pool need their own offload path.
         raise NotImplementedError("cpu()/cuda() with nccl_ub=True is not supported yet.")
     if getattr(optim_cfg, "optimizer_cpu_offload", False):
         # TODO(hdo): HybridDeviceOptimizer places its own state; moving its GPU half corrupts the next step.
         raise NotImplementedError("cpu()/cuda() with optimizer_cpu_offload=True is not supported yet.")
-    if getattr(optim_cfg, "use_precision_aware_optimizer", False):
-        # TODO(precision-aware): master weights live inside FusedAdam's state under other keys.
-        raise NotImplementedError("cpu()/cuda() with use_precision_aware_optimizer=True is not supported yet.")
+    if getattr(optim_cfg, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False):
+        # TODO(precision-aware): in this mode the master weights live inside FusedAdam's state under
+        # other keys. With FP8 weights (delayed scaling aside) MCore keeps the fp32 masters, which move.
+        raise NotImplementedError(
+            "cpu()/cuda() with use_precision_aware_optimizer=True is supported only when MCore keeps the "
+            "fp32 master weights (FP8 weights without delayed scaling, fp32 main params)."
+        )
+    for chunk in model:
+        for parameter in chunk.parameters():
+            if is_grouped_tensor(parameter):
+                # TODO(single-grouped-weight): move MoE expert weights stored as one Transformer Engine
+                # GroupedTensor (its data sits in the tensor's own fields, in any precision).
+                raise NotImplementedError(
+                    "cpu()/cuda() with model.moe_single_grouped_weight=True or "
+                    "model.moe_single_grouped_bias=True is not supported yet."
+                )
+            if is_mxfp8tensor(parameter):
+                continue
+            if is_nvfp4tensor(parameter):
+                # TODO(nvfp4): move NVFP4 weights.
+                raise NotImplementedError("cpu()/cuda() with NVFP4 weights is not supported yet.")
+            if is_float8tensor(parameter):
+                raise NotImplementedError(
+                    f"cpu()/cuda() moves quantized weights in MXFP8 only, got {type(parameter.data).__name__}."
+                )
 
 
 def offload_to_cpu(
@@ -76,6 +104,10 @@ def offload_to_cpu(
 
     Returns the number of GPU bytes released (parameter and gradient buffers, swapped tensors), which
     callers can compare with the drop in ``torch.cuda.memory_allocated``.
+
+    MXFP8 weights are moved by Transformer Engine. ``.to("cpu")`` returns a copy of the weight on the
+    host, still in MXFP8, and leaves the weight on the GPU as it is. ``clear()`` then frees the weight's
+    GPU memory; the parameter itself stays in the model.
     """
     torch.cuda.synchronize()
     released = 0
@@ -93,7 +125,21 @@ def offload_to_cpu(
         # Parameters outside DDP buffers (frozen engines, frozen parameters). Buffer views now have an
         # empty storage and are skipped.
         for parameter in chunk.parameters():
-            if parameter.data.device.type == "cuda" and parameter.data.untyped_storage().size() > 0:
+            if is_mxfp8tensor(parameter):
+                weight = parameter.data
+                copy = weight.to("cpu")
+                if not is_mxfp8tensor(copy):
+                    raise RuntimeError(
+                        f"Transformer Engine returned {type(copy).__name__} for an MXFP8 weight moved to the "
+                        "host; cpu() needs a version whose quantized tensors keep their type in .to(device)."
+                    )
+                nbytes = sum(
+                    t.numel() * t.element_size() for t in weight.get_metadata().values() if isinstance(t, torch.Tensor)
+                )
+                weight.clear()
+                host.quantized.append((parameter, copy, nbytes))
+                released += nbytes
+            elif parameter.data.device.type == "cuda" and parameter.data.untyped_storage().size() > 0:
                 released += _swap_to_host(parameter, host)
     if optimizer is not None:
         for tensor in _optimizer_tensors(optimizer):
@@ -106,7 +152,11 @@ def offload_to_cpu(
 
 def reload_to_cuda(model: list[MegatronModule], host: HostState) -> int:
     """Restore everything moved by ``offload_to_cpu`` (optimizer tensors included, through ``host.swapped``);
-    buffer gradients come back as saved, or zeroed. Returns the number of GPU bytes allocated again."""
+    buffer gradients come back as saved, or zeroed. Returns the number of GPU bytes allocated again.
+
+    For an MXFP8 weight, assigning the host copy to ``parameter.data`` makes Transformer Engine copy it
+    to the GPU and give that copy's storage to the weight. Nothing is quantized again.
+    """
     restored = 0
     for chunk in model:
         if isinstance(chunk, DistributedDataParallel):
@@ -120,16 +170,25 @@ def reload_to_cuda(model: list[MegatronModule], host: HostState) -> int:
         tensor.data = tensor.data.to(device, non_blocking=True)
         restored += tensor.data.numel() * tensor.data.element_size()
     host.swapped.clear()
+    for parameter, copy, nbytes in host.quantized:
+        parameter.data = copy
+        restored += nbytes
+    host.quantized.clear()
     torch.cuda.synchronize()
     return restored
 
 
 def _buffer_bytes(buffer: Any) -> int:
     """Bytes currently held on the GPU by a DDP buffer's parameter and gradient storage."""
+    param, grad = buffer.param_data, buffer.grad_data
     total = 0
-    for data in (buffer.param_data, buffer.grad_data):
-        if data is not None and data.untyped_storage().size() > 0:
-            total += data.numel() * data.element_size()
+    if grad is not None and grad.untyped_storage().size() > 0:
+        total += grad.numel() * grad.element_size()
+        # A buffer of MXFP8 weights gathers them into the gradient storage: count it once.
+        if param is not None and param.untyped_storage().data_ptr() == grad.untyped_storage().data_ptr():
+            return total
+    if param is not None and param.untyped_storage().size() > 0:
+        total += param.numel() * param.element_size()
     return total
 
 

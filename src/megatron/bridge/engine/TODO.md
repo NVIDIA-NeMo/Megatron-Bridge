@@ -238,8 +238,16 @@ the text recipe. Missing:
 - **Export of a value-head engine** (`TODO(value-export)`): the HF causal-LM layout has no slot for the
   head; a critic layout is undefined.
 - **Export of a text-only model through a multimodal source** (`TODO(export)`) raises.
-- **`cpu()`/`cuda()` with** MXFP8 grad-buffer reuse (`TODO(mxfp8)`), `nccl_ub` (`TODO(nccl-ub)`), `optimizer_cpu_offload` (`TODO(hdo)`) or the
-  precision-aware optimizer (`TODO(precision-aware)`) raise.
+- **`cpu()`/`cuda()` with** `nccl_ub` (`TODO(nccl-ub)`), `optimizer_cpu_offload` (`TODO(hdo)`), the
+  precision-aware optimizer when its master weights live in the Adam state (no FP8 weights, or delayed
+  scaling; `TODO(precision-aware)`), NVFP4 weights (`TODO(nvfp4)`), or MoE expert weights or biases
+  stored as one grouped tensor (`model.moe_single_grouped_weight`, `model.moe_single_grouped_bias`;
+  `TODO(single-grouped-weight)`) raise. Quantized weights move in MXFP8 only (through Transformer
+  Engine, with a new host copy on every move); other FP8 formats raise. Expert weights stored one
+  parameter per expert move like any other weight.
+- **`cpu()` with an open accumulation window** raises when MXFP8 weights share the gradient buffer and
+  the parameter gathers are overlapped (`TODO(mxfp8)`): finishing the gathers zeroes the window's
+  gradients. Between updates such an engine moves.
 - **Checkpoint save strategy** (`TODO(checkpoint-config)`): torch_dist with CPU shared-memory staging is
   seeded by hand in `checkpoint.py`; it should come from a Bridge `CheckpointConfig` knob after measuring
   the alternatives.

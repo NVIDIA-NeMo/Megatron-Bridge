@@ -1104,7 +1104,18 @@ class TrainingEngine:
         """
         self._require_open()
         if self._resident:
-            check_movable(self._recipe, self._optimizer)
+            check_movable(self._recipe, self._model)
+            if (
+                self._window.is_open
+                and getattr(self._recipe.ddp, "reuse_grad_buf_for_mxfp8_param_ag", False)
+                and getattr(self._recipe.ddp, "overlap_param_gather", False)
+            ):
+                # TODO(mxfp8): finishing the gathers zeroes the buffer they share with the window's gradients.
+                raise NotImplementedError(
+                    "cpu() during an open accumulation window is not supported with "
+                    "reuse_grad_buf_for_mxfp8_param_ag=True and overlap_param_gather=True: call optim_step or "
+                    "zero_grad first."
+                )
             self._wait_pending_save()
             self._finish_param_gather()
             self._offloaded_bytes = offload_to_cpu(

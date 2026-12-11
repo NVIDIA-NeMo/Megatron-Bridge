@@ -123,11 +123,15 @@ def main() -> None:
         copy_trainable_weights(plain, moved)  # lora_A is random at build time; start both engines alike
     diff0, _ = _param_delta(plain, moved, lr=adam.learning_rate)
     assert diff0 == 0.0, f"engines differ before training: {diff0}"
+    # MXFP8 weights that share the gradient buffer with overlapped gathers cannot move in an open window
+    # yet (cpu() raises): such a recipe only gets the idle move below.
+    ddp = moved.recipe.ddp
+    mid_window_move = not (ddp.reuse_grad_buf_for_mxfp8_param_ag and ddp.overlap_param_gather)
     for chunk in chunks:
         plain.forward_backward(chunk)
     for index, chunk in enumerate(chunks):
         out = moved.forward_backward(chunk)
-        if index == 1 and not args.skip_moves:
+        if index == 1 and not args.skip_moves and mid_window_move:
             _timed_move(moved, "cpu")  # open window: live gradients travel with the engine
             assert moved.device == "cpu"
             try:
