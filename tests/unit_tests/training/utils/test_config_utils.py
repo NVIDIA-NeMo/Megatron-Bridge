@@ -1137,10 +1137,11 @@ class TestBackwardCompatibility:
 
     def test_resolve_target_class_valid(self):
         """Test _resolve_target_class resolves valid class path."""
+        from megatron.bridge.training.config import TrainingConfig
         from megatron.bridge.training.utils.config_utils import _resolve_target_class
 
-        result = _resolve_target_class("megatron.bridge.training.utils.config_utils._ConfigContainerBase")
-        assert result is _ConfigContainerBase
+        result = _resolve_target_class("megatron.bridge.training.config.TrainingConfig")
+        assert result is TrainingConfig
 
     def test_resolve_target_class_invalid(self):
         """Test _resolve_target_class returns None for invalid path."""
