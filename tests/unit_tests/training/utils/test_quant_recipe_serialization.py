@@ -29,7 +29,7 @@ pytestmark = pytest.mark.unit
 
 
 @dataclass
-class _RunConfig(_ConfigContainerBase):
+class RunConfig(_ConfigContainerBase):
     model: GPTModelProvider
 
 
@@ -97,7 +97,7 @@ def _model_provider() -> GPTModelProvider:
 
 def test_quant_recipe_round_trips_through_run_config(tmp_path) -> None:
     run_config_path = tmp_path / "run_config.yaml"
-    _RunConfig(model=_model_provider()).to_yaml(str(run_config_path))
+    RunConfig(model=_model_provider()).to_yaml(str(run_config_path))
 
     serialized = yaml.safe_load(run_config_path.read_text())
     serialized_recipe = serialized["model"]["quant_recipe"]

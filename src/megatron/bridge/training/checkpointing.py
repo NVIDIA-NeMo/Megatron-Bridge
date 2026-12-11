@@ -59,7 +59,6 @@ from megatron.core.fp8_utils import FP8_TENSOR_CLASS, HAVE_TE_FP8_TENSOR_CLASS
 from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.optimizer import DistributedOptimizer, MegatronOptimizer, distrib_optimizer
-from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.transformer import MegatronModule
@@ -123,7 +122,7 @@ from megatron.bridge.training.utils.checkpoint_utils import (
     read_train_state,
 )
 from megatron.bridge.training.utils.log_utils import append_to_progress_log
-from megatron.bridge.training.utils.optimizer_utils import uses_distributed_optimizer
+from megatron.bridge.training.utils.optimizer_utils import uses_distributed_optimizer, uses_layer_wise_optimizer
 from megatron.bridge.training.utils.pg_utils import get_pg_collection
 from megatron.bridge.utils.common_utils import (
     get_rank_safe,
@@ -1397,17 +1396,6 @@ def save_checkpoint(
 
     # Checkpoint name.
     checkpoint_name = get_checkpoint_name(save_dir, train_state.step, release=False)
-
-    # Save LayerWiseDistributedOptimizer state - only for 'torch' (local) checkpoints.
-    # For torch_dist/fsdp_dtensor formats, optimizer state is already included in the
-    # distributed checkpoint via optimizer.sharded_state_dict(), so writing separate
-    # per-rank files is unnecessary and the files would never be loaded on resume.
-    if isinstance(optimizer, LayerWiseDistributedOptimizer) and ckpt_format == "torch":
-        dp_rank = get_data_distribution_group(pg_collection, cfg.model).rank()
-        optim_checkpoint_name = os.path.join(save_dir, f"layer_wise_optimizer_{dp_rank}.pt")
-        ensure_directory_exists(optim_checkpoint_name)
-        if not optimizer.is_stub_optimizer:
-            optimizer.save_state_dict_to_file(optim_checkpoint_name)
 
     async_save_request = None
     if ckpt_cfg.async_save:
@@ -3079,6 +3067,18 @@ def _load_checkpoint_from_path(
             and cfg.checkpoint.load_optim
             and run_config["checkpoint"]["save_optim"]
         ):
+            # MLM #8919 moved legacy Muon's Adam state into a separate DistributedOptimizer.
+            # The old optimizer representation cannot be resumed with the new layout.
+            if (
+                uses_layer_wise_optimizer(cfg.optimizer)
+                and _has_distributed_optimizer(optimizer)
+                and state_dict.get("optimizer") is not None
+                and not _has_distributed_optimizer_state(state_dict["optimizer"])
+            ):
+                raise RuntimeError(
+                    "This checkpoint uses the legacy layer-wise optimizer format, which this MCore version "
+                    "cannot resume. Set checkpoint.load_optim=False to load model weights with a fresh optimizer."
+                )
             gen_sd_optim = optimizer
             gen_sd_opt_param_scheduler = opt_param_scheduler
 
@@ -3393,32 +3393,22 @@ def _load_checkpoint_from_path(
                 and optimizer is not None
                 and not getattr(optimizer, "is_stub_optimizer", False)
             ):
-                if isinstance(optimizer, LayerWiseDistributedOptimizer) and ckpt_type == CheckpointType.LOCAL:
-                    # Local checkpoints save LayerWiseDistributedOptimizer state to a
-                    # separate per-rank file at the base local checkpoint directory rather
-                    # than embedding it in the sharded distributed checkpoint.
-                    # Load it back from that file here.
-                    dp_rank = get_data_distribution_group(pg_collection, cfg.model).rank()
-                    local_ckpt_dir = checkpointing_context["local_checkpoint_manager"].local_ckpt_dir
-                    optim_ckpt_path = os.path.join(local_ckpt_dir, f"layer_wise_optimizer_{dp_rank}.pt")
-                    optimizer.load_state_dict_from_file(optim_ckpt_path)
-                else:
-                    # torch.no_grad() is needed for local checkpoints: the
-                    # DistributedOptimizer copies loaded tensors into main
-                    # params via .copy_(), which fails on leaf Variables that
-                    # require grad without this context.
-                    with (
-                        torch.no_grad(),
-                        hybrid_optimizer_state_loading(optimizer),
-                        memory_efficient_precision_aware_optimizer_state_checkpointing(
-                            optimizer,
-                            enabled=cfg.checkpoint.stage_precision_aware_optimizer_state_on_cpu,
-                        ),
-                    ):
-                        optimizer.load_state_dict(state_dict["optimizer"])
-                    # Direct checkpoint callers also need HDO's loaded working
-                    # copies and advancing CPU/GPU step counters synchronized.
-                    sync_hybrid_device_optimizer_fp32_master_copies(optimizer)
+                # torch.no_grad() is needed for local checkpoints: the
+                # DistributedOptimizer copies loaded tensors into main
+                # params via .copy_(), which fails on leaf Variables that
+                # require grad without this context.
+                with (
+                    torch.no_grad(),
+                    hybrid_optimizer_state_loading(optimizer),
+                    memory_efficient_precision_aware_optimizer_state_checkpointing(
+                        optimizer,
+                        enabled=cfg.checkpoint.stage_precision_aware_optimizer_state_on_cpu,
+                    ),
+                ):
+                    optimizer.load_state_dict(state_dict["optimizer"])
+                # Direct checkpoint callers also need HDO's loaded working
+                # copies and advancing CPU/GPU step counters synchronized.
+                sync_hybrid_device_optimizer_fp32_master_copies(optimizer)
 
             if opt_param_scheduler is not None:
                 if "lr_scheduler" in state_dict:

@@ -387,7 +387,7 @@ environment is limited to Python 3.12–3.14 because upstream GPU packages lack 
 3.15 artifacts. Removing the package metadata bound does not establish runtime
 compatibility with newer interpreters.
 
-On Linux with Python 3.13, uv builds `nvidia-resiliency-ext` 0.7.0 from its pinned
+On Linux with Python 3.13, uv builds `nvidia-resiliency-ext` 0.7.1 from its pinned
 release commit because that release has no Python 3.13 wheel. This build requires
 the CUDA toolkit with CUPTI headers and libraries. Python 3.12 and 3.14 retain the
 published resiliency wheels, which require glibc 2.39 or newer.

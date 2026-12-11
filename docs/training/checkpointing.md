@@ -119,6 +119,8 @@ For model-weight initialization without optimizer, RNG, dataloader, or scheduler
 
 `checkpoint.pretrained_checkpoint` does not load optimizer, RNG, dataloader, or scheduler state. Use `checkpoint.load` for full native Megatron resume.
 
+**Legacy Muon checkpoints:** MCore [#8919](https://github.com/NVIDIA/Megatron-LM/pull/8919) changed the layer-wise optimizer format. Checkpoints written with the old compact Muon layout cannot resume optimizer state. Set `checkpoint.load_optim=False` to load their model weights with a fresh optimizer; this is not an exact training continuation. New checkpoints support normal save/resume.
+
 **PEFT note:** The `ckpt_step` parameter applies only to the `checkpoint.load` path, which is the adapter checkpoint when resuming PEFT. It does not select an iteration under `checkpoint.pretrained_checkpoint`. To use a specific frozen base checkpoint for PEFT, point `checkpoint.pretrained_checkpoint` directly at that `iter_N` directory.
 
 ### Checkpoint Loading Strictness

@@ -93,6 +93,16 @@ def test_language_hand_count_and_model_dispatch(model_config, backward):
     assert model_config.estimate_flops(batch_size=0) == 0
 
 
+def test_dense_mlp_hand_count(model_config):
+    model_config.num_moe_experts = None
+    # Replace two MoE blocks (1152 FLOPs/token) with two dense SwiGLUs (1536).
+    expected = (3856 - 1152 + 1536) * 8 + 16 * 34
+    assert (
+        model_config.estimate_flops(batch_size=1, seqlen_sum=8, seqlen_squared_sum=34, include_backward=False)
+        == expected
+    )
+
+
 def test_detached_indexer_is_forward_only_and_frozen_lookup_keeps_projections(model_config):
     model_config.seq_length = 12
     with pytest.warns(UserWarning, match="dense-attention surrogate"):
