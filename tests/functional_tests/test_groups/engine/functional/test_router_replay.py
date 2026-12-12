@@ -186,7 +186,9 @@ def test_training_replays_the_routing(make_recipe, build, monkeypatch):
     original = RouterReplay.get_replay_topk
 
     def counting(self, *args, **keywords):
-        counts[self.router_replay_action.name] = counts.get(self.router_replay_action.name, 0) + 1
+        # A router without an action routes natively (the MTP head's router is not replayed).
+        if self.router_replay_action is not None:
+            counts[self.router_replay_action.name] = counts.get(self.router_replay_action.name, 0) + 1
         return original(self, *args, **keywords)
 
     monkeypatch.setattr(RouterReplay, "get_replay_topk", counting)
