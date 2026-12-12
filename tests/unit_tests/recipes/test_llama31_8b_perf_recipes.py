@@ -32,8 +32,11 @@ from scripts.common.benchmark_parallelism import data_parallel_size, topology_fr
 from megatron.bridge.perf_recipes.llama import (
     llama31_8b_pretrain_8gpu_gb200_nvfp4_config,
     llama31_8b_pretrain_8gpu_gb300_nvfp4_config,
+    llama31_8b_pretrain_8gpu_vrnvl72_nvfp4_config,
     llama31_8b_pretrain_72gpu_gb200_nvfp4_config,
     llama31_8b_pretrain_72gpu_gb300_nvfp4_config,
+    llama31_8b_pretrain_72gpu_vrnvl72_nvfp4_config,
+    llama31_8b_pretrain_192gpu_gb300_fp8cs_config,
     llama31_8b_pretrain_512gpu_gb200_fp8cs_config,
     llama31_8b_pretrain_512gpu_gb300_fp8cs_config,
 )
@@ -68,6 +71,10 @@ class _MlperfLlama31_8bExpected:
     fp8_param_gather: bool = False
     tp_comm_overlap: bool = False
     fp8_dot_product_attention: bool = False
+    tensor_model_parallel_size: int = 1
+    context_parallel_size: int = 1
+    sequence_parallel: bool = False
+    use_precision_aware_optimizer: bool = False
 
 
 _MLPERF_LLAMA31_8B_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _MlperfLlama31_8bExpected], ...] = (
@@ -130,6 +137,23 @@ _MLPERF_LLAMA31_8B_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _MlperfLl
             tp_comm_bootstrap_backend="mpi",
             load_main_params_from_ckpt=False,
             fp8_dot_product_attention=True,
+            use_precision_aware_optimizer=True,
+        ),
+    ),
+    (
+        llama31_8b_pretrain_8gpu_vrnvl72_nvfp4_config,
+        _MlperfLlama31_8bExpected(
+            global_batch_size=16,
+            micro_batch_size=2,
+            lr=0.0004,
+            min_lr=4e-5,
+            eval_interval=768,
+            eval_iters=64,
+            lr_warmup_iters=16,
+            tp_comm_bootstrap_backend="mpi",
+            load_main_params_from_ckpt=False,
+            fp8_dot_product_attention=True,
+            use_precision_aware_optimizer=True,
         ),
     ),
     (
@@ -145,6 +169,43 @@ _MLPERF_LLAMA31_8B_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _MlperfLl
             tp_comm_bootstrap_backend="mpi",
             load_main_params_from_ckpt=False,
             fp8_dot_product_attention=True,
+            use_precision_aware_optimizer=True,
+        ),
+    ),
+    (
+        llama31_8b_pretrain_72gpu_vrnvl72_nvfp4_config,
+        _MlperfLlama31_8bExpected(
+            global_batch_size=72,
+            micro_batch_size=1,
+            lr=0.0008,
+            min_lr=8e-5,
+            eval_interval=171,
+            eval_iters=15,
+            lr_warmup_iters=64,
+            tp_comm_bootstrap_backend="mpi",
+            load_main_params_from_ckpt=False,
+            fp8_dot_product_attention=True,
+            use_precision_aware_optimizer=True,
+        ),
+    ),
+    (
+        llama31_8b_pretrain_192gpu_gb300_fp8cs_config,
+        _MlperfLlama31_8bExpected(
+            global_batch_size=48,
+            micro_batch_size=1,
+            lr=0.0006,
+            min_lr=6e-5,
+            eval_interval=256,
+            eval_iters=22,
+            lr_warmup_iters=128,
+            tp_comm_bootstrap_backend="mpi",
+            load_main_params_from_ckpt=True,
+            fp8_param_gather=True,
+            tp_comm_overlap=True,
+            tensor_model_parallel_size=2,
+            context_parallel_size=2,
+            sequence_parallel=True,
+            use_precision_aware_optimizer=True,
         ),
     ),
     (
@@ -157,10 +218,13 @@ _MLPERF_LLAMA31_8B_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _MlperfLl
             eval_interval=192,
             eval_iters=16,
             lr_warmup_iters=64,
-            tp_comm_bootstrap_backend="gloo",
+            tp_comm_bootstrap_backend="mpi",
             load_main_params_from_ckpt=True,
             fp8_param_gather=True,
             tp_comm_overlap=True,
+            tensor_model_parallel_size=2,
+            context_parallel_size=4,
+            sequence_parallel=True,
         ),
     ),
 )
@@ -192,11 +256,8 @@ def test_llama31_8b_perf_recipes_apply_common_defaults(
     assert cfg.model.num_query_groups == 8
     assert cfg.model.seq_length == 8192
     assert cfg.model.vocab_size == 128256
-    assert cfg.model.tensor_model_parallel_size == 1
     assert cfg.model.pipeline_model_parallel_size == 1
-    assert cfg.model.context_parallel_size == 1
     assert cfg.model.virtual_pipeline_model_parallel_size is None
-    assert cfg.model.sequence_parallel is False
     assert cfg.model.recompute_modules == ["core_attn"]
     assert cfg.model.cuda_graph_impl == "local"
     assert cfg.model.cuda_graph_scope == ["full_iteration"]
@@ -224,6 +285,9 @@ def test_llama31_8b_mlperf_recipes_pin_layout(
     cfg = recipe_factory()
     is_nvfp4 = "nvfp4" in recipe_factory.__name__
 
+    assert cfg.model.tensor_model_parallel_size == expected.tensor_model_parallel_size
+    assert cfg.model.context_parallel_size == expected.context_parallel_size
+    assert cfg.model.sequence_parallel is expected.sequence_parallel
     assert cfg.train.global_batch_size == expected.global_batch_size
     assert cfg.train.micro_batch_size == expected.micro_batch_size
     assert cfg.optimizer.lr == pytest.approx(expected.lr)
@@ -234,7 +298,9 @@ def test_llama31_8b_mlperf_recipes_pin_layout(
     assert cfg.validation.eval_micro_batch_size == expected.micro_batch_size
     assert cfg.scheduler.lr_warmup_iters == expected.lr_warmup_iters
     assert cfg.model.tp_comm_bootstrap_backend == expected.tp_comm_bootstrap_backend
-    assert cfg.load_main_params_from_ckpt is expected.load_main_params_from_ckpt
+    assert cfg.checkpoint.load_main_params_from_ckpt is expected.load_main_params_from_ckpt
+    if expected.use_precision_aware_optimizer:
+        assert cfg.optimizer.use_precision_aware_optimizer is True
     assert cfg.ddp.fp8_param_gather is expected.fp8_param_gather
     assert cfg.model.tp_comm_overlap is expected.tp_comm_overlap
     assert cfg.mixed_precision.fp8_dot_product_attention is expected.fp8_dot_product_attention

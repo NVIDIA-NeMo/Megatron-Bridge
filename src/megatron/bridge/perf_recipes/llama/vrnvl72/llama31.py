@@ -18,10 +18,58 @@ from megatron.bridge.perf_recipes.llama.common import (
     ConfigContainer,
 )
 from megatron.bridge.perf_recipes.llama.gb300.llama31 import (
+    llama31_8b_pretrain_8gpu_gb300_nvfp4_config,
+    llama31_8b_pretrain_72gpu_gb300_nvfp4_config,
     llama31_405b_pretrain_256gpu_gb300_bf16_config,
     llama31_405b_pretrain_256gpu_gb300_fp8mx_config,
     llama31_405b_pretrain_256gpu_gb300_nvfp4_config,
 )
+
+
+def llama31_8b_pretrain_8gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
+    """Llama3.1 8B pretrain: 8x VRNVL72, NVFP4 (alias of GB300)."""
+    cfg = llama31_8b_pretrain_8gpu_gb300_nvfp4_config()
+    # Keep process settings next to the recipe so users can see the exact benchmark environment.
+    cfg.env_vars = {
+        **COMMON_PERF_ENV_VARS,
+        # CUDA stream scheduling for this model and parallel layout.
+        "CUDA_DEVICE_MAX_CONNECTIONS": 1,
+        # CUDA graph and allocator behavior for this recipe.
+        "NCCL_GRAPH_REGISTER": 0,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
+        # NCCL user-buffer and launch settings.
+        "NCCL_NVLS_ENABLE": 0,
+        # Transformer Engine overlap settings for this model.
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
+        # NVFP4 fast-math path.
+        "NVTE_USE_FAST_MATH": 0,
+    }
+    return cfg
+
+
+def llama31_8b_pretrain_72gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
+    """Llama3.1 8B pretrain: 72x VRNVL72, NVFP4 (alias of GB300)."""
+    cfg = llama31_8b_pretrain_72gpu_gb300_nvfp4_config()
+    # Keep process settings next to the recipe so users can see the exact benchmark environment.
+    cfg.env_vars = {
+        **COMMON_PERF_ENV_VARS,
+        # CUDA stream scheduling for this model and parallel layout.
+        "CUDA_DEVICE_MAX_CONNECTIONS": 1,
+        # CUDA graph and allocator behavior for this recipe.
+        "NCCL_GRAPH_REGISTER": 0,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
+        # NCCL user-buffer and launch settings.
+        "NCCL_NVLS_ENABLE": 0,
+        # Transformer Engine overlap settings for this model.
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
+        # NVFP4 fast-math path.
+        "NVTE_USE_FAST_MATH": 0,
+    }
+    return cfg
 
 
 def llama31_405b_pretrain_256gpu_vrnvl72_bf16_config() -> ConfigContainer:

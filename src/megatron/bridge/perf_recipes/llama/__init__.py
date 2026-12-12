@@ -120,6 +120,7 @@ from megatron.bridge.perf_recipes.llama.gb300.llama3 import (
 from megatron.bridge.perf_recipes.llama.gb300.llama31 import (
     llama31_8b_pretrain_8gpu_gb300_nvfp4_config,
     llama31_8b_pretrain_72gpu_gb300_nvfp4_config,
+    llama31_8b_pretrain_192gpu_gb300_fp8cs_config,
     llama31_8b_pretrain_512gpu_gb300_fp8cs_config,
     llama31_405b_pretrain_128gpu_gb300_bf16_config,
     llama31_405b_pretrain_128gpu_gb300_fp8cs_config,
@@ -170,6 +171,8 @@ from megatron.bridge.perf_recipes.llama.vrnvl72.llama3 import (
     llama3_70b_pretrain_64gpu_vrnvl72_nvfp4_config,
 )
 from megatron.bridge.perf_recipes.llama.vrnvl72.llama31 import (
+    llama31_8b_pretrain_8gpu_vrnvl72_nvfp4_config,
+    llama31_8b_pretrain_72gpu_vrnvl72_nvfp4_config,
     llama31_405b_pretrain_256gpu_vrnvl72_bf16_config,
     llama31_405b_pretrain_256gpu_vrnvl72_fp8mx_config,
     llama31_405b_pretrain_256gpu_vrnvl72_nvfp4_config,

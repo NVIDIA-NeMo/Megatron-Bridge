@@ -52,12 +52,17 @@ _MLPERF_NVFP4_RECIPES_WITHOUT_FAST_MATH = {
     "llama31_8b_pretrain_8gpu_gb300_nvfp4_config",
     "llama31_8b_pretrain_72gpu_gb200_nvfp4_config",
     "llama31_8b_pretrain_72gpu_gb300_nvfp4_config",
+    "llama31_8b_pretrain_8gpu_vrnvl72_nvfp4_config",
+    "llama31_8b_pretrain_72gpu_vrnvl72_nvfp4_config",
     "llama2_70b_peft_8gpu_gb300_nvfp4_config",
     "llama2_70b_peft_8gpu_vrnvl72_nvfp4_config",
 }
-# The MLPerf Llama 2 70B LoRA config keeps CUDA_DEVICE_MAX_CONNECTIONS=1 on every system, including VR200.
+# The MLPerf Llama 2 70B LoRA and Llama 3.1 8B configs keep CUDA_DEVICE_MAX_CONNECTIONS=1 on every system,
+# including VR200.
 _VRNVL72_SINGLE_CUDA_CONNECTION_RECIPES = {
     "llama2_70b_peft_8gpu_vrnvl72_nvfp4_config",
+    "llama31_8b_pretrain_8gpu_vrnvl72_nvfp4_config",
+    "llama31_8b_pretrain_72gpu_vrnvl72_nvfp4_config",
 }
 _VRNVL72_CUDNN_LAYERNORM_RECIPES = {
     "deepseek_v3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config",
