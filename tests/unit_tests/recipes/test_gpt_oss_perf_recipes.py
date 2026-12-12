@@ -34,10 +34,12 @@ from megatron.bridge.perf_recipes.gpt_oss import (
     gpt_oss_20b_pretrain_8gpu_gb200_nvfp4_config,
     gpt_oss_20b_pretrain_8gpu_gb300_fp8mx_config,
     gpt_oss_20b_pretrain_8gpu_gb300_nvfp4_config,
+    gpt_oss_20b_pretrain_64gpu_gb300_fp8mx_config,
     gpt_oss_20b_pretrain_72gpu_gb200_fp8mx_config,
     gpt_oss_20b_pretrain_72gpu_gb200_nvfp4_config,
     gpt_oss_20b_pretrain_72gpu_gb300_fp8mx_config,
     gpt_oss_20b_pretrain_72gpu_gb300_nvfp4_config,
+    gpt_oss_20b_pretrain_192gpu_gb300_fp8mx_config,
     gpt_oss_20b_pretrain_512gpu_gb200_fp8mx_config,
     gpt_oss_20b_pretrain_512gpu_gb300_fp8mx_config,
 )
@@ -51,6 +53,13 @@ from tests.unit_tests.recipes.recipe_test_utils import (
 pytestmark = pytest.mark.unit
 
 _TE_GRAPH_SCOPE = ["attn", "moe_router", "moe_preprocess"]
+# The MLPerf GB300 runs at these scales leave NCCL user buffers for DP communication off.
+_NCCL_UB_DISABLED_RECIPES = frozenset(
+    {
+        "gpt_oss_20b_pretrain_192gpu_gb300_fp8mx_config",
+        "gpt_oss_20b_pretrain_512gpu_gb300_fp8mx_config",
+    }
+)
 _GPT_OSS_PACKAGE = importlib.import_module("megatron.bridge.perf_recipes.gpt_oss")
 _GPT_OSS_20B_RECIPES = tuple(
     factory for factory in discover_recipe_factories(_GPT_OSS_PACKAGE) if "_20b_" in factory.__name__
@@ -200,7 +209,29 @@ _MLPERF_GB200_GB300_20B_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             lr_warmup_iters=256,
             cuda_graph_impl="local",
             hybridep_ranks=1,
-            moe_expert_rank_capacity_factor=1.5,
+            moe_expert_rank_capacity_factor=1.2,
+            average_in_collective=True,
+        ),
+    ),
+    (
+        gpt_oss_20b_pretrain_64gpu_gb300_fp8mx_config,
+        _MlperfGptOss20bExpected(
+            tp=1,
+            cp=1,
+            ep=1,
+            etp=1,
+            sequence_parallel=False,
+            global_batch_size=64,
+            micro_batch_size=1,
+            lr=0.001,
+            min_lr=1e-4,
+            eval_interval=192,
+            eval_iters=16,
+            lr_warmup_iters=192,
+            cuda_graph_impl="local",
+            hybridep_ranks=1,
+            moe_expert_rank_capacity_factor=2,
+            average_in_collective=True,
         ),
     ),
     (
@@ -262,6 +293,26 @@ _MLPERF_GB200_GB300_20B_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
         ),
     ),
     (
+        gpt_oss_20b_pretrain_192gpu_gb300_fp8mx_config,
+        _MlperfGptOss20bExpected(
+            tp=2,
+            cp=2,
+            ep=8,
+            etp=1,
+            sequence_parallel=True,
+            global_batch_size=48,
+            micro_batch_size=1,
+            lr=0.00045,
+            min_lr=4.5e-5,
+            eval_interval=256,
+            eval_iters=22,
+            lr_warmup_iters=128,
+            cuda_graph_impl="local",
+            hybridep_ranks=8,
+            moe_expert_rank_capacity_factor=7,
+        ),
+    ),
+    (
         gpt_oss_20b_pretrain_512gpu_gb300_fp8mx_config,
         _MlperfGptOss20bExpected(
             tp=2,
@@ -312,7 +363,7 @@ def test_gpt_oss_20b_perf_recipes_apply_common_defaults(
     assert cfg.model.moe_flex_dispatcher_backend == "hybridep"
     assert cfg.ddp.data_parallel_sharding_strategy == "optim_grads_params"
     assert cfg.ddp.fsdp_double_buffer is True
-    assert cfg.ddp.nccl_ub is True
+    assert cfg.ddp.nccl_ub is (recipe_factory.__name__ not in _NCCL_UB_DISABLED_RECIPES)
     assert cfg.ddp.overlap_param_gather is True
     assert cfg.optimizer.overlap_param_gather is False
     assert cfg.rng.te_rng_tracker is True

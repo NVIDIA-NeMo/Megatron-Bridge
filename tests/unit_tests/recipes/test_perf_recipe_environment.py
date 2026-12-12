@@ -60,6 +60,7 @@ _VRNVL72_CUDNN_LAYERNORM_RECIPES = {
     "deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config",
     "gpt_oss_20b_pretrain_8gpu_vrnvl72_fp8mx_config",
     "gpt_oss_20b_pretrain_8gpu_vrnvl72_nvfp4_config",
+    "gpt_oss_20b_pretrain_64gpu_vrnvl72_fp8mx_config",
     "gpt_oss_20b_pretrain_64gpu_vrnvl72_nvfp4_config",
     "kimi_k2_pretrain_256gpu_vrnvl72_fp8mx_config",
     "llama3_70b_pretrain_64gpu_vrnvl72_bf16_config",
