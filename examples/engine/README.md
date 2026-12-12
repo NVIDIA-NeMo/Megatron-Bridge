@@ -20,8 +20,13 @@ on GB300 up to 131072 tokens). `TrainingEngine.from_recipe` is used only on the 
 way the world size must be a multiple of the recipe's minimum GPU count (`recipes.min_gpus`: TP x PP x CP
 and ETP x EP x PP both have to divide it; 16 for this recipe), and the extra GPUs become data parallelism.
 
-The SFT, scoring and gate examples read an offline-packed parquet (`input_ids`, `seq_start_id`,
-`loss_mask` per row); the RL examples read the DAPO-Math-17k parquet (`prompt`, `reward_model`).
+The SFT example reads an offline-packed parquet (`input_ids`, `seq_start_id`, `loss_mask` per row);
+the RL examples read the DAPO-Math-17k parquet (`prompt`, `reward_model`).
+
+The engine's checks (scoring contract, gradient accumulation, `cpu()` / `cuda()`, the RL losses,
+losses on the raw logits, LoRA, save, resume and export) are pytest tests in
+`tests/functional_tests/test_groups/engine`: `functional/` runs on a reduced model on 4 GPUs, `recipe/`
+on a recipe as shipped.
 
 Environment that every run needs:
 
@@ -54,17 +59,6 @@ memory was released. Extra: `--skip-reference`; trailing `key=value` pairs are r
 `TrainingEngine(model, seq_length=..., overrides=...)`, the `key=value` pairs becoming the constructor's
 `overrides` dict.
 
-### `score_packed_parquet.py` (`forward_only` contract)
-
-Scores the first `--num-packs` rows with `forward_only`, in gathered and local mode and in reversed
-order, checks the three agree, and prints the mean NLL for comparison with the baseline validation
-loss. `--with-trainable` repeats the scoring on a trainable engine and checks its gradient buffers
-stay zero.
-
-```bash
-... score_packed_parquet.py --parquet /data/packed/training.parquet --num-packs 8 --with-trainable
-```
-
 ### `sft_from_recipe.py` (SFT, checkpoints, export)
 
 Engine-driven SFT on packed data, logged to W&B. Each step consumes `--packs-per-step` rows in
@@ -81,59 +75,6 @@ takes the value per step.
 - `--export-dir DIR` writes an HF checkpoint at the end and verifies it. With `--lora-rank` it also
   writes and checks an adapter-only export in `DIR-adapter`, which records `--base-model-name-or-path`
   (the HF model `--checkpoint` holds) as the adapters' base.
-- `--check-accumulation` runs the strict accumulation gate instead: one update as 1 call versus 4
-  calls from identical state, comparing gradient buffers, gradient norms and master parameters.
-
-### `rl_loss_smoke.py` (RL losses on the real model)
-
-Synthetic RL fields on SFT packs. `--output-head lm` runs `ppo_clip` and `importance_sampling`
-(with truncated importance sampling and the k3 KL term); `--output-head value` builds a value-head
-critic from the same recipe and runs `value_loss` plain and clipped.
-
-```bash
-... rl_loss_smoke.py --parquet /data/packed/training.parquet --packs-per-step 8 --output-head lm
-... rl_loss_smoke.py --parquet /data/packed/training.parquet --packs-per-step 8 --output-head value
-```
-
-### `movement_gate.py` (`cpu()` / `cuda()`)
-
-Two engines accumulate the same four calls; the second is moved to host memory mid-window while a
-frozen reference engine is built, scores the same packs and is closed, then comes back. The update
-must match the uninterrupted engine. It also checks that the GPU allocation drops by exactly what the
-engine reports it moved and prints transfer times.
-
-```bash
-NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... movement_gate.py --parquet /data/packed/training.parquet --packs-per-step 8
-```
-
-### `router_replay_gate.py` (rollout routing replay)
-
-One small vllm rollout with `enable_return_routed_experts`, then on a policy built with
-`recipe.router_replay=True`: logprobs with native and with replayed routing and their gap to vllm's
-logprobs; the overlap between the routing the policy's own routers record and the prepared
-`routed_experts` (a token-order bug would drop it to about topk / num_experts); replaying the policy's
-own recorded routing must reproduce the native logprobs and, through `forward_backward` with one
-call and with four, the native gradient norm; and with vllm's routing the gradient must be the same
-with and without MoE recompute in the backward (the queued replay). Prints `ROUTER REPLAY GATE PASSED`.
-
-```bash
-NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... router_replay_gate.py --parquet /data/dapo-math/data/dapo-math-17k.parquet \
-    --rounds 1 --prompts-per-round 8 --group-size 2 --max-tokens 2048
-```
-
-### `logits_loss_gate.py` (losses on the raw logits)
-
-Losses run with `forward_backward(return_logits=True)` receive `ModelOutput.logits` and score token
-ids themselves (here with `VocabParallelLogProbs`, defined in the script). On one engine whose weights never change, the loss sum and the gradient
-buffers of the plain cross entropy must be reproduced by a cross entropy computed from the logits and
-by one written across the target and candidate ids, which the Datums carry as a `[T, K]`
-`loss_inputs` tensor; a loss on another id must give a different gradient. Prints
-`LOGITS LOSS GATE PASSED`.
-
-```bash
-NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... logits_loss_gate.py --parquet /data/packed/validation.parquet \
-    --num-packs 4 --num-candidates 16
-```
 
 ### `refit_vllm.py` (refit to vllm on other GPUs: performance and accuracy)
 

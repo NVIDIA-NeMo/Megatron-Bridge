@@ -25,14 +25,8 @@ With a LoRA engine, ``--check-resume-guards ROOT`` adds two resume checks: right
 the run, a save to ``ROOT`` must be what a following ``load_state(ROOT)`` restores, although an earlier
 save to ``ROOT`` was already loaded in the same process.
 
-``--check-accumulation`` instead builds two engines from the same checkpoint and applies one update to
-each from the same packs, as one call and as four calls, then compares the accumulated gradient buffers
-before the step, the gradient norms, and the resulting parameters (the strict accumulation gate). The
-buffer comparison is the decisive one: a first Adam step is sign-only, so parameters alone would not
-tell gradients of equal norm and sign apart. The strict comparison uses ``PackReplayEngine``,
-whose ``preprocess`` keeps each original parquet pack as one microbatch, so both paths run identical
-microbatches and only the accumulation mechanics differ; the default re-packing engine is compared
-too, as an indication of bf16 noise from different packing.
+``PackReplayEngine`` shows how to override ``preprocess``: it keeps each original parquet pack as one
+microbatch instead of letting the engine pack the Datums of a call itself.
 """
 
 from __future__ import annotations
@@ -49,15 +43,7 @@ import pyarrow.parquet as pq
 import torch
 
 import megatron.bridge.engine.recipes as recipes
-from megatron.bridge.engine import (
-    AdamParams,
-    Datum,
-    LoraConfig,
-    NormalizationPolicy,
-    PreparedMicrobatch,
-    TrainingEngine,
-    check_datums,
-)
+from megatron.bridge.engine import AdamParams, Datum, LoraConfig, PreparedMicrobatch, TrainingEngine, check_datums
 from megatron.bridge.engine.batching import assign_to_dp_ranks, filler_microbatch, pack_sequences, shard_for_cp
 from megatron.bridge.engine.datum import LORA_EXPERT_ADAPTER_LAYOUTS
 from megatron.bridge.utils.common_utils import print_rank_0
@@ -126,13 +112,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--wandb-project", default=None)
     parser.add_argument("--wandb-entity", default=None)
     parser.add_argument("--wandb-name", default=None)
-    parser.add_argument("--check-accumulation", action="store_true")
-    parser.add_argument(
-        "--normalization",
-        choices=("token_mean", "sample_mean", "none"),
-        default="token_mean",
-        help="What --check-accumulation divides the main gradients by (engine.normalization)",
-    )
     parser.add_argument("--save-at", type=int, default=0, help="Save an engine checkpoint after this step (0: never)")
     parser.add_argument("--save-dir", default=None, help="Checkpoint root for --save-at")
     parser.add_argument("--async-save", action="store_true", help="Use the asynchronous save for --save-at")
@@ -157,11 +136,6 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         metavar="ROOT",
         help="With --resume-from and --lora-rank: check the LoRA-settings refusal and a reload after a newer save",
-    )
-    parser.add_argument(
-        "--check-disable-adapters",
-        action="store_true",
-        help="LoRA gate: after --iters updates, adapters-off scores must equal a frozen engine on the same base",
     )
     return parser.parse_args()
 
@@ -193,22 +167,6 @@ def check_lora_settings_guard(engine: TrainingEngine, path: str) -> None:
         peft.alpha = alpha
     assert engine.step == updates, f"the refused load moved the update count to {engine.step}"
     print_rank_0("[guard] load_state refused other LoRA settings before reading: PASSED")
-
-
-def copy_trainable_weights(source: TrainingEngine, target: TrainingEngine) -> None:
-    """Give ``target`` the trainable weights of ``source`` and refresh its optimizer's fp32 masters from them.
-
-    The two-engine gates need identical starting states. Base weights come from the checkpoint, but LoRA's
-    lora_A is drawn from the RNG at build time, and the second engine built in a process draws other values.
-    """
-    with torch.no_grad():
-        for chunk_source, chunk_target in zip(source.model, target.model):
-            pairs = zip(chunk_source.named_parameters(), chunk_target.named_parameters())
-            for (name_source, p_source), (name_target, p_target) in pairs:
-                assert name_source == name_target, f"parameter order differs: {name_source} vs {name_target}"
-                if p_source.requires_grad:
-                    p_target.copy_(p_source)
-    target.optimizer.reload_model_params()
 
 
 def check_adapter_export(engine: TrainingEngine, adapter_dir: str, base_model_name_or_path: str) -> None:
@@ -264,54 +222,6 @@ def check_adapter_export(engine: TrainingEngine, adapter_dir: str, base_model_na
         assert not missing and not extra, f"stream and file disagree: {len(missing)} missing, {len(extra)} extra"
         assert max_diff == 0.0, f"streamed and written adapters differ by {max_diff}"
     print_rank_0("ADAPTER EXPORT CHECK PASSED")
-
-
-def _max_abs_diff(a: list[torch.Tensor], b: list[torch.Tensor]) -> tuple[float, float]:
-    """Max and mean |a - b| over every token of every Datum (scores are identical on every rank)."""
-    deltas = torch.cat([(x.float() - y.float()).abs().flatten() for x, y in zip(a, b)])
-    return deltas.max().item(), deltas.mean().item()
-
-
-def check_disable_adapters(args: argparse.Namespace, recipe) -> None:
-    """LoRA gate: ``forward_only(disable_adapters=True)`` scores exactly what a frozen engine on the base scores.
-
-    Before any update lora_B is zero, so adapters on and off must already agree exactly. After ``--iters``
-    updates at the constant rate ``--max-lr`` they must differ with the adapters on, and the adapters-off
-    scores must still equal a separately built frozen engine on the same checkpoint, token for token.
-    """
-    if not args.lora_rank:
-        raise SystemExit("--check-disable-adapters needs --lora-rank")
-    batches = iter_pack_batches(args.parquet, args.packs_per_step)
-    scoring = next(batches)
-    policy = TrainingEngine.from_recipe(
-        recipe, checkpoint_path=args.checkpoint, trainable=True, lora=lora_config(args)
-    )
-    on = policy.forward_only(scoring).logprobs
-    off = policy.forward_only(scoring, disable_adapters=True).logprobs
-    initial_max, _ = _max_abs_diff(on, off)
-    print_rank_0(f"[adapters] before any update: max |on - off|={initial_max:.3e}")
-    assert initial_max == 0.0, "zero-initialized adapters changed the scores"
-    for step in range(1, args.iters + 1):
-        outs = [policy.forward_backward(chunk) for chunk in _chunks(next(batches), args.calls_per_step)]
-        result = policy.optim_step(AdamParams(learning_rate=args.max_lr, weight_decay=args.weight_decay))
-        loss = sum(o.loss_sum for o in outs) / max(sum(o.num_loss_tokens for o in outs), 1)
-        print_rank_0(f"[adapters] update {step}: lm loss {loss:.4f} grad_norm {result['grad_norm']:.4f}")
-        assert result["update_successful"], f"update {step} was skipped"
-    on = policy.forward_only(scoring).logprobs
-    off = policy.forward_only(scoring, disable_adapters=True).logprobs
-    frozen = TrainingEngine.from_recipe(recipe, checkpoint_path=args.checkpoint, trainable=False)
-    base = frozen.forward_only(scoring).logprobs
-    frozen.close()
-    off_max, off_mean = _max_abs_diff(off, base)
-    on_max, on_mean = _max_abs_diff(on, base)
-    print_rank_0(
-        f"[adapters] after {args.iters} updates: adapters off vs frozen engine max={off_max:.3e} mean={off_mean:.3e}; "
-        f"adapters on vs frozen engine max={on_max:.3e} mean={on_mean:.3e}"
-    )
-    assert off_max == 0.0, f"adapters-off scores differ from the frozen engine by up to {off_max}"
-    assert on_max > 0.0, "trained adapters did not change any score"
-    policy.close()
-    print_rank_0("DISABLE ADAPTERS GATE PASSED")
 
 
 def check_export(engine: TrainingEngine, export_dir: str) -> None:
@@ -411,126 +321,6 @@ def _chunks(datums: list[Datum], n: int) -> list[list[Datum]]:
     return chunks
 
 
-def _master_params(engine: TrainingEngine) -> list[torch.Tensor]:
-    """FP32 master shards of the distributed optimizer (fall back to model parameters)."""
-    optimizer = engine.optimizer
-    inner = getattr(optimizer, "chained_optimizers", [optimizer])
-    shards = [t for opt in inner for group in getattr(opt, "shard_fp32_from_float16_groups", []) for t in group]
-    return shards or [p.detach() for p in engine.model[0].parameters()]
-
-
-def _param_delta(a: TrainingEngine, b: TrainingEngine, *, lr: float) -> tuple[float, float]:
-    """Over all FP32 master parameters, reduced over ranks: max |a - b| and the fraction of elements whose
-    update differs materially (by more than 10% of an Adam step, i.e. a different update direction)."""
-    diff = torch.zeros((), device="cuda")
-    differing = torch.zeros((), device="cuda", dtype=torch.float64)
-    total = torch.zeros((), device="cuda", dtype=torch.float64)
-    for pa, pb in zip(_master_params(a), _master_params(b)):
-        delta = (pa.detach().float() - pb.detach().float()).abs()
-        diff = torch.maximum(diff, delta.max())
-        differing += (delta > 0.1 * lr).sum()
-        total += delta.numel()
-    torch.distributed.all_reduce(diff, op=torch.distributed.ReduceOp.MAX)
-    torch.distributed.all_reduce(differing)
-    torch.distributed.all_reduce(total)
-    return diff.item(), (differing / total).item()
-
-
-def _grad_delta(a: TrainingEngine, b: TrainingEngine) -> tuple[float, float]:
-    """Over the accumulated FP32 gradient buffers (``main_grad`` of every parameter, dense and expert):
-    max |a - b| after summing each parameter's difference over the group DDP reduces it over, and that
-    difference relative to the largest reduced gradient entry.
-
-    Summing the difference over the data-parallel group (DP x CP for dense parameters, expert-DP for
-    expert parameters) makes the comparison independent of which DP replica held which microbatch,
-    so it is valid for the pack-replay engine and the re-packing engine alike."""
-    groups = a.process_groups
-    diff = torch.zeros((), device="cuda")
-    scale = torch.zeros((), device="cuda")
-    for chunk_a, chunk_b in zip(a.model, b.model):
-        for pa, pb in zip(chunk_a.parameters(), chunk_b.parameters()):
-            ga, gb = getattr(pa, "main_grad", None), getattr(pb, "main_grad", None)
-            if ga is None or gb is None:
-                assert ga is None and gb is None, "gradient buffers differ in layout"
-                continue
-            group = groups.dp_cp if getattr(pa, "allreduce", True) else groups.expt_dp
-            delta = ga.float() - gb.float()
-            total = ga.float().clone()
-            if group is not None and group.size() > 1:
-                torch.distributed.all_reduce(delta, group=group)
-                torch.distributed.all_reduce(total, group=group)
-            diff = torch.maximum(diff, delta.abs().max())
-            scale = torch.maximum(scale, total.abs().max())
-    torch.distributed.all_reduce(diff, op=torch.distributed.ReduceOp.MAX)
-    torch.distributed.all_reduce(scale, op=torch.distributed.ReduceOp.MAX)
-    return diff.item(), (diff / scale.clamp(min=1e-30)).item()
-
-
-def _compare_one_vs_four(
-    args: argparse.Namespace, recipe, engine_cls: type[TrainingEngine], datums: list[Datum], label: str
-) -> tuple[float, float, float, float]:
-    """Apply one update from identical state as 1 call and as 4 calls.
-
-    Returns (grad rel diff, grad-norm rel diff, max param diff, fraction of params with a different update)."""
-    adam = AdamParams(learning_rate=args.max_lr, weight_decay=args.weight_decay)
-    lora = lora_config(args)
-    one = engine_cls.from_recipe(recipe, checkpoint_path=args.checkpoint, trainable=True, lora=lora)
-    four = engine_cls.from_recipe(recipe, checkpoint_path=args.checkpoint, trainable=True, lora=lora)
-    one.normalization = four.normalization = NormalizationPolicy(args.normalization)
-    if lora is not None:
-        copy_trainable_weights(one, four)
-    diff0, _ = _param_delta(one, four, lr=adam.learning_rate)
-    assert diff0 == 0.0, f"engines differ before training: {diff0}"
-
-    out1 = one.forward_backward(datums)
-    outs4 = [four.forward_backward(chunk) for chunk in _chunks(datums, 4)]
-    grad_diff, grad_rel = _grad_delta(one, four)
-    print_rank_0(f"[accum:{label}] DP-reduced grad sums: max |diff|={grad_diff:.3e} (relative {grad_rel:.3e})")
-    step1 = one.optim_step(adam)
-    step4 = four.optim_step(adam)
-    tokens4 = sum(o.num_loss_tokens for o in outs4)
-    loss4 = sum(o.loss_sum for o in outs4)
-    print_rank_0(
-        f"[accum:{label}] 1 call : loss_sum={out1.loss_sum:.4f} tokens={out1.num_loss_tokens} "
-        f"grad_norm={step1['grad_norm']:.6f} mtp_grad_norm={step1.get('mtp_grad_norm', float('nan')):.6f}"
-    )
-    print_rank_0(
-        f"[accum:{label}] 4 calls: loss_sum={loss4:.4f} tokens={tokens4} grad_norm={step4['grad_norm']:.6f} "
-        f"mtp_grad_norm={step4.get('mtp_grad_norm', float('nan')):.6f}"
-    )
-    assert out1.num_loss_tokens == tokens4, "token counts differ between 1-call and 4-call accumulation"
-    assert step1["update_successful"] and step4["update_successful"]
-    rel = abs(step1["grad_norm"] - step4["grad_norm"]) / max(step1["grad_norm"], 1e-12)
-    diff, fraction = _param_delta(one, four, lr=adam.learning_rate)
-    print_rank_0(
-        f"[accum:{label}] grad_norm rel diff={rel:.3e}; max |master param diff|={diff:.3e} "
-        f"(2*lr={2 * adam.learning_rate:.1e}); fraction with a different update={fraction:.3e}"
-    )
-    one.close()
-    four.close()
-    return grad_rel, rel, diff, fraction
-
-
-def check_accumulation(args: argparse.Namespace, recipe) -> None:
-    """Strict gate on identical microbatches (pack replay), plus the re-packing comparison for information."""
-    datums = next(iter_pack_batches(args.parquet, args.packs_per_step))
-    grad_rel, rel, diff, fraction = _compare_one_vs_four(args, recipe, PackReplayEngine, datums, "same-packs")
-    model = recipe.model
-    if (getattr(model, "mtp_num_layers", None) or 0) > 0 and not getattr(model, "mtp_detach_heads", False):
-        # TODO(coupled-mtp-variation): two engines with a coupled MTP head can differ by 1.5e-4 here; the
-        # cause is not known (engine TODO.md, open investigations).
-        grad_limit = 5e-4
-    else:
-        grad_limit = 1e-4
-    assert grad_rel < grad_limit, (
-        f"reduced gradients differ by {grad_rel:.3e} (relative) on identical microbatches (limit {grad_limit:.0e})"
-    )
-    assert rel < 1e-4, f"grad norm differs by {rel:.3e} on identical microbatches"
-    assert fraction < 1e-5, f"{fraction:.3e} of elements took a different update on identical microbatches"
-    _compare_one_vs_four(args, recipe, TrainingEngine, datums, "repacked")
-    print_rank_0("ACCUMULATION GATE PASSED")
-
-
 def train(args: argparse.Namespace, recipe) -> None:
     """The engine-driven reproduction of the baseline schedule."""
     adapter_export = bool(args.export_dir and args.lora_rank and args.lora_expert_adapters != "outer_shared")
@@ -622,12 +412,7 @@ def main() -> None:
     args = _parse_args()
     recipe = getattr(recipes, args.recipe)(**json.loads(args.recipe_kwargs))
     recipes.apply_recipe_overrides(recipe, json.loads(args.overrides))
-    if args.check_accumulation:
-        check_accumulation(args, recipe)
-    elif args.check_disable_adapters:
-        check_disable_adapters(args, recipe)
-    else:
-        train(args, recipe)
+    train(args, recipe)
     torch.distributed.barrier()
     torch.distributed.destroy_process_group()
 
