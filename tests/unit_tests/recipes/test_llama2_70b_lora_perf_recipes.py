@@ -34,8 +34,11 @@ from megatron.bridge.perf_recipes.llama import (
     llama2_70b_peft_4gpu_gb300_fp8ds_config,
     llama2_70b_peft_8gpu_gb200_fp8ds_config,
     llama2_70b_peft_8gpu_gb300_fp8ds_config,
+    llama2_70b_peft_8gpu_gb300_nvfp4_config,
+    llama2_70b_peft_8gpu_vrnvl72_nvfp4_config,
     llama2_70b_peft_72gpu_gb200_fp8ds_config,
     llama2_70b_peft_72gpu_gb300_fp8ds_config,
+    llama2_70b_peft_72gpu_vrnvl72_fp8ds_config,
     llama2_70b_peft_512gpu_gb200_fp8ds_config,
     llama2_70b_peft_512gpu_gb300_fp8ds_config,
 )
@@ -71,6 +74,7 @@ class _MlperfLlama2_70bLoraExpected:
     fp8_param_gather: bool
     seed: int
     cpu_offloading_num_layers: int | None = None
+    start_eval_at_iter: int | None = None
 
 
 _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _MlperfLlama2_70bLoraExpected], ...] = (
@@ -159,6 +163,7 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             cpu_offloading=False,
             fp8_param_gather=True,
             seed=10710,
+            start_eval_at_iter=192,
         ),
     ),
     (
@@ -176,6 +181,43 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             cpu_offloading=False,
             fp8_param_gather=True,
             seed=27208,
+            start_eval_at_iter=192,
+        ),
+    ),
+    (
+        llama2_70b_peft_8gpu_gb300_nvfp4_config,
+        _MlperfLlama2_70bLoraExpected(
+            context_parallel_size=1,
+            global_batch_size=8,
+            micro_batch_size=1,
+            lr=0.0006,
+            eval_global_batch_size=8,
+            eval_interval=48,
+            eval_iters=22,
+            cuda_graph_impl="local",
+            cuda_graph_scope="full_iteration",
+            cpu_offloading=False,
+            fp8_param_gather=False,
+            seed=7600,
+            start_eval_at_iter=192,
+        ),
+    ),
+    (
+        llama2_70b_peft_8gpu_vrnvl72_nvfp4_config,
+        _MlperfLlama2_70bLoraExpected(
+            context_parallel_size=1,
+            global_batch_size=8,
+            micro_batch_size=1,
+            lr=0.0006,
+            eval_global_batch_size=8,
+            eval_interval=48,
+            eval_iters=22,
+            cuda_graph_impl="local",
+            cuda_graph_scope="full_iteration",
+            cpu_offloading=False,
+            fp8_param_gather=False,
+            seed=7600,
+            start_eval_at_iter=192,
         ),
     ),
     (
@@ -193,6 +235,25 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             cpu_offloading=False,
             fp8_param_gather=True,
             seed=14954,
+            start_eval_at_iter=172,
+        ),
+    ),
+    (
+        llama2_70b_peft_72gpu_vrnvl72_fp8ds_config,
+        _MlperfLlama2_70bLoraExpected(
+            context_parallel_size=8,
+            global_batch_size=9,
+            micro_batch_size=1,
+            lr=0.00045,
+            eval_global_batch_size=36,
+            eval_interval=43,
+            eval_iters=5,
+            cuda_graph_impl="local",
+            cuda_graph_scope="full_iteration",
+            cpu_offloading=False,
+            fp8_param_gather=True,
+            seed=14954,
+            start_eval_at_iter=172,
         ),
     ),
     (
@@ -210,6 +271,7 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             cpu_offloading=False,
             fp8_param_gather=True,
             seed=8353,
+            start_eval_at_iter=66,
         ),
     ),
 )
@@ -288,6 +350,8 @@ def test_llama2_70b_lora_mlperf_recipes_pin_layout(
     assert cfg.model.cpu_offloading is expected.cpu_offloading
     if expected.cpu_offloading_num_layers is not None:
         assert cfg.model.cpu_offloading_num_layers == expected.cpu_offloading_num_layers
+    if expected.start_eval_at_iter is not None:
+        assert cfg.validation.start_eval_at_iter == expected.start_eval_at_iter
     assert cfg.mixed_precision.fp8_param_gather is expected.fp8_param_gather
     assert cfg.rng.seed == expected.seed
     assert cfg.env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] == 1

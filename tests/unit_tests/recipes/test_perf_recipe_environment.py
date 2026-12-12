@@ -52,6 +52,12 @@ _MLPERF_NVFP4_RECIPES_WITHOUT_FAST_MATH = {
     "llama31_8b_pretrain_8gpu_gb300_nvfp4_config",
     "llama31_8b_pretrain_72gpu_gb200_nvfp4_config",
     "llama31_8b_pretrain_72gpu_gb300_nvfp4_config",
+    "llama2_70b_peft_8gpu_gb300_nvfp4_config",
+    "llama2_70b_peft_8gpu_vrnvl72_nvfp4_config",
+}
+# The MLPerf Llama 2 70B LoRA config keeps CUDA_DEVICE_MAX_CONNECTIONS=1 on every system, including VR200.
+_VRNVL72_SINGLE_CUDA_CONNECTION_RECIPES = {
+    "llama2_70b_peft_8gpu_vrnvl72_nvfp4_config",
 }
 _VRNVL72_CUDNN_LAYERNORM_RECIPES = {
     "deepseek_v3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config",
@@ -220,7 +226,8 @@ def test_explicit_environment_invariants_across_all_flat_recipes():
         cudnn_names = {"NVTE_NORM_BWD_USE_CUDNN", "NVTE_NORM_FWD_USE_CUDNN"}
         assert environment.keys().isdisjoint(cudnn_names) or environment.keys() >= cudnn_names
         if path.parent.name == "vrnvl72":
-            assert environment["CUDA_DEVICE_MAX_CONNECTIONS"] == 32
+            expected_max_connections = 1 if function_name in _VRNVL72_SINGLE_CUDA_CONNECTION_RECIPES else 32
+            assert environment["CUDA_DEVICE_MAX_CONNECTIONS"] == expected_max_connections
             uses_cudnn_layernorm = function_name in _VRNVL72_CUDNN_LAYERNORM_RECIPES
             assert (environment.keys() >= cudnn_names) == uses_cudnn_layernorm
             if uses_cudnn_layernorm:
