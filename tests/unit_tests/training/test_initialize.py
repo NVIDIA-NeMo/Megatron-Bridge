@@ -70,6 +70,27 @@ def test_destroy_global_state_resets_fixed_dsa_tracker(has_initializer):
             assert tracker["agreed_size"] == 8
 
 
+def test_destroy_global_state_discards_moe_metrics_from_previous_run():
+    """A second training run must not reduce metrics on the first run's groups."""
+    import torch
+    from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+
+    with (
+        patch("megatron.bridge.training.initialize.destroy_num_microbatches_calculator"),
+        patch("megatron.bridge.training.initialize.parallel_state"),
+        patch("megatron.core.rerun_state_machine.destroy_rerun_state_machine"),
+    ):
+        destroy_global_state()
+        for num_layers in (3, 2):
+            tracker = get_moe_metrics_tracker()
+            assert not tracker.metrics
+            tracker.record("load_balancing_loss", torch.tensor(1.0), 1, num_layers, reduce_group=Mock())
+            assert tracker.metrics
+            destroy_global_state()
+            assert get_moe_metrics_tracker() is not tracker
+            assert not get_moe_metrics_tracker().metrics
+
+
 def test_set_jit_fusion_options_preserves_builder_config_for_warmup() -> None:
     """JIT warmup needs GPT outer fields like seq_length plus transformer proxy fields."""
     model_config = BridgeGPTModelConfig(
