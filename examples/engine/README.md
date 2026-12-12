@@ -162,8 +162,56 @@ its full weights; the agreed setting is rank 32 with alpha 64. The weight refres
 tensors, with the adapters merged in. In `ppo_vllm.py` no reference engine is built: the policy scores
 the reference with `forward_only(disable_adapters=True)`, after the critic's update.
 
+### `grpo_commented_copy.py` (GRPO at full context with short generations)
+
+The `grpo_vllm.py` loop on a synthetic task whose length is in the prompt instead of the response, so
+every sequence trains at the recipe's context while a round generates only a few thousand tokens per
+sample. A prompt is a generated Python module of about `--prompt-tokens` tokens followed by the request
+to copy one named function and comment it. The reward is `density` when the copy is exact (`fidelity`
+is 1) and 0 otherwise, so `accuracy` in the round line is the share of exact copies:
+
+- `fidelity`: share of matching lines between the response's code (comments and docstrings removed) and
+  the requested function, which sits at a random depth of the prompt. It should start high and stay
+  there; a drop means the policy is losing the long context.
+- `density`: with `amount = comment characters / (--comment-ratio x code characters)`, it rises with
+  `amount` to 1, stays 1 up to `amount = 1.2` and falls to 0 at `amount = 2`. The prompt asks for
+  comments but not for an amount, so a pretrained model starts low and this is the part that climbs.
+
+With `fidelity * density` and no fall beyond the asked amount the reward climbs and then becomes
+unstable: a rewritten function with many comments is paid more than an exact copy with few, and the
+policy learns ever longer comments and changed code.
+
+```bash
+... grpo_commented_copy.py --rounds 40 --prompts-per-round 16 --group-size 8 \
+    --prompt-tokens 128000 --max-tokens 2048 --lr 1e-6 --eval-every 10 \
+    --wandb-project <project> --wandb-entity <entity> --wandb-name grpo_commented_copy128k
+```
+
+No dataset is read: prompts are generated per round from `--seed` and the prompt index, identically on
+every rank, and the held-out set uses indices no round reaches. `--prompt-tokens` plus `--max-tokens`
+must fit the recipe's sequence length. Reasoning is off in the chat template unless `--thinking` is
+given. `--batch-baseline` normalizes rewards over the round's whole batch instead of within each prompt's
+group, which is sound because every prompt is the same task; it allows `--group-size 1`, one response per
+prompt and so one sequence per GPU. `--responses-dir` writes every round's responses (training and
+held-out) to `round-NNNN.jsonl`, one line per response with its text, target function and scores.
+`--line-credit C` credits the copy per line instead of per response: the tokens of a code line that does
+not copy the requested function in its place get the advantage `-C`, and all tokens outside code lines
+get the response's advantage, then computed from the density alone. A response-level reward says that a
+copy was wrong but not where; the per-line credit penalizes the wrong line itself. `--copied-lines` sets
+what the tokens of correctly copied lines get: `zero` (default), `response` (the response's advantage),
+`density` (`+C` times the response's density) or `credit` (`+C`). With `credit` a response without any
+comment is paid on every token, and after some tens of rounds the policy writes the bare function;
+`density` keeps the bonus that repairs the copy without that payment. Round lines then add
+`line_credit_samples` and `wrong_line_tokens`. `E2E_RL_TEST.md` in this folder describes the end-to-end
+test built on this example: its design, the command and the pass criteria. The engine, update, checkpoint and W&B arguments are those of
+`grpo_vllm.py`; LoRA and routing replay are not exposed. Round lines are `[grpo] {...}` and add
+`fidelity_mean`, `density_mean` and
+`prompt_tokens_mean` (and their `eval_*` counterparts).
+
 ## Shared modules
 
+- `commented_copy.py`: the commented-copy task, standard library only: the prompt generator
+  (`build_prompt`) and the reward (`grade`, `score`).
 - `dapo_math.py`: DAPO-Math prompt loading with the chat template, the +1/-1 reward, GRPO group
   normalization, GAE, and the sample-to-`Datum` assembly (prompt plus response, response-only loss mask,
   per-token `advantages` and `rollout_logprobs`, `routed_experts` when vllm returned them;
