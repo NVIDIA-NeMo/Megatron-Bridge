@@ -444,6 +444,7 @@ def test_unknown_sample_count_under_sample_mean_discards_the_window(monkeypatch)
         "megatron.bridge.engine.engine.run_forward_backward",
         lambda model, mbs, loss_method, **kwargs: ran.append(1) or (torch.tensor(6.0), torch.tensor(3), {}),
     )
+    monkeypatch.setattr("megatron.bridge.engine.engine.zero_gradients", lambda model, optimizer: None)
     engine.normalization = NormalizationPolicy.SAMPLE_MEAN
     with pytest.raises(ValueError, match="needs num_samples"):
         engine.forward_backward(_datums())
@@ -787,9 +788,25 @@ def test_forward_backward_tells_the_schedule_which_call_starts_an_update(monkeyp
     assert first_calls == [True, False]
 
 
+def _zeroed_chunk(events, *, load_balancing="none", modules=()):
+    config = SimpleNamespace(moe_router_enable_expert_bias=False, moe_router_load_balancing_type=load_balancing)
+    return SimpleNamespace(
+        config=config, modules=lambda: list(modules), zero_grad_buffer=lambda: events.append("zero buffer")
+    )
+
+
+def test_zero_gradients_clears_the_routers_counts_of_the_dropped_window():
+    # Megatron clears these when gradients are finalized; a window dropped by zero_grad has no finalization.
+    events = []
+    router = SimpleNamespace(reset_global_aux_loss_tracker=lambda: events.append("reset router counts"))
+    chunk = _zeroed_chunk(events, load_balancing="global_aux_loss", modules=[router])
+    zero_gradients([chunk], None)
+    assert events == ["zero buffer", "reset router counts"]
+
+
 def test_zero_gradients_stages_the_weights_after_zeroing():
     events = []
-    chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("zero buffer"))
+    chunk = _zeroed_chunk(events)
     optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
     optimizer.is_stub_optimizer = False
     optimizer.ddp_config = SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True)
@@ -802,7 +819,7 @@ def test_zero_gradients_stages_the_weights_after_zeroing():
 def test_zero_gradients_skips_a_stub_optimizer():
     # A rank whose parameters are all frozen gets a stub optimizer, which has no weights to copy.
     events = []
-    chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("zero buffer"))
+    chunk = _zeroed_chunk(events)
     optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
     optimizer.is_stub_optimizer = True
     optimizer.zero_grad = lambda: events.append("zero grad")

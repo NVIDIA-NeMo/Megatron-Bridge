@@ -19,8 +19,10 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+from megatron.core.distributed.finalize_model_grads import reset_model_temporary_tensors
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer import MegatronModule
+from megatron.core.utils import get_model_config
 
 from megatron.bridge.engine.datum import AdamParams
 
@@ -104,6 +106,11 @@ def finalize_and_step(
 def zero_gradients(model: list[MegatronModule], optimizer: Any | None) -> None:
     """Zero the DDP gradient buffers and the optimizer's gradient state (start of a new window).
 
+    The MoE routers keep counts over the calls of one update (the tokens per expert behind the
+    ``global_aux_loss`` load-balancing loss, for example). Megatron clears them when gradients are
+    finalized; a window dropped without an update is cleared here, or its counts would change the
+    gradients of the next window.
+
     MXFP8 weights gathered during the forward pass (``reuse_grad_buf_for_mxfp8_param_ag`` with
     ``overlap_param_gather``) use the gradient buffer for that gather, so the optimizer's weights are
     copied into the emptied buffer here, as Megatron's training loop does after zeroing. The next
@@ -112,6 +119,7 @@ def zero_gradients(model: list[MegatronModule], optimizer: Any | None) -> None:
     for chunk in model:
         if hasattr(chunk, "zero_grad_buffer"):
             chunk.zero_grad_buffer()
+    reset_model_temporary_tensors(get_model_config(model[0]), model)
     if optimizer is not None:
         optimizer.zero_grad()
         for child in getattr(optimizer, "chained_optimizers", [optimizer]):
