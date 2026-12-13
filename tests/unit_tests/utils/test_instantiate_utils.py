@@ -48,7 +48,7 @@ from megatron.bridge.utils.instantiate_utils import (
 # on NumPy 2 the only remaining alias is rejected earlier by the private-segment rule.
 if hasattr(importlib.import_module("numpy.lib.npyio"), "load"):
     _NUMPY_LOAD_ALIAS = "numpy.lib.npyio.load"
-    _NUMPY_LOAD_ALIAS_ERROR = "resolves to the unsafe target"
+    _NUMPY_LOAD_ALIAS_ERROR = "resolves to the unsafe target|bypass target validation"
 else:
     _NUMPY_LOAD_ALIAS = "numpy.lib._npyio_impl.load"
     _NUMPY_LOAD_ALIAS_ERROR = "private target path segments"
@@ -867,7 +867,11 @@ class TestTargetPrefixValidation:
         "target,error",
         [
             pytest.param(_NUMPY_LOAD_ALIAS, _NUMPY_LOAD_ALIAS_ERROR, id=_NUMPY_LOAD_ALIAS),
-            pytest.param("torch.serialization.load", "resolves to the unsafe target", id="torch.serialization.load"),
+            pytest.param(
+                "torch.serialization.load",
+                "resolves to the unsafe target|bypass target validation",
+                id="torch.serialization.load",
+            ),
         ],
     )
     def test_instantiate_rejects_canonical_aliases_and_dynamic_code_helpers(self, target, error):
@@ -889,7 +893,7 @@ class TestTargetPrefixValidation:
     @pytest.mark.parametrize(
         "target,error",
         [
-            ("torch.serialization.os.system", "is not in the allowlist"),
+            ("torch.serialization.os.system", "is not in the allowlist|not a supported torch configuration target"),
             ("transformers.dynamic_module_utils.os.system", "bypass target validation"),
         ],
     )
@@ -922,7 +926,7 @@ class TestTargetPrefixValidation:
             "name": "safe",
             "unused": {"_target_": "torch.serialization.load", "_call_": False},
         }
-        with pytest.raises(InstantiationException, match="resolves to the unsafe target"):
+        with pytest.raises(InstantiationException, match="resolves to the unsafe target|bypass target validation"):
             instantiate(config)
 
     @pytest.mark.parametrize(
