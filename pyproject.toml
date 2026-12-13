@@ -152,7 +152,7 @@ override-dependencies = [
     "langchain>=0.3.28",                                    # To address CVE-2025-65106
     "langchain-core>=0.3.80",                               # To address CVE-2025-65106
     "onnx>=1.21.0",
-    "nvidia-cudnn-frontend==1.33.0",                       # Match MCore main (paired with flashinfer 0.7.6)
+    "nvidia-cudnn-frontend==1.35.0",                       # Match MCore core_r0.21.0 (paired with flashinfer 0.7.6)
     # Match MCore main: cuDNN Frontend and FlashAttention-4 need the newer TileLang/TVM FFI family.
     "tilelang==0.1.13",
     "apache-tvm-ffi==0.1.12",
