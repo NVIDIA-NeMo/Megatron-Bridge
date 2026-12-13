@@ -93,17 +93,35 @@ def test_language_hand_count_and_model_dispatch(model_config, backward):
     assert model_config.estimate_flops(batch_size=0) == 0
 
 
-def test_detached_indexer_is_forward_only_and_frozen_lookup_keeps_projections(model_config):
+@pytest.mark.parametrize("length", [11, 12, 13, 16, 17])
+def test_fixed_length_qsa_selection_and_detached_indexer(model_config, length):
+    model_config.seq_length = length
+    # Count the causal tokens outside the top two complete blocks at each
+    # position. The incomplete tail stays visible.
+    dropped_pairs = sum(max(visible // 4 - 2, 0) * 4 for visible in range(1, length + 1))
+    batch_size = 2
+    model_forward = batch_size * (3856 * length + 16 * length**2 - 32 * dropped_pairs)
+    indexer = batch_size * 192 * length if length >= 12 else 0
+    assert model_config.estimate_flops(batch_size=batch_size, include_backward=False) == model_forward + indexer
+    training = model_config.estimate_flops(
+        batch_size=batch_size,
+        seqlen_sum=batch_size * length,
+        seqlen_squared_sum=batch_size * length**2,
+    )
+    assert training == 3 * model_forward + indexer
+    cfg = SimpleNamespace(model=model_config, peft=None)
+    assert num_floating_point_operations(cfg, batch_size=batch_size) == training
+    model_config.ple_freeze_ngram_embeddings = False
+    assert model_config.estimate_flops(batch_size=batch_size) == training
+
+
+def test_nonuniform_qsa_lengths_keep_dense_surrogate(model_config):
     model_config.seq_length = 12
     with pytest.warns(UserWarning, match="dense-attention surrogate"):
-        forward = model_config.estimate_flops(batch_size=1, include_backward=False)
-    with pytest.warns(UserWarning, match="dense-attention surrogate"):
-        training = model_config.estimate_flops(batch_size=1)
-    assert forward == 3856 * 12 + 16 * 144 + 192 * 12
-    assert training == 3 * (forward - 192 * 12) + 192 * 12
-    model_config.ple_freeze_ngram_embeddings = False
-    with pytest.warns(UserWarning):
-        assert model_config.estimate_flops(batch_size=1) == training
+        forward = model_config.estimate_flops(
+            batch_size=2, seqlen_sum=20, seqlen_squared_sum=208, include_backward=False
+        )
+    assert forward == 3856 * 20 + 16 * 208 + 192 * 20
 
 
 def test_vision_composition_and_global_accounting(model_config):
