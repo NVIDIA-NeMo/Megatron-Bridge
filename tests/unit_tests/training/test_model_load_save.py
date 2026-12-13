@@ -742,7 +742,7 @@ class TestLoadMegatronModel:
         allowed_prefixes = target_allowlist.allowed_prefixes
         allowed_exact = target_allowlist.allowed_exact
 
-        with pytest.raises(InstantiationException, match="exposes the target allowlist"):
+        with pytest.raises(InstantiationException, match="bypass target validation"):
             load_model_config(str(tmp_path))
 
         disable_called.assert_not_called()
