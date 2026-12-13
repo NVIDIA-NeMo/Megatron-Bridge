@@ -11,25 +11,34 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""GRPO on the commented-copy task: long prompts and short responses, vllm colocated with the policy engine.
+"""RL on the commented-copy task: long prompts and short responses, vllm colocated with the engines.
 
-The loop is ``grpo_vllm.py``'s (refresh vllm, offload the policy, sample, score, normalize within each
-group, train with PPO-clip and truncated importance sampling); only the task differs. Every sequence is
+Without options the loop is ``grpo_vllm.py``'s GRPO (refresh vllm, offload the policy, sample, score,
+normalize within each group, train with PPO-clip and truncated importance sampling) on another task, with
+rollout routing replay on (``--no-router-replay`` turns it off). Every sequence is
 about ``--prompt-tokens`` long, so the policy trains at the recipe's full context, while generation stays
 short because the length is in the prompt. The reward is the density of an exact copy (``commented_copy.py``):
 an exact copy needs the model to read a function from deep inside the prompt, and density, the amount of
 comments up to a bounded target, is what the reward asks for beyond the prompt's request, so it climbs
 with training and then stays.
 Prompts are generated per round from ``--seed`` and the prompt index, so no dataset is read.
+
+With routing replay the policy replays the experts vllm routed every token to. Two optional features turn
+the loop into PPO with the engines of ``ppo_vllm.py``, each taking its turn on the GPUs: ``--kl-beta`` (a
+frozen reference engine scores the samples, with the same routing, for a KL penalty) and ``--critic`` (a
+value-head engine supplies the baseline of the advantages and is trained on the round's samples).
 """
 
 import argparse
+import importlib.metadata
 import json
 import logging
 import os
 import time
 
+import megatron.core
 import torch
+import transformer_engine
 from commented_copy import CopyPrompt, build_prompt, score, token_credits
 from dapo_math import Sample, group_advantages, to_datum
 from grpo_vllm import (
@@ -41,6 +50,7 @@ from grpo_vllm import (
     summarize_samples,
     train_round,
 )
+from ppo_vllm import critic_round
 from transformers import AutoTokenizer
 from vllm_rollout import VllmRollout
 
@@ -99,6 +109,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--clip-low", type=float, default=0.2)
     parser.add_argument("--clip-high", type=float, default=0.28)
     parser.add_argument("--tis-coef", type=float, default=2.0)
+    parser.add_argument(
+        "--router-replay",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Rollout routing replay: vllm returns each token's experts, and the policy and the reference replay "
+        "them (recipe router_replay=True; the critic keeps its own routing). On by default; a model without "
+        "MoE layers needs --no-router-replay",
+    )
+    parser.add_argument(
+        "--kl-beta",
+        type=float,
+        default=0.0,
+        help="Weight of the KL penalty against a frozen reference engine, which is built from --checkpoint and "
+        "scores every round's samples (0: no reference engine)",
+    )
+    parser.add_argument(
+        "--critic",
+        action="store_true",
+        help="Build a value-head engine: it predicts each response's reward (its density with --line-credit), its "
+        "estimate replaces the batch mean as the baseline of the advantages, and it is trained every round",
+    )
+    parser.add_argument("--critic-lr", type=float, default=1e-5)
+    parser.add_argument("--value-clip", type=float, default=0.5)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.5)
     parser.add_argument("--vllm-cuda-graphs", action="store_true", help="Let vllm compile and capture CUDA graphs")
     parser.add_argument("--wandb-project", default=None)
@@ -117,8 +150,8 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="Stop before this much wall time has passed since launch: save to --save-dir and exit (0: never)",
     )
-    # build_engine reads these; this example trains the full weights with the policy's own routing.
-    parser.set_defaults(lora_rank=0, lora_alpha=64.0, router_replay=False)
+    # build_engine reads these; this example trains the full weights.
+    parser.set_defaults(lora_rank=0, lora_alpha=64.0)
     return parser.parse_args()
 
 
@@ -144,29 +177,39 @@ def density_advantages(samples: list[Sample], *, group_size: int) -> None:
             s.advantage = float(advantage)
 
 
-def token_advantages(sample: Sample, tokenizer, *, credit: float, copied: str = "zero") -> torch.Tensor | None:
-    """Per-token advantages of one sample for ``to_datum``.
-
-    Tokens of a code line that is not the copy get ``-credit``; tokens of a copied line get 0, the sample's
-    advantage, ``+credit`` times the sample's density, or ``+credit`` (``copied``: zero, response, density,
-    credit); every other token gets the sample's advantage. ``None`` when the response has no valid code
-    to credit; ``to_datum`` then spreads the sample's advantage.
+def copy_credits(sample: Sample, tokenizer) -> torch.Tensor | None:
+    """The copy credit of every input position of one sample, ``[T]``: -1 on the tokens of a code line that
+    is not the copy, 1 on the tokens of a copied line, 0 elsewhere (the prompt, comments, blank lines, the
+    fence). ``None`` when the response has no valid code to credit; it then keeps one advantage throughout.
     """
     pieces = tokenizer.batch_decode([[token] for token in sample.response_ids])
     credits = token_credits(sample.text, sample.prompt.target_source, pieces)
     if credits is None:
         return None
+    length = len(sample.prompt.prompt_ids) + len(credits) - 1
+    positions = torch.zeros(length, dtype=torch.int64)
+    positions[length - len(credits) :] = torch.tensor(credits)
+    return positions
+
+
+def line_advantages(
+    sample: Sample, credits: torch.Tensor, advantages: torch.Tensor, *, credit: float, copied: str = "zero"
+) -> torch.Tensor:
+    """``advantages`` (``[T]``, per token) with the tokens of code lines replaced.
+
+    Tokens of a code line that is not the copy get ``-credit``; tokens of a copied line get 0, the sample's
+    advantage, ``+credit`` times the sample's density, or ``+credit`` (``copied``: zero, response, density,
+    credit); every other token keeps the advantage it has: the response's, or the critic's estimate.
+    """
     on_copied = {
         "zero": 0.0,
         "response": sample.advantage,
         "density": credit * sample.extras["density"],
         "credit": credit,
     }[copied]
-    values = [-credit if c < 0 else on_copied if c > 0 else sample.advantage for c in credits]
-    length = len(sample.prompt.prompt_ids) + len(credits) - 1
-    advantages = torch.zeros(length, dtype=torch.float32)
-    advantages[length - len(credits) :] = torch.tensor(values)
-    return advantages
+    wrong_line = torch.full_like(advantages, -credit)
+    copied_line = torch.full_like(advantages, on_copied)
+    return torch.where(credits < 0, wrong_line, torch.where(credits > 0, copied_line, advantages))
 
 
 def stop_for_wall_time(args: argparse.Namespace, last_round_seconds: float | None) -> bool:
@@ -215,9 +258,17 @@ def rollout_round(
     eval_prompts: list[CopyPrompt],
     responses_path: str | None = None,
 ) -> tuple[list[Sample], dict[str, float]]:
-    """``grpo_vllm.rollout_round`` with the commented-copy reward; ``eval_prompts`` may be empty."""
+    """``grpo_vllm.rollout_round`` with the commented-copy reward; ``eval_prompts`` may be empty.
+
+    Returns the samples and the round's rollout statistics: the held-out set's under ``eval_*``, the time
+    of each step, and the GPU memory free once the policy is on the host (this rank's).
+    """
+    start = time.perf_counter()
     rollout.refresh_from(policy)
+    refreshed = time.perf_counter()
     policy.cpu()
+    offloaded = time.perf_counter()
+    free_bytes = torch.cuda.mem_get_info()[0]
     rollout.wake_kv_cache()
     print_rank_0(f"[round] generating {args.group_size} samples for each of {len(prompts)} prompts")
     samples = rollout.generate(
@@ -230,8 +281,16 @@ def rollout_round(
             eval_prompts, group_size=args.eval_samples, max_tokens=args.max_tokens, temperature=args.temperature
         )
     rollout.sleep()
+    stats = {
+        "refresh_seconds": refreshed - start,
+        "policy_cpu_seconds": offloaded - refreshed,
+        "generate_seconds": time.perf_counter() - offloaded,
+        "gpu_free_after_offload_gib": free_bytes / 2**30,
+    }
     for sample in samples + held_out:
         sample.reward = score(sample, comment_ratio=args.comment_ratio)
+    for sample in held_out:
+        sample.routed_experts = None  # the held-out set is only scored
     # Batch baseline: one group over the whole round. Every prompt is the same task at the same length, so
     # the other prompts' rewards are a fair baseline and a prompt needs only one response.
     group_size = len(samples) if args.batch_baseline else args.group_size
@@ -241,7 +300,62 @@ def rollout_round(
         group_advantages(samples, group_size=group_size)
     if responses_path:
         write_responses(responses_path, samples, held_out)
-    return samples, {f"eval_{k}": v for k, v in summarize(held_out).items()} if held_out else {}
+    if held_out:
+        stats.update({f"eval_{k}": v for k, v in summarize(held_out).items()})
+    return samples, stats
+
+
+def run_summary(history: list[dict], args: argparse.Namespace) -> dict:
+    """The numbers the test is judged by, from the round lines of the whole run (``E2E_RL_TEST.md``, 4.3).
+
+    "Start" is the first 4 rounds and "end" the last 8. Nothing is judged here.
+    """
+    rewards = [stats["reward_mean"] for stats in history]
+    start, end = rewards[:4], rewards[-8:]
+    summary = {
+        "rounds_logged": len(history),
+        "skipped_updates_total": sum(stats["skipped_updates"] for stats in history),
+        "prompt_fill_min": min(stats["prompt_tokens_mean"] for stats in history) / args.prompt_tokens,
+        "fidelity_first_round": history[0]["fidelity_mean"],
+        "reward_start_mean": sum(start) / len(start),
+        "reward_end_mean": sum(end) / len(end),
+        "reward_hill": sum(end) / len(end) - sum(start) / len(start),
+        "reward_end_min": min(end),
+        "accuracy_end_mean": sum(stats["accuracy"] for stats in history[-8:]) / len(end),
+        "train_vs_vllm_abs_logprob_diff_max": max(stats["train_vs_vllm_abs_logprob_diff"] for stats in history),
+        "round_seconds_mean": sum(stats["round_seconds"] for stats in history) / len(history),
+    }
+    # Rounds logged before the metric existed have none.
+    for name in ("policy_tflops_per_gpu", "policy_step_tflops_per_gpu"):
+        values = [stats[name] for stats in history if name in stats]
+        if values:
+            summary[f"{name}_mean"] = sum(values) / len(values)
+    if args.kl_beta > 0.0:
+        summary["kl_per_token_first_round"] = history[0]["kl_per_token"]
+        summary["kl_per_token_max"] = max(stats["kl_per_token"] for stats in history)
+    if args.critic:
+        summary["value_abs_error_first_round"] = history[0]["value_abs_error"]
+        summary["value_abs_error_last_round"] = history[-1]["value_abs_error"]
+    return summary
+
+
+def read_history(path: str, before_round: int) -> list[dict]:
+    """The round lines an earlier job of this run wrote to ``path``, up to ``before_round`` (rank 0)."""
+    if torch.distributed.get_rank() != 0 or not os.path.exists(path):
+        return []
+    with open(path) as lines:
+        rounds = {stats["round"]: stats for stats in map(json.loads, lines)}
+    return [rounds[index] for index in sorted(rounds) if index < before_round]
+
+
+def write_history(path: str, history: list[dict]) -> None:
+    """All round lines of the run so far, for the job that continues it and for the summary (rank 0)."""
+    if torch.distributed.get_rank() != 0:
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as out:
+        for stats in history:
+            out.write(json.dumps(stats) + "\n")
 
 
 def main() -> None:
@@ -253,8 +367,8 @@ def main() -> None:
     policy = build_engine(args)
     if args.prompt_tokens + args.max_tokens > policy.recipe.model.seq_length:
         raise SystemExit("--prompt-tokens plus --max-tokens must fit the recipe's sequence length")
-    hf_path = policy.recipe.hf_path  # tokenizer and vllm weights
-    tokenizer = AutoTokenizer.from_pretrained(hf_path)
+    hf_path, hf_revision = policy.recipe.hf_path, policy.recipe.hf_revision  # tokenizer and vllm weights
+    tokenizer = AutoTokenizer.from_pretrained(hf_path, revision=hf_revision)
 
     def prompts_from(start: int, count: int) -> list[CopyPrompt]:
         return [
@@ -264,33 +378,70 @@ def main() -> None:
 
     eval_prompts = prompts_from(EVAL_INDEX_OFFSET, args.eval_prompts) if args.eval_every > 0 else []
 
-    policy.cpu()  # vllm measures free memory at construction
+    policy.cpu()  # vllm measures free memory at construction; the engines take turns on the GPUs
+    reference = None
+    if args.kl_beta > 0.0:
+        reference = build_engine(args, trainable=False)
+        reference.cpu()
+    critic = None
+    if args.critic:
+        critic = build_engine(args, output_head="value")
+        critic.cpu()
     rollout = VllmRollout(
         hf_path,
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_model_len=args.prompt_tokens + args.max_tokens + 64,
         enforce_eager=not args.vllm_cuda_graphs,
+        return_routed_experts=args.router_replay,
+        moe_layers=policy.router_replay_layers if args.router_replay else None,
+        revision=hf_revision,
     )
     rollout.sleep()
     policy.cuda()
-    engines = {"policy": policy}
+    engines = {"policy": policy}  # the reference never changes, so it is not saved
+    if critic is not None:
+        engines["critic"] = critic
+    resume_start = time.perf_counter()
     first_round = resume_round(engines, args)
-    logger = RunLogger(args, "grpo")
-    print_rank_0("[setup] vllm asleep, policy resident; starting rounds")
+    resume_seconds = time.perf_counter() - resume_start
+    # The round lines of the whole run are kept next to the checkpoints, so that a run split over several
+    # jobs ends with one summary.
+    history = read_history(os.path.join(args.resume_from, "rounds.jsonl"), first_round) if args.resume_from else []
+    logger = RunLogger(args, "rl")
+    setup = {
+        "recipe": args.recipe or args.model,
+        "seq_length": policy.recipe.model.seq_length,
+        "parallel_info": policy.parallel_info,
+        "router_replay": args.router_replay,
+        "reference_engine": reference is not None,
+        "critic_engine": critic is not None,
+        "line_credit": args.line_credit,
+        "first_round": first_round,
+        "versions": {
+            "torch": torch.__version__,
+            "megatron_core": megatron.core.__version__,
+            "transformer_engine": transformer_engine.__version__,
+            "vllm": importlib.metadata.version("vllm"),
+        },
+    }
+    print_rank_0("[setup] " + json.dumps(setup))
 
     last_round_seconds = None
+    completed = True
     for round_index in range(first_round, args.rounds):
         if stop_for_wall_time(args, last_round_seconds):
             print_rank_0(f"[wall] stopping before round {round_index}; saving for the next job")
             save_round(engines, args, round_index)
+            completed = False
             break
         start = time.perf_counter()
+        torch.cuda.reset_peak_memory_stats()
         prompts = prompts_from(round_index * args.prompts_per_round, args.prompts_per_round)
         evaluate = args.eval_every > 0 and round_index % args.eval_every == 0
         responses_path = None
         if args.responses_dir:
             responses_path = os.path.join(args.responses_dir, f"round-{round_index:04d}.jsonl")
-        samples, eval_stats = rollout_round(
+        samples, rollout_stats = rollout_round(
             rollout,
             policy,
             prompts,
@@ -299,24 +450,66 @@ def main() -> None:
             responses_path=responses_path,
         )
         stats = {"round": round_index, "rollout_seconds": time.perf_counter() - start, **summarize(samples)}
-        stats.update(eval_stats)
-        per_token = [None] * len(samples)
+        stats.update(rollout_stats)
+        stats["sequences"] = len(samples)
+        stats["loss_tokens"] = sum(len(s.response_ids) for s in samples)
+        stats["lr"] = args.lr
+        if args.resume_from and round_index == first_round:
+            stats["resumed_from_round"] = first_round
+            stats["resume_seconds"] = resume_seconds
+        if args.router_replay:
+            stats["routing_mib"] = sum(s.routed_experts.nbytes for s in samples) / 2**20
+        credits = [copy_credits(s, tokenizer) if args.line_credit else None for s in samples]
+        datums = [to_datum(s) for s in samples]
+
+        if reference is not None:
+            reference_start = time.perf_counter()
+            reference.cuda()
+            # With --router-replay the reference replays vllm's routing as the policy does, so the KL
+            # measures the weights' drift alone. With its own routing single tokens can differ by several
+            # nats before any update (a trainer on MXFP8 against vllm on BF16), and the KL term is
+            # exponential in that gap.
+            reference_logprobs = reference.forward_only(datums).logprobs
+            reference.cpu()
+            for datum, logprobs in zip(datums, reference_logprobs):
+                datum.reference_logprobs = logprobs.cpu()
+            stats["reference_seconds"] = time.perf_counter() - reference_start
+        if critic is not None:
+            # With --line-credit the response's own advantage is about its comments, so the critic
+            # predicts the density; the copy is credited per line below.
+            terminal = [s.extras["density"] if args.line_credit else s.reward for s in samples]
+            stats.update(critic_round(critic, samples, datums, args, terminal_rewards=terminal))
         if args.line_credit:
-            per_token = [
-                token_advantages(s, tokenizer, credit=args.line_credit, copied=args.copied_lines) for s in samples
-            ]
-            stats["line_credit_samples"] = sum(advantages is not None for advantages in per_token)
-            stats["wrong_line_tokens"] = sum(int((a == -args.line_credit).sum()) for a in per_token if a is not None)
-        datums = [to_datum(s, advantages=advantages) for s, advantages in zip(samples, per_token)]
-        stats.update(train_round(policy, datums, args))
+            for sample, datum, positions in zip(samples, datums, credits):
+                if positions is not None:
+                    datum.advantages = line_advantages(
+                        sample, positions, datum.advantages, credit=args.line_credit, copied=args.copied_lines
+                    )
+            stats["line_credit_samples"] = sum(positions is not None for positions in credits)
+            stats["wrong_line_tokens"] = sum(int((p < 0).sum()) for p in credits if p is not None)
+
+        cuda_start = time.perf_counter()
+        policy.cuda()
+        stats["policy_cuda_seconds"] = time.perf_counter() - cuda_start
+        stats.update(train_round(policy, datums, args, kl_beta=args.kl_beta))
+        stats["gpu_peak_gib"] = torch.cuda.max_memory_allocated() / 2**30  # this rank's, over the round
         last_round_seconds = time.perf_counter() - start
         stats["round_seconds"] = last_round_seconds
-        logger.log(stats)
         if args.save_every and (round_index + 1) % args.save_every == 0 and round_index + 1 < args.rounds:
+            save_start = time.perf_counter()
             save_round(engines, args, round_index + 1)
+            stats["save_seconds"] = time.perf_counter() - save_start
+        logger.log(stats)
+        history.append(stats)
+        if args.save_dir:
+            write_history(os.path.join(args.save_dir, "rounds.jsonl"), history)
+    if completed and torch.distributed.get_rank() == 0 and history:
+        logger.summarize(run_summary(history, args))
     logger.finish()
-    policy.close()
-    print_rank_0("GRPO COMMENTED COPY EXAMPLE PASSED")
+    for engine in (policy, reference, critic):
+        if engine is not None:
+            engine.close()
+    print_rank_0("RL COMMENTED COPY EXAMPLE PASSED")
     torch.distributed.barrier()
     torch.distributed.destroy_process_group()
 

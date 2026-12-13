@@ -50,6 +50,7 @@ def load_weights(
     from vllm.model_executor.model_loader.reload.layerwise import _copy_and_restore_kernel_tensors, get_layerwise_info
     from vllm.model_executor.model_loader.reload.meta import materialize_layer, restore_layer_on_meta
     from vllm.model_executor.model_loader.reload.utils import get_layer_params_buffers
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
     model = runner.get_model()
     converted = [
@@ -162,7 +163,9 @@ def load_weights(
                 info.kernel_non_persistent_buffers = set(module._non_persistent_buffers_set)
                 restore_layer_on_meta(module, info)
                 for name, param in module.named_parameters(recurse=False):
-                    param.weight_loader = deferred(module, name, param.weight_loader)
+                    # A parameter without a loader of its own is loaded by vllm's default one.
+                    loader = getattr(param, "weight_loader", default_weight_loader)
+                    param.weight_loader = deferred(module, name, loader)
 
             model.load_weights(tracked_weights() if sharded_names else weights)
             if current:

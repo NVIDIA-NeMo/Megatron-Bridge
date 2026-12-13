@@ -162,11 +162,11 @@ its full weights; the agreed setting is rank 32 with alpha 64. The weight refres
 tensors, with the adapters merged in. In `ppo_vllm.py` no reference engine is built: the policy scores
 the reference with `forward_only(disable_adapters=True)`, after the critic's update.
 
-### `grpo_commented_copy.py` (GRPO at full context with short generations)
+### `rl_commented_copy.py` (RL at full context with short generations)
 
 The `grpo_vllm.py` loop on a synthetic task whose length is in the prompt instead of the response, so
-every sequence trains at the recipe's context while a round generates only a few thousand tokens per
-sample. A prompt is a generated Python module of about `--prompt-tokens` tokens followed by the request
+every sequence trains at the recipe's context while a round generates only a few hundred tokens per
+sample. Options add the engines of `ppo_vllm.py` to the loop (see below). A prompt is a generated Python module of about `--prompt-tokens` tokens followed by the request
 to copy one named function and comment it. The reward is `density` when the copy is exact (`fidelity`
 is 1) and 0 otherwise, so `accuracy` in the round line is the share of exact copies:
 
@@ -182,10 +182,22 @@ unstable: a rewritten function with many comments is paid more than an exact cop
 policy learns ever longer comments and changed code.
 
 ```bash
-... grpo_commented_copy.py --rounds 40 --prompts-per-round 16 --group-size 8 \
-    --prompt-tokens 128000 --max-tokens 2048 --lr 1e-6 --eval-every 10 \
-    --wandb-project <project> --wandb-entity <entity> --wandb-name grpo_commented_copy128k
+... rl_commented_copy.py --rounds 40 --prompts-per-round 16 --group-size 1 --batch-baseline \
+    --prompt-tokens 128000 --max-tokens 2048 --lr 1e-6 --line-credit 2 --copied-lines density \
+    --eval-every 20 --eval-prompts 16 --eval-samples 2 \
+    --wandb-project <project> --wandb-entity <entity> --wandb-name rl_commented_copy128k
 ```
+
+Three options, all off by default, add engine features to the loop; with all three it is PPO with
+routing replay, and every engine takes its turn on the GPUs:
+
+- `--router-replay`: vllm returns the experts it routed every token to, and the policy replays them
+  when it scores and trains.
+- `--kl-beta B`: a frozen reference engine is built from `--checkpoint`; it scores every round's samples
+  and the loss gets a KL penalty of weight `B` against it.
+- `--critic`: a value-head engine predicts each response's reward (its density with `--line-credit`).
+  Its estimate replaces the batch mean as the baseline of the advantages, the per-line credit is
+  applied on top, and the critic is trained on the round's samples (`--critic-lr`, `--value-clip`).
 
 No dataset is read: prompts are generated per round from `--seed` and the prompt index, identically on
 every rank, and the held-out set uses indices no round reaches. `--prompt-tokens` plus `--max-tokens`
@@ -203,10 +215,11 @@ what the tokens of correctly copied lines get: `zero` (default), `response` (the
 comment is paid on every token, and after some tens of rounds the policy writes the bare function;
 `density` keeps the bonus that repairs the copy without that payment. Round lines then add
 `line_credit_samples` and `wrong_line_tokens`. `E2E_RL_TEST.md` in this folder describes the end-to-end
-test built on this example: its design, the command and the pass criteria. The engine, update, checkpoint and W&B arguments are those of
-`grpo_vllm.py`; LoRA and routing replay are not exposed. Round lines are `[grpo] {...}` and add
-`fidelity_mean`, `density_mean` and
-`prompt_tokens_mean` (and their `eval_*` counterparts).
+test built on this example: its design, the commands, the metrics and the pass criteria. The engine,
+update, checkpoint and W&B arguments are those of `grpo_vllm.py`; LoRA is not exposed. Round lines are
+`[rl] {...}` and add `fidelity_mean`, `density_mean` and `prompt_tokens_mean` (and their `eval_*`
+counterparts), the time of every engine operation and the GPU memory; a `[setup] {...}` line opens the
+run and a `[rl summary] {...}` line closes it.
 
 ## Shared modules
 

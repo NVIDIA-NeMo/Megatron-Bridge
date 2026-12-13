@@ -39,6 +39,7 @@ from vllm_rollout_remote import RemoteVllmRollout
 
 import megatron.bridge.engine.recipes as recipes
 from megatron.bridge.engine import AdamParams, Datum, LoraConfig, TrainingEngine
+from megatron.bridge.training.utils.flop_utils import num_floating_point_operations
 from megatron.bridge.utils.common_utils import print_rank_0
 
 
@@ -310,15 +311,31 @@ def train_round(policy: TrainingEngine, datums: list[Datum], args, *, kl_beta: f
     loss_sum = 0.0
     grad_norms = []
     mtp_grad_norms = []  # the detached MTP head's own norm; empty when the head is coupled
+    flops = forward_backward_seconds = optim_step_seconds = 0.0
     for step_datums in chunks(datums, args.steps_per_round):
         for call_datums in chunks(step_datums, args.calls_per_step):
+            call_start = time.perf_counter()
             out = policy.forward_backward(call_datums, loss_fn="ppo_clip", loss_kwargs=loss_kwargs)
+            torch.cuda.synchronize()
+            forward_backward_seconds += time.perf_counter() - call_start
+            # Bridge's estimate for a training step (forward and backward) over the real tokens; padding
+            # is not counted. TODO: it assumes every weight trains, so it is too high with LoRA.
+            lengths = [len(datum.input_ids) for datum in call_datums]
+            flops += num_floating_point_operations(
+                policy.recipe,
+                batch_size=len(lengths),
+                seqlen_sum=sum(lengths),
+                seqlen_squared_sum=sum(length**2 for length in lengths),
+            )
             tokens += out.num_loss_tokens
             loss_sum += out.loss_sum
             clipped += out.metrics["clipped_tokens"]
             truncated += out.metrics["tis_truncated_tokens"]
             kl += out.metrics.get("kl_sum", 0.0)
+        optim_start = time.perf_counter()
         result = policy.optim_step(AdamParams(learning_rate=args.lr))
+        torch.cuda.synchronize()
+        optim_step_seconds += time.perf_counter() - optim_start
         grad_norms.append(result["grad_norm"] if result["update_successful"] else None)
         if "mtp_grad_norm" in result:
             mtp_grad_norms.append(result["mtp_grad_norm"])
@@ -331,6 +348,14 @@ def train_round(policy: TrainingEngine, datums: list[Datum], args, *, kl_beta: f
             "mtp_grad_norms": mtp_grad_norms,
             "skipped_updates": sum(g is None for g in grad_norms),
             "train_seconds": time.perf_counter() - start,
+            "forward_backward_seconds": forward_backward_seconds,
+            "optim_step_seconds": optim_step_seconds,
+            "policy_tflops_per_gpu": flops / forward_backward_seconds / torch.distributed.get_world_size() / 1e12,
+            # As Bridge's training loop reports it: the same FLOPs over the whole step, optimizer included.
+            "policy_step_tflops_per_gpu": flops
+            / (forward_backward_seconds + optim_step_seconds)
+            / torch.distributed.get_world_size()
+            / 1e12,
         }
     )
     if kl_beta > 0.0:
@@ -371,6 +396,12 @@ class RunLogger:
             else:
                 flat[key] = value
         self.run.log(flat, step=stats["round"])
+
+    def summarize(self, summary: dict) -> None:
+        """One JSON line for the whole run on stdout, and the W&B run summary."""
+        print_rank_0(f"[{self.tag} summary] " + json.dumps(summary))
+        if self.run is not None:
+            self.run.summary.update(summary)
 
     def finish(self) -> None:
         if self.run is not None:

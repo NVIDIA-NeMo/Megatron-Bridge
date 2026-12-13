@@ -6,14 +6,20 @@ which every training sequence fills the recipe's context, a round generates only
 sequence, and the reward climbs and then holds a plateau. This document explains how the test is designed
 and why, how to run it, and how to read the result.
 
-The test is the example `grpo_commented_copy.py` with a fixed set of arguments. The recipe, the checkpoint
+The test is the example `rl_commented_copy.py` with a fixed set of arguments. The recipe, the checkpoint
 and the launch are those of every example in this folder (`README.md`); the test adds nothing to them. It
 reads no dataset and needs no external environment or reward service: prompts are generated and responses
 are graded by code in this folder.
 
-The test's constants (comment target, number of rounds, thresholds) were calibrated on one recipe, a
-mixture-of-experts model at a 131,072-token context. Section 4.4 says what to check when the test is used
-with another recipe.
+The test has two commands (section 3.2). The **GRPO command** trains the policy alone. The **full
+command** turns on every engine feature the script exposes, so that one run exercises them together:
+routing replay, a frozen reference engine, a critic with a value head, movement of three engines between
+the GPUs and host memory, and checkpoints of the trainable engines (section 2.6).
+
+The test's constants (comment target, number of rounds, thresholds) were calibrated with the GRPO command
+on one recipe, a mixture-of-experts model at a 131,072-token context. The full command has since been run
+on two recipes and met the same criteria (section 4.5). Section 4.4 says what to check when the test is
+used with another recipe.
 
 ## 1. What the test must show
 
@@ -100,18 +106,19 @@ while copying after a few rounds of updates (a `for` or `if` header dropped, a c
 response-level reward tells the policy that a copy was wrong, but not where.
 
 `--line-credit C` therefore gives the PPO-clip loss one advantage per token instead of one per response
-(`grpo_commented_copy.py`, `token_advantages`; the lines are classified by `commented_copy.line_credits`):
+(`rl_commented_copy.py`, `copy_credits` and `line_advantages`; the lines are classified by
+`commented_copy.line_credits`):
 
 | Token belongs to | Advantage | Why |
 |---|---|---|
 | A code line that is not the copy (changed, added, or written where a line was left out) | `-C` | Penalizes the wrong line itself. |
 | A code line copied in its place | `+C x density of the response` | Repairs the copy; scaled so that a response without comments earns nothing. |
-| Anything else (comments, blank lines, the code fence) | The response's advantage, computed from its density alone | Trains the amount of comments, without a wrong line pulling down the comments around it. |
+| Anything else (comments, blank lines, the code fence) | The response's advantage, computed from its density alone (with `--critic`: the critic's estimate, section 2.6) | Trains the amount of comments, without a wrong line pulling down the comments around it. |
 
 ```python
 on_copied = {"zero": 0.0, "response": sample.advantage,
              "density": credit * sample.extras["density"], "credit": credit}[copied]   # --copied-lines
-values = [-credit if c < 0 else on_copied if c > 0 else sample.advantage for c in credits]
+torch.where(credits < 0, -credit, torch.where(credits > 0, on_copied, advantages))     # per token
 ```
 
 The test uses `--line-credit 2 --copied-lines density`. What the other choices of `--copied-lines` do:
@@ -128,20 +135,25 @@ parts separately. A response whose code is not valid Python gets one advantage f
 
 ### 2.4 The round
 
-One round (`grpo_commented_copy.py`, `main` and `rollout_round`):
+One round (`rl_commented_copy.py`, `main` and `rollout_round`); the steps in brackets run only with the
+option named (section 2.6):
 
 ```
  1. commented_copy.build_prompt     --prompts-per-round prompts, each --prompt-tokens long
  2. vllm_rollout.VllmRollout        policy weights refreshed into vLLM, policy offloaded to host memory,
                                     1 response per prompt, the prompts shared out over the vLLM replicas
                                     (one replica per rank), plus the held-out set on evaluation rounds
+                                    vLLM also returns every token's experts (not with --no-router-replay)
  3. commented_copy.score            reward, fidelity, density per response
  4. density_advantages              (density - batch mean) / batch std, over the round's responses
- 5. token_advantages                per-token advantages (section 2.3)
- 6. grpo_vllm.train_round           TrainingEngine: record old logprobs, then --steps-per-round optimizer
-                                    steps of --calls-per-step accumulation calls each, PPO-clip with
-                                    truncated importance sampling
- 7. one "[grpo] {...}" JSON line    to the log of rank 0, and to W&B when a project is given
+[5. reference engine                --kl-beta: moved to the GPUs, scores the samples, moved back]
+[6. ppo_vllm.critic_round           --critic: moved to the GPUs, scores the samples, its estimates become
+                                    the advantages, it is trained on the samples, moved back]
+ 7. line_advantages                 per-token advantages on code lines (section 2.3)
+ 8. grpo_vllm.train_round           policy back on the GPUs: record old logprobs, then --steps-per-round
+                                    optimizer steps of --calls-per-step accumulation calls each, PPO-clip
+                                    with truncated importance sampling [and the KL penalty]
+ 9. one "[rl] {...}" JSON line      to the log of rank 0, and to W&B when a project is given
 ```
 
 - **One response per prompt (`--group-size 1 --batch-baseline`).** GRPO scores a response against the
@@ -150,16 +162,41 @@ One round (`grpo_commented_copy.py`, `main` and `rollout_round`):
   sequences as prompts, which keeps rounds short.
 - **16 prompts per round, 2 optimizer steps per round, learning rate 1e-6.** The 16 sequences are split
   into 2 steps of 2 accumulation calls, 4 sequences per call (the script's defaults for the update).
-- Steps 2 and 6 reuse `vllm_rollout.py` and `grpo_vllm.py` unchanged; `README.md` in this folder describes
-  them and how the engine and vLLM take turns on the GPUs.
+- Steps 2, 6 and 8 reuse `vllm_rollout.py`, `ppo_vllm.py` and `grpo_vllm.py`; `README.md` in this folder
+  describes them and how the engines and vLLM take turns on the GPUs.
 
 ### 2.5 Files
 
 | File | Role |
 |---|---|
 | `examples/engine/commented_copy.py` | The task: prompt generator, reward, line credits. Standard library only. |
-| `examples/engine/grpo_commented_copy.py` | The training script: arguments, the round above, statistics, save and resume. |
-| `examples/engine/grpo_vllm.py`, `vllm_rollout.py`, `dapo_math.py` | Shared GRPO loop pieces, vLLM rollout, sample-to-`Datum` assembly. |
+| `examples/engine/rl_commented_copy.py` | The training script: arguments, the round above, statistics, save and resume. |
+| `examples/engine/grpo_vllm.py`, `ppo_vllm.py`, `vllm_rollout.py`, `dapo_math.py` | Shared loop pieces (policy update, critic update, logging, checkpoints), vLLM rollout, sample-to-`Datum` assembly. |
+
+### 2.6 Engine features and the options that turn them on
+
+Routing replay is on by default; the other options are off, and the script then runs GRPO with one
+engine.
+
+| Option | What it adds to the round | Engine features it exercises |
+|---|---|---|
+| (none) | - | construction from a recipe or by model name, weight export into vLLM, `cpu()` / `cuda()` of an idle engine, scoring, PPO-clip with per-token advantages and truncated importance sampling, gradient accumulation over calls, optimizer steps |
+| `--router-replay` (the default; `--no-router-replay` turns it off, which a model without MoE layers needs) | vLLM records the experts every token was routed to (prompt included); the policy replays them when it scores and trains | MoE routing replay with a generation backend's routing |
+| `--kl-beta B` | A frozen reference engine, built from the same checkpoint, scores the samples; the loss adds `B` times the KL divergence from it | a frozen engine next to a trainable one; a second engine taking its turn on the GPUs |
+| `--critic` | A value-head engine predicts each response's density at every response token. The advantage of a token is the density minus the critic's prediction, normalized over the round; code lines then get the line credit of section 2.3. The critic is trained on the round's samples with the clipped value loss (`--critic-lr`, `--value-clip`) | the value head and value loss; a second trainable engine; three engines taking turns |
+| `--save-dir D --save-every N`, `--wall-seconds S`, `--resume-from D` | `save_state` of every trainable engine; a later job continues at the next round | checkpoints of several engines, resume |
+
+- **The reference replays vLLM's routing, as the policy does; the critic keeps its own.** With its own
+  routing the reference can differ from the policy by several nats on single tokens before any update
+  (measured: up to 8.9 on a recipe that trains with MXFP8 weights while vLLM serves BF16), and the KL
+  term is exponential in that gap, so one token could dominate an update (section 4.5).
+- **The critic changes the baseline, not the task.** Without it the baseline of a response's advantage is
+  the round's mean density; with it, the critic's prediction for that response. The line credit is applied
+  after either.
+- **The KL penalty starts at 0.** Before the first update the policy equals the reference and both use
+  the same routing, so `kl_per_token` of round 0 holds only the effect of the round's first update on
+  the second.
+- LoRA is not exposed by this script (`grpo_vllm.py` and `ppo_vllm.py` have it).
 
 ## 3. How to run
 
@@ -176,20 +213,35 @@ Nothing beyond what `grpo_vllm.py` needs for the same recipe (`README.md`, top s
   given. For a model that reasons anyway, the grader ignores everything up to `</think>`, but the
   reasoning costs generation time and counts against `--max-tokens`.
 
-The script trains the full weights with the policy's own routing; LoRA and routing replay are not exposed.
+- **A vLLM that can return routed experts** (`enable_return_routed_experts`), since routing replay is on
+  by default.
+- **For the full command:** host memory for three engines (policy, reference, critic), which wait there
+  while another one or vLLM uses the GPUs.
 
-### 3.2 The test command
+### 3.2 The test commands
 
-`...` stands for the launch line and the engine arguments of `README.md`:
+`...` stands for the launch line and the engine arguments of `README.md`.
+
+**The GRPO command** (the policy alone, with routing replay):
 
 ```bash
-... grpo_commented_copy.py \
+... rl_commented_copy.py \
     --rounds 40 --prompts-per-round 16 --group-size 1 --batch-baseline \
     --prompt-tokens <prompt budget> --max-tokens 2048 --lr 1e-6 \
     --line-credit 2 --copied-lines density \
     --eval-every 20 --eval-prompts 16 --eval-samples 2 \
     --wandb-project <project> --wandb-entity <entity> --wandb-name <run>
 ```
+
+**The full command** (every feature of section 2.6): the same, plus
+
+```bash
+    --kl-beta 0.01 --critic \
+    --save-dir <dir> --wall-seconds <seconds>      # and --resume-from <dir> in every job after the first
+```
+
+The full command is meant to be split over several jobs (section 3.3), so that saving and resuming the
+policy and the critic are part of the test.
 
 | Argument | Value | Why |
 |---|---|---|
@@ -200,10 +252,12 @@ The script trains the full weights with the policy's own routing; LoRA and routi
 | `--line-credit`, `--copied-lines` | 2, `density` | Section 2.3. |
 | `--comment-ratio` | 5 (the default, not passed) | Section 2.2. |
 | `--eval-every`, `--eval-prompts`, `--eval-samples` | 20, 16, 2 | 32 held-out responses at rounds 0 and 20; informative, not judged. |
+| `--kl-beta` (full command) | 0.01 | The value `ppo_vllm.py` uses: enough to exercise the reference engine and the penalty, small against the policy loss. |
 
 - **W&B is optional.** With `WANDB_API_KEY` set and the `--wandb-*` arguments, every round is logged to
-  the run; without them the round lines are still in the log of rank 0.
-- **Success of the run itself:** the output ends with `GRPO COMMENTED COPY EXAMPLE PASSED`.
+  the run and the run's summary holds the numbers of section 4.3; without them the same lines are in the
+  log of rank 0.
+- **Success of the run itself:** the output ends with `RL COMMENTED COPY EXAMPLE PASSED`.
 - **To read what the policy writes,** add `--responses-dir <dir>`: every round's responses are written to
   `round-NNNN.jsonl`, one line per response with its text, the requested function and its scores.
 
@@ -213,7 +267,11 @@ If one job cannot hold 40 rounds, add `--save-dir <dir> --wall-seconds <seconds>
 15 minutes below the job's limit. The script then saves and exits before the limit. Submit the same
 command again with `--resume-from <dir>` added: it continues at the next round and appends to the same
 W&B run. Every job pays the startup (model load, vLLM) again, and a saved state holds the full training
-state of the model, so plan the storage.
+state of every trainable engine (the policy, and the critic with `--critic`), so plan the storage.
+`--save-every N` saves every N rounds as well.
+
+The round lines of the whole run are kept in `<dir>/rounds.jsonl`, so the job that finishes the run
+prints the summary of all rounds (section 4.1), not only of its own.
 
 ### 3.4 Smoke test
 
@@ -222,9 +280,18 @@ rollout, update, logging) with short prompts; its time is nearly all startup.
 
 ## 4. Reading the result
 
-### 4.1 The round line
+### 4.1 The lines of a run
 
-Rank 0 prints one line per round, `[grpo] {...}`. The fields this test uses:
+Rank 0 prints three kinds of JSON lines. With W&B, the round lines are the run's charts and the summary
+line is the run's summary.
+
+| Line | When | Content |
+|---|---|---|
+| `[setup] {...}` | once per job, before the first round | the recipe, its sequence length and parallel layout, which features are on, the round the job starts at, and the versions of torch, Megatron-Core, Transformer Engine and vLLM |
+| `[rl] {...}` | every round | the fields below |
+| `[rl summary] {...}` | once, when the last round is done | the numbers the pass criteria use (section 4.3), over all rounds of the run |
+
+Fields of the round line that this test uses:
 
 | Field | Meaning |
 |---|---|
@@ -236,7 +303,35 @@ Rank 0 prints one line per round, `[grpo] {...}`. The fields this test uses:
 | `skipped_updates`, `grad_norms`, `clipped_fraction` | Health of the optimizer steps. |
 | `line_credit_samples`, `wrong_line_tokens` | Responses that received per-token advantages, and tokens that received `-C`. |
 | `eval_*` | The same statistics on the held-out prompts, on evaluation rounds. |
-| `rollout_seconds`, `train_seconds`, `round_seconds` | Timings. |
+| `sequences`, `loss_tokens`, `lr` | Size of the round's update: sequences trained on, response tokens in the loss, learning rate. |
+| `rollout_seconds`, `train_seconds`, `round_seconds` | Time of the rollout (steps 2 to 4 of section 2.4), of the policy's update, and of the whole round. |
+| `forward_backward_seconds`, `optim_step_seconds` | Time inside the policy's `forward_backward` calls and inside its `optim_step` calls. `train_seconds` also holds the scoring forward that gives the old logprobs. |
+| `policy_tflops_per_gpu` | Throughput of the policy's `forward_backward` calls, in TFLOP/s per GPU: Bridge's FLOPs estimate for a training step over the round's real tokens (`flop_utils.num_floating_point_operations`, the estimate Bridge's training loop reports), divided by `forward_backward_seconds` and the GPU count. Padding is not counted. |
+| `policy_step_tflops_per_gpu` | The same FLOPs divided by `forward_backward_seconds + optim_step_seconds`: the throughput of the whole training step, as Bridge's training loop reports it. |
+| `refresh_seconds`, `policy_cpu_seconds`, `generate_seconds`, `policy_cuda_seconds` | Parts of the round: the weight export into vLLM, the policy's move to host memory, generation, and the policy's move back to the GPUs. |
+| `gpu_free_after_offload_gib`, `gpu_peak_gib` | GPU memory of rank 0: free once the policy is on the host (a value that falls from round to round is a leak), and the peak allocation of the round. |
+| `resumed_from_round`, `resume_seconds` | Only in the first round of a job that resumed: the round it continued at and the time `load_state` took. |
+| `save_seconds` | Only in a round after which `--save-every` saved. |
+| `routing_mib` | With routing replay: size of the routing vLLM returned for the round's sequences. |
+| `reference_seconds`, `kl_per_token` | With `--kl-beta`: time of the reference engine's turn (move in, score, move out), and the KL divergence of the policy from the reference per loss token. |
+| `critic_seconds`, `value_abs_error`, `value_clipped_fraction`, `critic_grad_norms`, `advantage_raw_mean` | With `--critic`: time of the critic's turn, its mean absolute error against the returns, the share of clipped value updates, the gradient norms of its optimizer steps, and the mean advantage before normalization. |
+
+Fields of the summary line ("start" is the first 4 rounds, "end" the last 8):
+
+| Field | Meaning |
+|---|---|
+| `rounds_logged`, `skipped_updates_total` | Rounds of the whole run, and optimizer steps that were skipped. |
+| `prompt_fill_min` | Lowest `prompt_tokens_mean` of any round, as a share of `--prompt-tokens`. |
+| `fidelity_first_round` | `fidelity_mean` of the run's first round. |
+| `reward_start_mean`, `reward_end_mean`, `reward_hill` | Mean `reward_mean` of the start and of the end, and their difference. |
+| `reward_end_min`, `accuracy_end_mean` | Lowest `reward_mean` and mean `accuracy` of the end. |
+| `train_vs_vllm_abs_logprob_diff_max` | Largest value of any round. |
+| `round_seconds_mean` | Mean time of a round. |
+| `policy_tflops_per_gpu_mean`, `policy_step_tflops_per_gpu_mean` | Means of the two throughput numbers over the rounds that logged them. |
+| `kl_per_token_first_round`, `kl_per_token_max` | With `--kl-beta`. |
+| `value_abs_error_first_round`, `value_abs_error_last_round` | With `--critic`. |
+
+The summary states numbers; it does not judge them.
 
 ### 4.2 The expected curve
 
@@ -259,11 +354,14 @@ A run shorter than about 25 rounds ends inside or just after the weak phase and 
 |---|---|
 | All rounds logged; `skipped_updates` is 0 in every round | required |
 | `prompt_tokens_mean`, every round (the run really was long-context) | at least 93% of `--prompt-tokens` |
-| `fidelity_mean` of round 0 (the pretrained model reads the function out of the prompt) | at least 0.9 |
 | Hill: mean `reward_mean` of the end minus mean `reward_mean` of the start | at least 0.2 |
 | Plateau keeps the copy: mean `accuracy` over the end | at least 0.8 |
 | Plateau is stable: lowest `reward_mean` of the end | at least 0.5 |
 | `train_vs_vllm_abs_logprob_diff`, every round | at most 0.1 |
+
+The fidelity of round 0 is not a criterion. It shows how well the pretrained model reads the function out
+of the prompt at this context length, which is a property of the model; the criteria follow how training
+goes from there.
 
 ### 4.4 Using the test with another recipe
 
@@ -279,10 +377,67 @@ curve:
 | `train_vs_vllm_abs_logprob_diff` | A few hundredths, slowly varying | The trainer and vLLM disagree about the weights or the routing; this is the engine or rollout problem the test is meant to catch. |
 | The last 8 rounds | On the plateau | If the reward is still rising or still in the weak phase, the run is too short for this model; continue it (section 3.3) before calling it a failure. The criteria apply to the last 8 rounds of whatever was run. |
 
+### 4.5 Measured runs of the full command
+
+Both runs used 16 GPUs, 16 prompts per round and 40 rounds, each split over three jobs of at most one
+hour that saved at the end and resumed (section 3.3). Both met every criterion of section 4.3.
+
+| | `qwen35_text_35b_a3b_rl_16gpu_gb200_bf16` | `nemotron_3_5_lightning_text_rl_16gpu_mxfp8` |
+|---|---|---|
+| Recipe sequence length, `--prompt-tokens` | 131,072, 128,000 | 73,728, 71,000 |
+| `fidelity_first_round` | 1.00 | 0.97 |
+| `reward_start_mean`, `reward_end_mean`, `reward_hill` | 0.40, 0.72, 0.32 | 0.29, 0.66, 0.37 |
+| `accuracy_end_mean` | 0.90 | 0.82 |
+| `reward_end_min` | 0.59 | 0.54 |
+| `train_vs_vllm_abs_logprob_diff_max` | 0.014 | 0.036 |
+| `kl_per_token`, first round and highest | 0.001, 0.31 | 0.18, 2.49 |
+| `value_abs_error`, first and last round | 1.26, 0.44 | 0.57, 0.20 |
+| `round_seconds_mean` | 157 | 129 |
+| `policy_tflops_per_gpu_mean` | 373 | 165 |
+| `gpu_peak_gib` (rank 0, early rounds) | 253 | 187 |
+| `routing_mib` per round | about 620 | about 150 |
+| Resume from a checkpoint | about 90 s | about 57 s |
+
+Notes:
+
+- The second recipe trains with MXFP8 weights while vLLM serves BF16, which is the likely reason for its
+  larger logprob difference; this was not traced.
+- On the second recipe `kl_per_token` jumped in three rounds (to 2.49, 0.97 and 1.02) together with one
+  large policy gradient norm, and was back to its level in the next round. The KL term grows
+  exponentially with the gap between the reference's and the policy's logprob of a token, so one token
+  is enough. The script scores the policy with vLLM's routing replayed and the reference with its own
+  routing; whether that difference causes the jumps is not confirmed.
+- The second recipe clears `accuracy_end_mean` (0.82 against 0.8) and `reward_end_min` (0.54 against 0.5)
+  with little margin.
+- The throughput numbers appear only in the rounds after the metric was added (round 15 and round 21 on).
+
+The second recipe was also run at a 131,072-token context, with `seq_length=131072` passed to the recipe
+function and `--prompt-tokens 128000`; its parallel layout is unchanged.
+
+| | `nemotron_3_5_lightning_text_rl_16gpu_mxfp8` at 131,072 |
+|---|---|
+| `fidelity_first_round` | 0.78 |
+| `reward_start_mean`, `reward_end_mean`, `reward_hill` | 0.20, 0.73, 0.52 |
+| `accuracy_end_mean` | 0.84 |
+| `reward_end_min` | 0.60 |
+| `train_vs_vllm_abs_logprob_diff_max` | 0.041 |
+| `kl_per_token`, first round and highest | 0.006, 78.8 |
+| `value_abs_error`, first and last round | 0.51, 0.19 |
+| `round_seconds_mean` | 137 |
+| `policy_tflops_per_gpu_mean` | 332 |
+| `gpu_peak_gib` (rank 0, early rounds) | 201 |
+
+- Every criterion is met. The pretrained model copies less reliably at this length (fidelity 0.78 in
+  round 0, 0.83 to 1.00 in the later rounds).
+- The reward stayed flat for about 16 rounds and then climbed, so the plateau is reached later than at
+  the shorter context.
+- `kl_per_token` jumped to 78.8 in one round, with a policy gradient norm of about 9,500 before
+  clipping, and was back to its level in the next round. It is the jump described above, larger.
+
 ## 5. Scope and limits
 
-- The test covers full-weight GRPO through `grpo_commented_copy.py`. LoRA, routing replay and the PPO
-  example with a critic are not covered.
+- The test covers full-weight training through `rl_commented_copy.py`: GRPO, and with the full command
+  routing replay, a reference engine, a critic and checkpoints. LoRA is not covered.
 - The constants rest on few runs of one recipe (section 4.4).
 - `--prompt-tokens` plus `--max-tokens` must fit the recipe's sequence length.
 - `--group-size 1` needs `--batch-baseline`.

@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 VALUE_HEAD_MODEL_SETTINGS = {
     "mtp_num_layers": None,
     "mtp_enabled": False,
+    # A hybrid model with a repeated MTP layer keeps that layer whatever the layer count says, and then
+    # sets the count back to 1.
+    "mtp_use_repeated_layer": False,
     "share_embeddings_and_output_weights": False,
 }
 

@@ -55,16 +55,28 @@ def _ppo_arguments(parser) -> None:
     parser.add_argument("--value-clip", type=float, default=0.5)
 
 
-def critic_round(critic: TrainingEngine, samples: list[Sample], datums: list[Datum], args) -> dict[str, float]:
-    """Score with the critic, write GAE advantages/returns into the Datums, then update the critic."""
+def critic_round(
+    critic: TrainingEngine,
+    samples: list[Sample],
+    datums: list[Datum],
+    args,
+    *,
+    terminal_rewards: list[float] | None = None,
+) -> dict[str, float]:
+    """Score with the critic, write GAE advantages/returns into the Datums, then update the critic.
+
+    ``terminal_rewards`` replaces each sample's reward as what the critic learns to predict (one per sample).
+    """
     critic.cuda()
     start = time.perf_counter()
     values = critic.forward_only(without_routing(datums)).values
+    if terminal_rewards is None:
+        terminal_rewards = [sample.reward for sample in samples]
     all_adv = []
-    for sample, datum, value in zip(samples, datums, values):
+    for terminal, datum, value in zip(terminal_rewards, datums, values):
         v = response_slice(datum, value.cpu())
         rewards = torch.zeros_like(v)
-        rewards[-1] = sample.reward
+        rewards[-1] = terminal
         adv, ret = gae(rewards, v)
         mask = datum.loss_mask.bool()
         datum.advantages[mask] = adv
