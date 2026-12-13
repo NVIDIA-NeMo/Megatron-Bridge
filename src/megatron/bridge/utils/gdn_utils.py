@@ -33,9 +33,9 @@ _TRANSFORMER_ENGINE_GDN_FP8_RAISING_RELEASE = (2, 19)
 TRANSFORMER_ENGINE_GDN_FP8_VERSION = (2, 20, 2)
 CUDNN_FRONTEND_GDN_MIN_VERSION = (1, 27, 0)  # first cuDNN frontend with cudnn.linear_attention
 CUDNN_FRONTEND_GDN_NAN_FREE_VERSION = (1, 29, 0)  # earlier GatedDeltaNet kernels can return NaN
-# CUTEDSL_MIN_VERSION in cudnn/frost/buffers.py of cuDNN frontend 1.29.0. Below it the frontend routes
-# GatedDeltaNet to its cuTile engine instead of the FROST engine, and cuTile is slower than FLA.
-CUTLASS_DSL_GDN_MIN_VERSION = (4, 7, 0)
+# CUTEDSL_MIN_VERSION in cudnn/frost/buffers.py of cuDNN frontend 1.35.0 (1.29.0 had 4.7.0). Below it the frontend
+# routes GatedDeltaNet to its cuTile engine instead of the FROST engine, and cuTile is slower than FLA.
+CUTLASS_DSL_GDN_MIN_VERSION = (4, 8, 0)
 _LEADING_INTEGER = re.compile(r"^(\d+)")
 
 
@@ -57,7 +57,7 @@ def _release_tuple(version: str) -> tuple[int, ...]:
 
 
 def _version_str(version: tuple[int, ...]) -> str:
-    """Render a release tuple such as ``(4, 7, 0)`` as ``"4.7.0"``."""
+    """Render a release tuple such as ``(4, 8, 0)`` as ``"4.8.0"``."""
     return ".".join(str(part) for part in version)
 
 
