@@ -342,6 +342,48 @@ def test_nvfp4_perf_recipes_use_gtp_partial_cuda_graphs_and_nccl_ep(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "recipe_factory",
+    [
+        nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config,
+        nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config,
+    ],
+    ids=["gb300", "vrnvl72"],
+)
+def test_gb300_and_vrnvl72_nvfp4_perf_recipes_offload_without_activation_recompute(recipe_factory) -> None:
+    """GB300 and VRNVL72 Ultra NVFP4 offload the expert MLP input and recompute no activation."""
+    cfg = recipe_factory()
+
+    assert cfg.model.recompute_granularity is None
+    assert cfg.model.recompute_modules is None
+    assert cfg.model.recompute_method is None
+    assert cfg.model.recompute_num_layers is None
+
+    assert cfg.model.fine_grained_activation_offloading is True
+    assert cfg.model.offload_modules == ["fused_group_mlp"]
+    assert cfg.model.min_offloaded_tensor_size == 500_000_000
+    assert cfg.env_vars["NVTE_CPU_OFFLOAD_V1"] == 1
+    assert cfg.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "recipe_factory",
+    [
+        nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config,
+        nemotron_3_ultra_pretrain_256gpu_vrnvl72_fp8mx_config,
+    ],
+    ids=["gb300", "vrnvl72"],
+)
+def test_gb300_and_vrnvl72_fp8mx_perf_recipes_keep_moe_act_recompute(recipe_factory) -> None:
+    """GB300 and VRNVL72 Ultra MXFP8 keep selective recompute of the expert activation."""
+    cfg = recipe_factory()
+
+    assert cfg.model.recompute_granularity == "selective"
+    assert cfg.model.recompute_modules == ["moe_act"]
+
+
+@pytest.mark.unit
 def test_openmath_sft_recipe_name_matches_its_384gpu_layout() -> None:
     assert recipes.nemotron_3_ultra_sft_384gpu_h100_bf16_openmathinstruct2_packed_config is (
         nemotron_3_ultra_sft_384gpu_h100_bf16_openmathinstruct2_packed_config

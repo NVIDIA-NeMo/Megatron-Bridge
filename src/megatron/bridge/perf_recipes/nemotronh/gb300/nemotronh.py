@@ -336,8 +336,8 @@ def nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config(*, num_gpus: int = 256) 
 
     TP1 / PP1 / CP1 / EP64 / ETP1, GBS 256 / MBS 1, seq 8192, BF16 + NVFP4 mixed
     precision, dense GTP64, NCCLEP flex dispatcher with local attention/Mamba CUDA
-    graphs, CuteDSL fused grouped MLP, selective recompute + fine-grained activation
-    offload of the expert MLP, MTP=2.
+    graphs, CuteDSL fused grouped MLP, fine-grained activation offload of the expert
+    MLP without activation recompute, MTP=2.
 
     Args:
         num_gpus: Retained for compatibility; sharding is rack-local and the
@@ -377,10 +377,12 @@ def nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config(*, num_gpus: int = 256) 
     cfg.model.fine_grained_activation_offloading = True
     cfg.model.offload_modules = ["fused_group_mlp"]
 
-    # Selective recompute of the MoE activation
-    # recomputes the activation output of the MoE expert MLP, while FC1 output (activation input) is saved and offloaded to cpu
-    cfg.model.recompute_granularity = "selective"
-    cfg.model.recompute_modules = ["moe_act"]
+    # No activation recompute. The fused expert MLP keeps its FC2 input for the backward pass instead of
+    # rebuilding it in the activation backward kernel; the FC1 output is still saved and offloaded to cpu.
+    cfg.model.recompute_granularity = None
+    cfg.model.recompute_modules = None
+    cfg.model.recompute_method = None
+    cfg.model.recompute_num_layers = None
 
     _apply_nemotron_3_ultra_perf_defaults(cfg)
 
@@ -427,9 +429,8 @@ def nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config(*, num_gpus: int = 256) 
         # Required by fine_grained_activation_offloading (TE >= 2.10.0) to avoid
         # offloading weights;
         "NVTE_CPU_OFFLOAD_V1": 1,
-        # Enable TE's CuteDSL fused grouped MLP kernel (sm100+). Required by the
-        # op fuser + fused weighted squared-ReLU with moe_act activation recompute
-        # (ScaledSReLU(activation_recompute_in_mlp=True) only runs on this path).
+        # Enable TE's CuteDSL fused grouped MLP kernel (sm100+) for the op fuser +
+        # fused weighted squared-ReLU expert MLP.
         "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
         # NVFP4 fast-math path.
         "NVTE_USE_FAST_MATH": 1,
