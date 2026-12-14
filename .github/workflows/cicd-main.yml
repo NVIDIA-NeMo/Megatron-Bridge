@@ -1262,18 +1262,13 @@ jobs:
         || needs.configure.outputs.perf_scripts_only == 'true'
         || (needs.configure.outputs.dependency_only == 'true' && needs.Nemo_CICD_Test.result == 'success')
       )
+    permissions:
+      statuses: write
     steps:
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.BOT_ID }}
-          private-key: ${{ secrets.BOT_KEY }}
-
       - name: Generate fake coverage report
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
-          github-token: ${{ steps.app-token.outputs.token }}
+          github-token: ${{ github.token }}
           script: |
             await github.rest.repos.createCommitStatus({
               owner: context.repo.owner,
