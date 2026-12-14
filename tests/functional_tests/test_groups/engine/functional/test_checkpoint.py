@@ -81,6 +81,24 @@ def test_resumed_run_continues_like_the_uninterrupted_one(
     assert changed < 1e-4
 
 
+@pytest.mark.layouts("base")
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full_weights", "lora"])
+def test_load_restores_the_newest_save_of_a_root(make_recipe, build, work_dir, layout, request, lora):
+    """``load_state`` reads the root's newest checkpoint each time, also when the same engine has already
+    loaded an older checkpoint of that root (a job that saves, loads and saves again to one directory)."""
+    root = os.path.join(work_dir, f"newest-{layout}-{request.node.callspec.id}")
+    checks.on_rank0(lambda: shutil.rmtree(root, ignore_errors=True))
+    engine = build(make_recipe(), checks.PackReplayEngine, lora=lora)
+    _update(engine, 1)
+    engine.save_state(root, user_state={"consumed_steps": 1})
+    assert engine.load_state(root) == {"consumed_steps": 1}
+    _update(engine, 2)
+    engine.save_state(root, user_state={"consumed_steps": 2})
+
+    assert engine.load_state(root) == {"consumed_steps": 2}
+    assert engine.step == 2
+
+
 @pytest.mark.parametrize("lora", [None, LORA], ids=["full_weights", "lora"])
 def test_export_stream_equals_export_directory(make_recipe, build, work_dir, hf_dir, layout, request, lora):
     """``export`` gives the same trained weights under the same names as an HF directory and as a stream of

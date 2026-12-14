@@ -10,7 +10,7 @@ size (16 ranks for the Qwen3.5-35B-A3B recipe used below) and share three argume
 | `--recipe-kwargs` | JSON for the recipe function, e.g. `'{"hf_path": "/models/qwen35-text-35b-a3b"}'` (a local HF directory with config, tokenizer and safetensors) |
 | `--checkpoint` | Megatron checkpoint to load the model weights from |
 
-The construction gate and the two RL examples also accept `--model <hf dir or id> --seq-length <tokens>
+The RL examples also accept `--model <hf dir or id> --seq-length <tokens>
 [--hardware GB300]` instead of `--recipe`/`--recipe-kwargs`. They then build every engine directly with
 `TrainingEngine(model, seq_length=..., checkpoint_path=..., overrides=...)`: the recipe is resolved from the
 model's HF config, the GPU family (detected from the device name unless given) and the context length,
@@ -50,15 +50,6 @@ srun --nodes=4 --ntasks-per-node=4 --gpus-per-node=4 \
 
 ## Examples
 
-### `construct_from_recipe.py` (construction gate)
-
-Builds a trainable actor and a frozen reference from the same recipe, prints parallel info,
-parameter counts and memory, closes the actor and checks the reference still works and the actor's
-memory was released. Extra: `--skip-reference`; trailing `key=value` pairs are recipe overrides
-(`model.context_parallel_size=4`). With `--model` both engines are built through
-`TrainingEngine(model, seq_length=..., overrides=...)`, the `key=value` pairs becoming the constructor's
-`overrides` dict.
-
 ### `sft_from_recipe.py` (SFT, checkpoints, export)
 
 Engine-driven SFT on packed data, logged to W&B. Each step consumes `--packs-per-step` rows in
@@ -72,18 +63,9 @@ takes the value per step.
 
 - `--save-at N --save-dir ROOT [--async-save]` saves an engine checkpoint after step N;
   `--resume-from ROOT` continues a run (the data cursor travels in `user_state`).
-- `--export-dir DIR` writes an HF checkpoint at the end and verifies it. With `--lora-rank` it also
-  writes and checks an adapter-only export in `DIR-adapter`, which records `--base-model-name-or-path`
-  (the HF model `--checkpoint` holds) as the adapters' base.
-
-### `refit_vllm.py` (refit to vllm on other GPUs: performance and accuracy)
-
-A trainer on M GPUs (`--tp/--ep/--pp`, optionally `--fp8` or `--lora`) perturbs its weights and refits N
-TP-1 vllm engines started separately (one `refit_vllm.py rollout --rank r` per GPU). It times each refit
-on both sides (the rollout's time includes `reload_weights`) next to `export(streaming=True)`; checks that
-vllm samples scored by `forward_only` stay within `--max-logprob-diff` of vllm's logprobs (skipped with
-`--fp8`); and that every vllm parameter equals, bit for bit, what the same engine holds after loading the
-trainer's export. Prints `REFIT VLLM PASSED`. The launch is in the module docstring.
+- `--export-dir DIR` writes an HF checkpoint at the end. With `--lora-rank` it holds the merged weights,
+  and an adapter-only export goes to `DIR-adapter`, which records `--base-model-name-or-path` (the HF
+  model `--checkpoint` holds) as the adapters' base.
 
 ### `grpo_vllm.py` (GRPO + truncated importance sampling, vllm colocated)
 
@@ -124,17 +106,18 @@ Knobs:
   jobs append to one run.
 
 - `--rollout-world N` runs vllm on N GPUs of its own instead of colocated: start
-  `vllm_rollout_remote.py` once per rollout GPU next to the trainer. The weight refresh is a refit through
+  `vllm_utils/vllm_rollout_remote.py` once per rollout GPU next to the trainer, as a module from this
+  folder. The weight refresh is a refit through
   the refit API (`connect_rollout` once, `refit()` every round, enqueued so the policy's scoring overlaps
   the transfer), the policy stays resident, and prompts and samples go through a TCP store on rank 0
   (`--rollout-port + 1`). The rollout's `--max-model-len` must cover `--max-prompt-tokens` plus
   `--max-tokens`; pass `--rollout-address <rank 0 host>` (trainer) and `--address` (rollout) across
-  nodes. `--router-replay` and `--measure-merge-every` need the colocated rollout.
+  nodes. `--router-replay` needs the colocated rollout.
 
   ```bash
   CUDA_VISIBLE_DEVICES=0,1,2,3 ... -m torch.distributed.run --nproc-per-node 4 grpo_vllm.py \
       <arguments above> --rollout-world 4 --rollout-port 29600 &
-  for r in 0 1 2 3; do CUDA_VISIBLE_DEVICES=$((r + 4)) python vllm_rollout_remote.py --rank $r \
+  for r in 0 1 2 3; do CUDA_VISIBLE_DEVICES=$((r + 4)) python -m vllm_utils.vllm_rollout_remote --rank $r \
       --rollout-world 4 --port 29600 --hf-path <hf path> --max-model-len 128064 & done; wait
   ```
 
@@ -223,6 +206,17 @@ run and a `[rl summary] {...}` line closes it.
 
 ## Shared modules
 
+The example scripts are the files of this folder. What they share is in two subfolders, imported as
+packages (`from env.dapo_math import ...`, `from vllm_utils.vllm_rollout import ...`), so the scripts run
+from this folder or by their path:
+
+| Folder | Holds |
+|---|---|
+| `env/` | The RL environments: prompts, rewards and the sample-to-`Datum` assembly. |
+| `vllm_utils/` | vllm as the rollout backend: rollout in the training process or on its own GPUs, and the weight refresh. It is not named `vllm`, which would shadow the vllm package for the scripts next to it. |
+
+`env/`:
+
 - `commented_copy.py`: the commented-copy task, standard library only: the prompt generator
   (`build_prompt`) and the reward (`grade`, `score`).
 - `dapo_math.py`: DAPO-Math prompt loading with the chat template, the +1/-1 reward, GRPO group
@@ -231,9 +225,15 @@ run and a `[rl summary] {...}` line closes it.
   `without_routing` strips the field for engines that should route natively).
 - `dapo_math_reward.py`: verl's DAPO scorer, copied unchanged (Minerva-style `Answer:` extraction
   first, then the last `\boxed{}`).
+
+`vllm_utils/`:
+
+- `vllm_weights.py`: loads HF-layout weights into a running vllm model in place (`load_weights`), used by
+  both rollouts.
 - `vllm_rollout_remote.py`: vllm on its own GPUs. `RemoteVllmRollout` is the trainer's drop-in for
-  `VllmRollout` (refresh by refit, generation through a TCP store on rank 0); run as a script, it is one
-  rollout rank (a TP-1 vllm engine that loads each refit with `reload_weights`).
+  `VllmRollout` (refresh by refit, generation through a TCP store on rank 0); run as a module
+  (`python -m vllm_utils.vllm_rollout_remote`), it is one rollout rank (a TP-1 vllm engine that loads
+  each refit with `reload_weights`).
 - `vllm_rollout.py`: vllm 0.29 in the training process (`distributed_executor_backend="external_launcher"`,
   one data-parallel replica per rank, `async_scheduling=False`), weight refresh through the runner's
   layerwise reload from `engine.export(streaming=True)`, sleep level 2 between rounds, and sharded

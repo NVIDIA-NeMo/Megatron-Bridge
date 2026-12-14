@@ -29,11 +29,11 @@ import time
 
 import numpy as np
 import torch
-import vllm_weights
-from dapo_math import MathPrompt, Sample
+from env.dapo_math import MathPrompt, Sample
 
 from megatron.bridge.engine import TrainingEngine
 from megatron.bridge.utils.common_utils import print_rank_0
+from vllm_utils import vllm_weights
 
 
 _MODEL_PATHS = (

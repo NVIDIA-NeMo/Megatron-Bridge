@@ -20,10 +20,8 @@ the recipe's warmup + cosine schedule computed here (the caller owns the schedul
 ``--save-at N --save-dir ROOT`` saves an engine checkpoint after step N (``--async-save`` for the
 asynchronous path, waited for at the end); ``--resume-from ROOT`` restores it into a fresh engine and
 continues from the next step on the next data batch. The data cursor travels as ``user_state``.
-With a LoRA engine, ``--check-resume-guards ROOT`` adds two resume checks: right after the resume,
-``load_state`` must refuse the checkpoint under other LoRA settings before reading anything; and after
-the run, a save to ``ROOT`` must be what a following ``load_state(ROOT)`` restores, although an earlier
-save to ``ROOT`` was already loaded in the same process.
+``--export-dir DIR`` exports the trained weights as an HF directory after the run; a LoRA engine exports the
+merged weights there and the adapters alone, in the PEFT layout, to ``DIR-adapter``.
 
 ``PackReplayEngine`` shows how to override ``preprocess``: it keeps each original parquet pack as one
 microbatch instead of letting the engine pack the Datums of a call itself.
@@ -37,7 +35,6 @@ import logging
 import math
 import time
 from collections.abc import Iterator
-from typing import Any
 
 import pyarrow.parquet as pq
 import torch
@@ -116,7 +113,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--save-dir", default=None, help="Checkpoint root for --save-at")
     parser.add_argument("--async-save", action="store_true", help="Use the asynchronous save for --save-at")
     parser.add_argument("--resume-from", default=None, help="Engine checkpoint root to resume from")
-    parser.add_argument("--export-dir", default=None, help="After training, export HF weights here and verify")
+    parser.add_argument("--export-dir", default=None, help="After training, export HF weights here")
     parser.add_argument(
         "--base-model-name-or-path",
         default=None,
@@ -131,12 +128,6 @@ def _parse_args() -> argparse.Namespace:
         default="shared",
         help="LoRA layout on grouped MoE expert linears (LoraConfig.expert_adapters)",
     )
-    parser.add_argument(
-        "--check-resume-guards",
-        default=None,
-        metavar="ROOT",
-        help="With --resume-from and --lora-rank: check the LoRA-settings refusal and a reload after a newer save",
-    )
     return parser.parse_args()
 
 
@@ -146,128 +137,6 @@ def lora_config(args: argparse.Namespace) -> LoraConfig | None:
     if not args.lora_rank:
         return None
     return LoraConfig(rank=args.lora_rank, alpha=args.lora_alpha, expert_adapters=args.lora_expert_adapters)
-
-
-def check_lora_settings_guard(engine: TrainingEngine, path: str) -> None:
-    """LoRA resume gate: ``load_state`` refuses a checkpoint saved with other LoRA settings, before reading it.
-
-    The engine's recorded alpha is changed for the call only. Adapters keep their own scale, so the model is
-    untouched, and the refused load must leave the update count where it was.
-    """
-    peft, updates = engine._peft, engine.step
-    alpha = peft.alpha
-    peft.alpha = alpha * 2
-    try:
-        engine.load_state(path)
-    except ValueError as error:
-        assert "was saved with lora=" in str(error), error
-    else:
-        raise AssertionError("load_state accepted a checkpoint saved with another LoRA alpha")
-    finally:
-        peft.alpha = alpha
-    assert engine.step == updates, f"the refused load moved the update count to {engine.step}"
-    print_rank_0("[guard] load_state refused other LoRA settings before reading: PASSED")
-
-
-def check_adapter_export(engine: TrainingEngine, adapter_dir: str, base_model_name_or_path: str) -> None:
-    """Adapter-only export: a PEFT directory, then the adapter stream, rewritten into the same PEFT layout,
-    compared tensor by tensor against the file (rank 0). Streamed names must be distinct: the PEFT
-    conversion keeps one tensor per name, so a repeated name would lose data on both sides alike."""
-    import os
-    from collections import Counter
-
-    from safetensors import safe_open
-
-    from megatron.bridge.models.conversion.model_bridge import HFWeightTuple
-    from megatron.bridge.models.conversion.peft_bridge import convert_adapter_weights_to_peft_state
-
-    start = time.time()
-    engine.export(path=adapter_dir, adapter_only=True, base_model_name_or_path=base_model_name_or_path)
-    torch.distributed.barrier()
-    print_rank_0(f"[export] adapter directory {adapter_dir} written in {time.time() - start:.1f}s")
-    rank0 = torch.distributed.get_rank() == 0
-    streamed, families = [], {}
-    for name, tensor in engine.export(streaming=True, adapter_only=True):
-        if not rank0:
-            continue
-        streamed.append(HFWeightTuple(name, tensor.detach().cpu().clone()))
-        stem = name.split(".lora_")[0]
-        family = ".".join(part for part in stem.split(".")[-2:] if not part.isdigit())
-        families[family] = families.get(family, 0) + 1
-    if rank0:
-        counts = Counter(item.param_name for item in streamed)
-        repeated = sorted(name for name, count in counts.items() if count > 1)
-        assert not repeated, f"the adapter stream repeats {len(repeated)} names, e.g. {repeated[0]}"
-        state, _, _ = convert_adapter_weights_to_peft_state(streamed)
-        saved = safe_open(os.path.join(adapter_dir, "adapter_model.safetensors"), framework="pt")
-        file_keys = set(saved.keys())
-        missing = sorted(set(state) - file_keys)
-        extra = sorted(file_keys - set(state))
-        max_diff = max(
-            (
-                (state[key].float() - saved.get_tensor(key).float()).abs().max().item()
-                for key in set(state) & file_keys
-            ),
-            default=0.0,
-        )
-        with open(os.path.join(adapter_dir, "adapter_config.json")) as handle:
-            config = json.load(handle)
-        print_rank_0(
-            f"[export] adapters: {len(streamed)} streamed tensors -> {len(state)} PEFT tensors, {len(file_keys)} in "
-            f"the file; per module: {families}; r={config.get('r')} lora_alpha={config.get('lora_alpha')} "
-            f"targets={config.get('target_modules')}; max |stream - file|={max_diff:.3e}; "
-            f"missing={missing[:5]} extra={extra[:5]}"
-        )
-        assert streamed, "the adapter stream is empty"
-        assert not missing and not extra, f"stream and file disagree: {len(missing)} missing, {len(extra)} extra"
-        assert max_diff == 0.0, f"streamed and written adapters differ by {max_diff}"
-    print_rank_0("ADAPTER EXPORT CHECK PASSED")
-
-
-def check_export(engine: TrainingEngine, export_dir: str) -> None:
-    """Directory export, then streaming export compared tensor by tensor against the written files (rank 0)."""
-    import json
-    import os
-
-    from safetensors import safe_open
-
-    start = time.time()
-    engine.export(path=export_dir)
-    torch.distributed.barrier()
-    print_rank_0(f"[export] directory {export_dir} written in {time.time() - start:.1f}s")
-    rank0 = torch.distributed.get_rank() == 0
-    weight_map: dict[str, str] = {}
-    if rank0:
-        index = os.path.join(export_dir, "model.safetensors.index.json")
-        if os.path.exists(index):
-            with open(index) as handle:
-                weight_map = json.load(handle)["weight_map"]
-        else:
-            weight_map = {}
-    start = time.time()
-    count, max_diff, missing = 0, 0.0, []
-    files: dict[str, Any] = {}
-    for name, tensor in engine.export(streaming=True):
-        count += 1
-        if not rank0:
-            continue
-        file_name = weight_map.get(name, "model.safetensors")
-        if file_name not in files:
-            files[file_name] = safe_open(os.path.join(export_dir, file_name), framework="pt")
-        if name not in files[file_name].keys():
-            missing.append(name)
-            continue
-        saved = files[file_name].get_tensor(name)
-        max_diff = max(max_diff, (tensor.detach().cpu().float() - saved.float()).abs().max().item())
-    print_rank_0(
-        f"[export] streamed {count} tensors in {time.time() - start:.1f}s; directory holds "
-        f"{len(weight_map) if weight_map else 'n/a'}; max |stream - file|={max_diff:.3e}; missing={missing[:5]}"
-    )
-    if rank0:
-        assert not missing, f"{len(missing)} streamed tensors are not in the directory export"
-        assert max_diff == 0.0, f"streamed and written weights differ by {max_diff}"
-        assert not weight_map or count == len(weight_map), "streamed and written tensor counts differ"
-    print_rank_0("EXPORT CHECK PASSED")
 
 
 def iter_pack_batches(path: str, packs_per_step: int, *, skip_steps: int = 0) -> Iterator[list[Datum]]:
@@ -344,13 +213,6 @@ def train(args: argparse.Namespace, recipe) -> None:
         assert user_state is not None and "consumed_steps" in user_state, f"no data cursor in {user_state!r}"
         first_step = user_state["consumed_steps"] + 1
         print_rank_0(f"[ckpt] resumed from {args.resume_from}: updates {engine.step}, user_state {user_state}")
-    if args.check_resume_guards:
-        if not (args.resume_from and args.lora_rank):
-            raise SystemExit("--check-resume-guards needs --resume-from and --lora-rank")
-        check_lora_settings_guard(engine, args.resume_from)
-        # A first save and load of the guard root, so a cached read of its tracker would be stale later.
-        engine.save_state(args.check_resume_guards, user_state={"consumed_steps": first_step - 1})
-        engine.load_state(args.check_resume_guards)
     batches = iter_pack_batches(args.parquet, args.packs_per_step, skip_steps=first_step - 1)
     handle = None
     for step in range(first_step, args.iters + 1):
@@ -388,16 +250,14 @@ def train(args: argparse.Namespace, recipe) -> None:
         start = time.time()
         handle.wait()
         print_rank_0(f"[ckpt] checkpoint {handle.path} durable; wait took {time.time() - start:.1f}s")
-    if args.check_resume_guards:
-        updates = engine.step
-        engine.save_state(args.check_resume_guards, user_state={"consumed_steps": args.iters})
-        engine.load_state(args.check_resume_guards)
-        assert engine.step == updates, f"a load after a newer save restored update {engine.step}, not {updates}"
-        print_rank_0(f"[guard] load_state after a newer save to the same root restored update {updates}: PASSED")
     if args.export_dir:
-        check_export(engine, args.export_dir)
+        start = time.time()
+        engine.export(path=args.export_dir)
+        print_rank_0(f"[export] directory {args.export_dir} written in {time.time() - start:.1f}s")
         if adapter_export:
-            check_adapter_export(engine, args.export_dir.rstrip("/") + "-adapter", args.base_model_name_or_path)
+            adapter_dir = args.export_dir.rstrip("/") + "-adapter"
+            engine.export(path=adapter_dir, adapter_only=True, base_model_name_or_path=args.base_model_name_or_path)
+            print_rank_0(f"[export] adapter directory {adapter_dir} written")
         elif args.lora_rank:
             print_rank_0("[export] no adapter-only export: not implemented for outer_shared expert adapters yet")
     if run is not None:

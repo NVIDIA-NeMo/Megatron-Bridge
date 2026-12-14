@@ -28,7 +28,7 @@ import logging
 import time
 
 import torch
-from dapo_math import Sample, gae, response_slice, to_datum, without_routing
+from env.dapo_math import Sample, gae, response_slice, to_datum, without_routing
 from grpo_vllm import (
     RunLogger,
     build_engine,
@@ -43,7 +43,7 @@ from grpo_vllm import (
     train_round,
 )
 from grpo_vllm import parse_args as parse_grpo_args
-from vllm_rollout import VllmRollout
+from vllm_utils.vllm_rollout import VllmRollout
 
 from megatron.bridge.engine import AdamParams, Datum, TrainingEngine
 from megatron.bridge.utils.common_utils import print_rank_0

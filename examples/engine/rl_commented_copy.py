@@ -17,7 +17,7 @@ Without options the loop is ``grpo_vllm.py``'s GRPO (refresh vllm, offload the p
 normalize within each group, train with PPO-clip and truncated importance sampling) on another task, with
 rollout routing replay on (``--no-router-replay`` turns it off). Every sequence is
 about ``--prompt-tokens`` long, so the policy trains at the recipe's full context, while generation stays
-short because the length is in the prompt. The reward is the density of an exact copy (``commented_copy.py``):
+short because the length is in the prompt. The reward is the density of an exact copy (``env/commented_copy.py``):
 an exact copy needs the model to read a function from deep inside the prompt, and density, the amount of
 comments up to a bounded target, is what the reward asks for beyond the prompt's request, so it climbs
 with training and then stays.
@@ -39,8 +39,8 @@ import time
 import megatron.core
 import torch
 import transformer_engine
-from commented_copy import CopyPrompt, build_prompt, score, token_credits
-from dapo_math import Sample, group_advantages, to_datum
+from env.commented_copy import CopyPrompt, build_prompt, score, token_credits
+from env.dapo_math import Sample, group_advantages, to_datum
 from grpo_vllm import (
     RunLogger,
     build_engine,
@@ -52,7 +52,7 @@ from grpo_vllm import (
 )
 from ppo_vllm import critic_round
 from transformers import AutoTokenizer
-from vllm_rollout import VllmRollout
+from vllm_utils.vllm_rollout import VllmRollout
 
 from megatron.bridge.engine import TrainingEngine
 from megatron.bridge.utils.common_utils import print_rank_0
@@ -282,7 +282,7 @@ def rollout_round(
         )
     rollout.sleep()
     stats = {
-        "refresh_seconds": refreshed - start,
+        "refit_seconds": refreshed - start,
         "policy_cpu_seconds": offloaded - refreshed,
         "generate_seconds": time.perf_counter() - offloaded,
         "gpu_free_after_offload_gib": free_bytes / 2**30,
@@ -326,7 +326,7 @@ def run_summary(history: list[dict], args: argparse.Namespace) -> dict:
         "round_seconds_mean": sum(stats["round_seconds"] for stats in history) / len(history),
     }
     # Rounds logged before the metric existed have none.
-    for name in ("policy_tflops_per_gpu", "policy_step_tflops_per_gpu"):
+    for name in ("refit_seconds", "policy_tflops_per_gpu", "policy_step_tflops_per_gpu"):
         values = [stats[name] for stats in history if name in stats]
         if values:
             summary[f"{name}_mean"] = sum(values) / len(values)

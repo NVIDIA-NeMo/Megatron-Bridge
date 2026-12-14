@@ -307,8 +307,8 @@ the text recipe. Missing:
 
 ## Examples
 
-- The vllm rollout, sleep/wake and weight-refresh helpers live in `examples/engine/vllm_rollout.py`,
-  not in the package; a user writing their own loop copies that file.
+- The vllm rollout, sleep/wake and weight-refresh helpers live in `examples/engine/vllm_utils/`,
+  not in the package; a user writing their own loop copies that folder.
 - The RL examples assume the DAPO-Math parquet and a Megatron checkpoint; no HF-hub-only quickstart.
 - Convergence runs with routing replay at 128K and with LoRA have not been done; the runs so far are
   API checks.

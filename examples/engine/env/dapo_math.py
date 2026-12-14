@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import pyarrow.parquet as pq
 import torch
-from dapo_math_reward import compute_score
+from env.dapo_math_reward import compute_score
 
 from megatron.bridge.engine import Datum
 
