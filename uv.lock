@@ -43,7 +43,7 @@ overrides = [
     { name = "langchain", specifier = ">=0.3.28" },
     { name = "langchain-core", specifier = ">=0.3.80" },
     { name = "mlflow", specifier = ">=3.16.0" },
-    { name = "nvidia-cudnn-frontend", specifier = "==1.33.0" },
+    { name = "nvidia-cudnn-frontend", specifier = "==1.35.0" },
     { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "sys_platform == 'never'" },
     { name = "nvidia-modelopt", specifier = "==0.49.0rc0", index = "https://pypi.nvidia.com/" },
     { name = "onnx", specifier = ">=1.21.0" },
@@ -3958,7 +3958,7 @@ requires-dist = [
     { name = "nemo-lens", marker = "extra == 'dev'", git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=b85578fc2b736a1804705e537001b5f45e9c715d" },
     { name = "nemo-lens", extras = ["sdk"], marker = "extra == 'otel'", git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=b85578fc2b736a1804705e537001b5f45e9c715d" },
     { name = "numpy" },
-    { name = "nvidia-cudnn-frontend", extras = ["cutedsl"], marker = "extra == 'dev'", specifier = "==1.33.0" },
+    { name = "nvidia-cudnn-frontend", extras = ["cutedsl"], marker = "extra == 'dev'", specifier = "==1.35.0" },
     { name = "nvidia-modelopt", extras = ["torch"], marker = "sys_platform != 'darwin' and extra == 'dev'", specifier = ">=0.49.0rc0" },
     { name = "nvidia-resiliency-ext", marker = "extra == 'dev'", specifier = "==0.7.1" },
     { name = "nvshmem4py-cu13", marker = "sys_platform == 'linux' and extra == 'nvshmem'", specifier = ">=0.4.1" },
@@ -4905,30 +4905,30 @@ wheels = [
 
 [[package]]
 name = "nvidia-cudnn-frontend"
-version = "1.33.0"
+version = "1.35.0"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
     { name = "apache-tvm-ffi", marker = "python_full_version < '3.15'" },
     { name = "nvidia-cutlass-dsl", extra = ["cu13"], marker = "python_full_version < '3.15' and sys_platform == 'never'" },
 ]
 wheels = [
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5ab2417b891b126d7cfdb11066a65a791a715bfbe53113502ecfdf0de1216abe" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:06bff4a67334cf2cc0d0528f2a847bf0bcd256b923c48bc7445afc962fecba32" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp312-cp312-win_amd64.whl", hash = "sha256:9d9b182098899c1098f843de4829b85fbfa411d43364fea141d9ad08e2ff5160" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp312-cp312-win_arm64.whl", hash = "sha256:49824b2383a71d867b5f1b8c0b162d12ea9806bd94ef207de9f661ac8d8e2937" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:dde69b71c5d534abe80d74de137e5a29382d0ec0ec05f3ff4dc44690d4658f77" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5c043bcb8638464f495c96e1e160fbe6a4ce3d01f38b03b6d5bf9ccb0aa8ae1a" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp313-cp313-win_amd64.whl", hash = "sha256:1f7e72e6cfccb4b2e2deda5bdef13ffa302d056142686e7124606c70f8989f9f" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp313-cp313-win_arm64.whl", hash = "sha256:d150c8b47e9de3619cf0263f3a592fb2707fabba3b9fe76398ebcabaafa686f9" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:03fce96ac39f9b6b127b330f4c41db20f04528fe3563f418f57759c08d5186ca" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a65d4cb0847f1890c39d2e8ab5c3165a66bcc24d7502262ec836deda1c39a77c" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp314-cp314-win_amd64.whl", hash = "sha256:1e007a29cb24c88d61570e6ba8cb213dd00d1846db62b0be7e4866d090db80b9" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp314-cp314-win_arm64.whl", hash = "sha256:e495aeb9cf4fcca3bc1576e39312195cf50d53e81f3fe538df4fb9f62817c7ac" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:cbe0e911b65182570d49863cb6ac5115377800b9167aa064aabb0e5ad3f321c0" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:91c375c1e76b633e6ed4f754115f5c127e2bc143dc1327f2b76a990beae74014" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp314-cp314t-win_amd64.whl", hash = "sha256:305492dde7c93efefc42d95fb5fd5f312a0df11eda4b1d216d651149b21d04cd" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp314-cp314t-win_arm64.whl", hash = "sha256:2f396e0e8c986bcd9e35816971a1cfd375f2d016e9c8b8f139c3ab07be5e9a4e" },
-    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.33.0-cp315-cp315-win_arm64.whl", hash = "sha256:3f8efde380547f2b3663b16b5225ecfac088af468fc5fa29b308a1177acd1d6c" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:51efbf040a66bdb08fe14c0fae19ac3ebd04d3b8f4fdd86acf0b818c1ad0a227" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:eed03fe9550ea4dd8b6413c6b412b22a9ec4a4c4f9cd5aacccd7626b34e12318" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp312-cp312-win_amd64.whl", hash = "sha256:4f42cb60889b9d021c01e2247adb91dfaac1b566a162bd0635117b35eb8aba6b" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp312-cp312-win_arm64.whl", hash = "sha256:9ab819f1b3852e79ad57226b47799bc26e4088a192c6ced4d72b923aed94852b" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9bc4d547ad5adb1d5485fc9127a83ac62c28cfa422fc89e0655577d4a108ec9e" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d9f278a4fabbfc210da51b6dd2f032d46e8d66b53495e6189cfa13d64bc493be" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp313-cp313-win_amd64.whl", hash = "sha256:b4bfc43d0e7816305c3223ed5111ea90c8615bf799f8080f24f018d6ae58cb1c" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp313-cp313-win_arm64.whl", hash = "sha256:3b0536b77bcd6ef55c1257940d869cc4aea6070688e2e845b459869aba34cf7f" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:74de87f1831818dd13036a867f063f9eb0f13947c4c7dcc79fb5db49b28a9717" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5260341422ae39e24a1e3c7fc752c8533b8b755f0288349473bf18cca1f90f9e" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp314-cp314-win_amd64.whl", hash = "sha256:94085889a00ab6bbdb5ed20ceb23cabbbf4edd4710da584419871585d6728ec2" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp314-cp314-win_arm64.whl", hash = "sha256:9df4693a99e0e60759a2063e3e7bec55f8eafc844c737dfe11b5d121ba66b951" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1a3e0223a27787d94f52a9e9216c7f4d4434402a15074b15c137e91a1d28d8d4" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:23829ba2c35e408499eb5ca103edec5579bcb2adab97833ca52d95c08d4239de" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp314-cp314t-win_amd64.whl", hash = "sha256:7449e9fac7a2cbe7050b751e714336eacde267260bee981e809f22779740ecdf" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp314-cp314t-win_arm64.whl", hash = "sha256:bc5718c787e827dfd4249e19c872dccce3201808d4def18fb61fba99b2199015" },
+    { url = "https://pypi.nvidia.com/nvidia-cudnn-frontend/nvidia_cudnn_frontend-1.35.0-cp315-cp315-win_arm64.whl", hash = "sha256:ce8ce0a683f09d2e149ada0333e095fce027a8cab36733bd9ef6be7df56dd398" },
 ]
 
 [[package]]

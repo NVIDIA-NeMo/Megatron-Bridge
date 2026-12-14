@@ -63,6 +63,7 @@ class TestCudnnGdnStackValidation:
             pytest.param({"cutlass_dsl": ("nvidia-cutlass-dsl", "4.5.0")}, "nvidia-cutlass-dsl 4.5.0", id="dsl-4.5.0"),
             pytest.param({"cutlass_dsl": ("nvidia-cutlass-dsl", "4.6")}, "nvidia-cutlass-dsl 4.6 ", id="dsl-4.6"),
             pytest.param({"cutlass_dsl": ("nvidia-cutlass-dsl", "4.6.2rc1")}, "4.6.2rc1", id="dsl-4.6.2rc1"),
+            pytest.param({"cutlass_dsl": ("nvidia-cutlass-dsl", "4.7.0")}, "nvidia-cutlass-dsl 4.7.0", id="dsl-4.7.0"),
         ],
     )
     def test_each_gap_is_reported(self, gap, fragment):
@@ -90,8 +91,8 @@ class TestCudnnGdnStackValidation:
     @pytest.mark.parametrize(
         "cutlass_dsl",
         [
-            ("nvidia-cutlass-dsl", "4.7.0"),
-            ("nvidia-cutlass-dsl", "4.7.0.dev0"),
+            ("nvidia-cutlass-dsl", "4.8.0"),
+            ("nvidia-cutlass-dsl", "4.8.0.dev0"),
             ("nvidia-cutlass-dsl", "4.8.0a0+local"),
             ("nvidia-cutlass-dsl", "dev"),
             ("nvidia-cutlass-dsl-internal", "0.3.0+2026"),
@@ -99,7 +100,7 @@ class TestCudnnGdnStackValidation:
         ],
     )
     def test_cutlass_dsl_versions_cudnn_frontend_accepts(self, cutlass_dsl):
-        """Mirror ``cudnn.frost.buffers.cutedsl_too_old`` (cuDNN frontend 1.29.0).
+        """Mirror ``cudnn.frost.buffers.cutedsl_too_old`` (cuDNN frontend 1.35.0).
 
         Internal builds, unparsable versions and missing metadata are never too old.
         """
@@ -304,7 +305,7 @@ class TestCudnnGdnStackValidation:
         assert tuple(floor) == CUTLASS_DSL_GDN_MIN_VERSION
 
     @pytest.mark.parametrize(
-        "version", ["4.5.0", "4.6", "4.6.2rc1", "4.6.post1", "4.7.0", "4.7.0.dev0", "4.8.0a0+local", "dev"]
+        "version", ["4.5.0", "4.6", "4.6.2rc1", "4.6.post1", "4.7.0", "4.7.0.dev0", "4.8.0", "4.8.0a0+local", "dev"]
     )
     def test_cutlass_dsl_rule_matches_the_installed_cudnn_frontend(self, version):
         """Bridge flags exactly the public CuTe DSL versions that cuDNN frontend's own FROST gate rejects."""

@@ -387,7 +387,7 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_library_config() -> ConfigContai
     cfg.model.moe_hybridep_num_sms_preprocessing = 16
     cfg.model.overlap_dispatch_backward_with_experts_wgrad = True
 
-    # cuDNN GDN (FROST engine: cuDNN frontend >= 1.29 and nvidia-cutlass-dsl >= 4.7): measured +12.0% to +19.4% end
+    # cuDNN GDN (FROST engine: cuDNN frontend >= 1.29 and nvidia-cutlass-dsl >= 4.8): measured +12.0% to +19.4% end
     # to end at 35B-A3B on 16 GB300 GPUs (see _select_gdn_kernel_backend in perf_recipes/qwen_vl/common.py). Guarded
     # like _enable_gdn_conv_fusion: assigning a field Megatron-Core lacks would not raise, and the recipe would look
     # enabled while FLA keeps running.
