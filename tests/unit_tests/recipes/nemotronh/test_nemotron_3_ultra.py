@@ -239,26 +239,27 @@ _ULTRA_GTP_RECIPES = pytest.mark.parametrize(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("recipe_factory", "expected_fraction"),
+    ("recipe_factory", "expected_buckets"),
     [
-        (nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config, 0.9),
-        (nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config, 0.9),
-        (nemotron_3_ultra_pretrain_256gpu_vrnvl72_fp8mx_config, 1.0),
-        (nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config, 1.0),
+        (nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config, 64),
+        (nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config, 64),
+        (nemotron_3_ultra_pretrain_256gpu_vrnvl72_fp8mx_config, 48),
+        (nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config, 48),
     ],
     ids=["gb300_fp8mx", "gb300_nvfp4", "vrnvl72_fp8mx", "vrnvl72_nvfp4"],
 )
-def test_ultra_activation_offload_fraction(
-    recipe_factory: Callable[[], ConfigContainer], expected_fraction: float
-) -> None:
-    """Only GB300 reduces activation offload for the shared Ultra recipes."""
+def test_ultra_ddp_bucketing(recipe_factory: Callable[[], ConfigContainer], expected_buckets: int) -> None:
+    """GB300 and VRNVL72 use platform-specific DDP bucket counts with full activation offload."""
     cfg = recipe_factory()
 
+    assert cfg.ddp.num_buckets == expected_buckets
+    assert cfg.ddp.bucket_size is None
+    assert cfg.ddp.overlap_grad_reduce is True
+    assert cfg.ddp.overlap_param_gather is True
     assert isinstance(cfg.model, BridgeHybridModelConfig)
     assert cfg.model.fine_grained_activation_offloading is True
     assert cfg.model.offload_modules == ["fused_group_mlp"]
-    assert cfg.model.activation_offload_fraction == expected_fraction
-    assert cfg.ddp.num_buckets == 48
+    assert cfg.model.activation_offload_fraction == 1.0
 
 
 @pytest.mark.unit

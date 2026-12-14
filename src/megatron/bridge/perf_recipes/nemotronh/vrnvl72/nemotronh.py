@@ -28,7 +28,6 @@ from megatron.bridge.perf_recipes.nemotronh.gb300.nemotronh import (
     _build_nemotron_3_super_gb300_mxfp8,
     _build_nemotron_3_super_gb300_nvfp4,
     _nemotron_3_ultra_gb300_fp8mx_config,
-    _set_ultra_activation_offload_fraction,
     nemotron_3_nano_pretrain_8gpu_gb300_nvfp4_config,
     nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config,
 )
@@ -297,8 +296,8 @@ def nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config(*, num_gpus: int = 256
             distributed-optimizer instance count is fixed at one.
     """
     cfg = nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config(num_gpus=num_gpus)
-    # Keep full activation offload on VRNVL72.
-    _set_ultra_activation_offload_fraction(cfg, 1.0)
+    # Keep the original VRNVL72 bucket count when reusing the GB300 recipe.
+    cfg.ddp.num_buckets = 48
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {

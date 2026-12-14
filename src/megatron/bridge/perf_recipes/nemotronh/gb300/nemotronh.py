@@ -206,13 +206,6 @@ def nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config() -> ConfigContainer:
     return cfg
 
 
-def _set_ultra_activation_offload_fraction(cfg: ConfigContainer, fraction: float) -> None:
-    """Set the fraction of eligible expert MLP activation groups offloaded to the CPU."""
-    if not hasattr(cfg.model, "activation_offload_fraction"):
-        raise ValueError("The Ultra model config does not support activation_offload_fraction.")
-    cfg.model.activation_offload_fraction = fraction
-
-
 def _nemotron_3_ultra_gb300_fp8mx_config(
     *, num_gpus: int, expert_model_parallel_size: int, global_batch_size: int
 ) -> ConfigContainer:
@@ -306,7 +299,7 @@ def nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config(*, num_gpus: int = 256) 
         expert_model_parallel_size=64,
         global_batch_size=256,
     )
-    _set_ultra_activation_offload_fraction(cfg, 0.9)
+    cfg.ddp.num_buckets = 64
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -385,7 +378,6 @@ def nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config(*, num_gpus: int = 256) 
     # NOTE: also requires setting the min_offloaded_tensor_size to avoid CPU OOM issues
     cfg.model.fine_grained_activation_offloading = True
     cfg.model.offload_modules = ["fused_group_mlp"]
-    _set_ultra_activation_offload_fraction(cfg, 0.9)
 
     # Selective recompute of the MoE activation
     # recomputes the activation output of the MoE expert MLP, while FC1 output (activation input) is saved and offloaded to cpu
@@ -393,6 +385,7 @@ def nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config(*, num_gpus: int = 256) 
     cfg.model.recompute_modules = ["moe_act"]
 
     _apply_nemotron_3_ultra_perf_defaults(cfg)
+    cfg.ddp.num_buckets = 64
 
     # Shard dense weights with GTP within each 64-GPU rack. GTP currently
     # requires a single distributed-optimizer instance.
