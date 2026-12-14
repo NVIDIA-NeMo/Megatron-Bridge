@@ -150,6 +150,14 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="Stop before this much wall time has passed since launch: save to --save-dir and exit (0: never)",
     )
+    # Pass criteria of the run summary (E2E_RL_TEST.md, 4.3); set them per recipe.
+    parser.add_argument("--min-prompt-fill", type=float, default=0.93, help="Lowest prompt_fill_min that passes")
+    parser.add_argument("--min-reward-hill", type=float, default=0.2, help="Lowest reward_hill that passes")
+    parser.add_argument("--min-accuracy-end", type=float, default=0.8, help="Lowest accuracy_end_mean that passes")
+    parser.add_argument("--min-reward-end", type=float, default=0.5, help="Lowest reward_end_min that passes")
+    parser.add_argument(
+        "--max-logprob-diff", type=float, default=0.1, help="Highest train_vs_vllm_abs_logprob_diff_max that passes"
+    )
     # build_engine reads these; this example trains the full weights.
     parser.set_defaults(lora_rank=0, lora_alpha=64.0)
     return parser.parse_args()
@@ -308,7 +316,9 @@ def rollout_round(
 def run_summary(history: list[dict], args: argparse.Namespace) -> dict:
     """The numbers the test is judged by, from the round lines of the whole run (``E2E_RL_TEST.md``, 4.3).
 
-    "Start" is the first 4 rounds and "end" the last 8. Nothing is judged here.
+    "Start" is the first 4 rounds and "end" the last 8. ``failed_criteria`` names the pass criteria the
+    run misses, against the thresholds in ``args``; a run of fewer than 12 rounds is not judged, because
+    its start and end overlap.
     """
     rewards = [stats["reward_mean"] for stats in history]
     start, end = rewards[:4], rewards[-8:]
@@ -336,6 +346,19 @@ def run_summary(history: list[dict], args: argparse.Namespace) -> dict:
     if args.critic:
         summary["value_abs_error_first_round"] = history[0]["value_abs_error"]
         summary["value_abs_error_last_round"] = history[-1]["value_abs_error"]
+    if len(history) >= 12:
+        criteria = {
+            "rounds_logged": summary["rounds_logged"] == args.rounds,
+            "skipped_updates_total": summary["skipped_updates_total"] == 0,
+            "prompt_fill_min": summary["prompt_fill_min"] >= args.min_prompt_fill,
+            "reward_hill": summary["reward_hill"] >= args.min_reward_hill,
+            "accuracy_end_mean": summary["accuracy_end_mean"] >= args.min_accuracy_end,
+            "reward_end_min": summary["reward_end_min"] >= args.min_reward_end,
+            "train_vs_vllm_abs_logprob_diff_max": summary["train_vs_vllm_abs_logprob_diff_max"]
+            <= args.max_logprob_diff,
+        }
+        summary["failed_criteria"] = [name for name, met in criteria.items() if not met]
+        summary["passed"] = not summary["failed_criteria"]
     return summary
 
 
@@ -503,15 +526,24 @@ def main() -> None:
         history.append(stats)
         if args.save_dir:
             write_history(os.path.join(args.save_dir, "rounds.jsonl"), history)
+    failed_criteria = [[]]  # judged on rank 0, which holds the history
     if completed and torch.distributed.get_rank() == 0 and history:
-        logger.summarize(run_summary(history, args))
+        summary = run_summary(history, args)
+        logger.summarize(summary)
+        failed_criteria = [summary.get("failed_criteria", [])]
+    torch.distributed.broadcast_object_list(failed_criteria, src=0)
     logger.finish()
     for engine in (policy, reference, critic):
         if engine is not None:
             engine.close()
-    print_rank_0("RL COMMENTED COPY EXAMPLE PASSED")
+    if failed_criteria[0]:
+        print_rank_0("RL COMMENTED COPY TEST FAILED: " + ", ".join(failed_criteria[0]))
+    else:
+        print_rank_0("RL COMMENTED COPY EXAMPLE PASSED")
     torch.distributed.barrier()
     torch.distributed.destroy_process_group()
+    if failed_criteria[0]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

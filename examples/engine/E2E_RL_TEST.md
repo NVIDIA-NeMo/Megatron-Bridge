@@ -256,7 +256,9 @@ policy and the critic are part of the test.
 - **W&B is optional.** With `WANDB_API_KEY` set and the `--wandb-*` arguments, every round is logged to
   the run and the run's summary holds the numbers of section 4.3; without them the same lines are in the
   log of rank 0.
-- **Success of the run itself:** the output ends with `RL COMMENTED COPY EXAMPLE PASSED`.
+- **Verdict:** the output ends with `RL COMMENTED COPY EXAMPLE PASSED` when the run finished and met the
+  pass criteria of section 4.3. A run that misses one ends with `RL COMMENTED COPY TEST FAILED: <the
+  criteria missed>` and a non-zero exit status.
 - **To read what the policy writes,** add `--responses-dir <dir>`: every round's responses are written to
   `round-NNNN.jsonl`, one line per response with its text, the requested function and its scores.
 
@@ -275,7 +277,8 @@ prints the summary of all rounds (section 4.1), not only of its own.
 ### 3.4 Smoke test
 
 The same command with `--prompt-tokens 16000 --rounds 2` exercises the whole path (model load, vLLM,
-rollout, update, logging) with short prompts; its time is nearly all startup.
+rollout, update, logging) with short prompts; its time is nearly all startup. A run of fewer than 12
+rounds is not judged against the pass criteria.
 
 ## 4. Reading the result
 
@@ -332,7 +335,7 @@ Fields of the summary line ("start" is the first 4 rounds, "end" the last 8):
 | `kl_per_token_first_round`, `kl_per_token_max` | With `--kl-beta`. |
 | `value_abs_error_first_round`, `value_abs_error_last_round` | With `--critic`. |
 
-The summary states numbers; it does not judge them.
+| `failed_criteria`, `passed` | The pass criteria of section 4.3 the run misses, and whether it meets them all. Absent for a run of fewer than 12 rounds, whose start and end overlap. |
 
 ### 4.2 The expected curve
 
@@ -351,14 +354,22 @@ A run shorter than about 25 rounds ends inside or just after the weak phase and 
 
 "Start" is the first 4 rounds; "end" is the last 8 rounds (32 to 39).
 
-| Check | Threshold |
-|---|---|
-| All rounds logged; `skipped_updates` is 0 in every round | required |
-| `prompt_tokens_mean`, every round (the run really was long-context) | at least 93% of `--prompt-tokens` |
-| Hill: mean `reward_mean` of the end minus mean `reward_mean` of the start | at least 0.2 |
-| Plateau keeps the copy: mean `accuracy` over the end | at least 0.8 |
-| Plateau is stable: lowest `reward_mean` of the end | at least 0.5 |
-| `train_vs_vllm_abs_logprob_diff`, every round | at most 0.1 |
+Every recipe is judged on the same measurements. The thresholds are arguments of the script, so a recipe
+can have its own; the defaults are the values calibrated on the 131,072-token mixture-of-experts recipe.
+
+| Check | Summary field | Threshold | Argument (default) |
+|---|---|---|---|
+| All rounds logged | `rounds_logged` | equal to `--rounds` | - |
+| No optimizer step skipped | `skipped_updates_total` | 0 | - |
+| The run really was long-context: `prompt_tokens_mean`, every round | `prompt_fill_min` | at least this share of `--prompt-tokens` | `--min-prompt-fill` (0.93) |
+| Hill: mean `reward_mean` of the end minus that of the start | `reward_hill` | at least | `--min-reward-hill` (0.2) |
+| Plateau keeps the copy: mean `accuracy` over the end | `accuracy_end_mean` | at least | `--min-accuracy-end` (0.8) |
+| Plateau is stable: lowest `reward_mean` of the end | `reward_end_min` | at least | `--min-reward-end` (0.5) |
+| Trainer and vLLM agree: `train_vs_vllm_abs_logprob_diff`, every round | `train_vs_vllm_abs_logprob_diff_max` | at most | `--max-logprob-diff` (0.1) |
+
+The script judges the run when the last round is done: the summary lists the criteria missed
+(`failed_criteria`), and a miss fails the run (section 3.2). With W&B the thresholds are in the run's
+config, next to the summary.
 
 The fidelity of round 0 is not a criterion. It shows how well the pretrained model reads the function out
 of the prompt at this context length, which is a property of the model; the criteria follow how training
