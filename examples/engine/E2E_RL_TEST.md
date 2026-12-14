@@ -16,6 +16,11 @@ command** turns on every engine feature the script exposes, so that one run exer
 routing replay, a frozen reference engine, a critic with a value head, movement of three engines between
 the GPUs and host memory, and checkpoints of the trainable engines (section 2.6).
 
+**The E2E test is the full command.** It is what the nightly pipeline runs for a recipe, and what a recipe
+must pass to enter the recipe library (`src/megatron/bridge/engine/TESTSUITE.md`). The GRPO command is
+the cheaper diagnostic: when a full run fails, it tells whether the policy's training alone is at fault or
+one of the added features.
+
 The test's constants (comment target, number of rounds, thresholds) were calibrated with the GRPO command
 on one recipe, a mixture-of-experts model at a 131,072-token context. Section 4.4 says what to check when
 the test is used with another recipe.
@@ -205,7 +210,9 @@ Nothing beyond what `grpo_vllm.py` needs for the same recipe (`README.md`, top s
 
 - **A recipe and its checkpoint.** Either `--recipe <name> --recipe-kwargs <json>` or
   `--model <hf dir or id> --seq-length <tokens>`, plus `--checkpoint <megatron checkpoint>`. The recipe's
-  `hf_path` provides the tokenizer, the chat template and the weights vLLM serves.
+  `hf_path` provides the tokenizer, the chat template and the weights vLLM serves. The Megatron checkpoint
+  is that HF model converted with Bridge's conversion CLI (`scripts/conversion/convert.sh import`,
+  described in `scripts/conversion/README.md`).
 - **The recipe's world size:** one process per GPU, a multiple of the recipe's minimum GPU count.
 - **vLLM in the same Python environment,** with the environment variables that `README.md` lists.
 - **Reasoning off.** The script passes `enable_thinking` to the chat template, off unless `--thinking` is
@@ -221,7 +228,7 @@ Nothing beyond what `grpo_vllm.py` needs for the same recipe (`README.md`, top s
 
 `...` stands for the launch line and the engine arguments of `README.md`.
 
-**The GRPO command** (the policy alone, with routing replay):
+**The GRPO command** (the policy alone, with routing replay; a diagnostic, not the test):
 
 ```bash
 ... rl_commented_copy.py \
@@ -232,15 +239,17 @@ Nothing beyond what `grpo_vllm.py` needs for the same recipe (`README.md`, top s
     --wandb-project <project> --wandb-entity <entity> --wandb-name <run>
 ```
 
-**The full command** (every feature of section 2.6): the same, plus
+**The full command** (the E2E test; every feature of section 2.6): the same, plus
 
 ```bash
     --kl-beta 0.01 --critic \
-    --save-dir <dir> --wall-seconds <seconds>      # and --resume-from <dir> in every job after the first
+    --save-dir <dir> --wall-seconds <seconds> --require-resume   # and --resume-from <dir> in every job after the first
 ```
 
-The full command is meant to be split over several jobs (section 3.3), so that saving and resuming the
-policy and the critic are part of the test.
+The full command is split over at least two jobs (section 3.3), so that saving and resuming the policy
+and the critic are part of the test. `--require-resume` makes that a pass criterion: a run that no job
+resumed fails. Choose `--wall-seconds` so that one job cannot hold all rounds. The job's time limit alone
+does not split the run: a job the scheduler stops saves nothing to resume from.
 
 | Argument | Value | Why |
 |---|---|---|
@@ -256,9 +265,18 @@ policy and the critic are part of the test.
 - **W&B is optional.** With `WANDB_API_KEY` set and the `--wandb-*` arguments, every round is logged to
   the run and the run's summary holds the numbers of section 4.3; without them the same lines are in the
   log of rank 0.
-- **Verdict:** the output ends with `RL COMMENTED COPY EXAMPLE PASSED` when the run finished and met the
-  pass criteria of section 4.3. A run that misses one ends with `RL COMMENTED COPY TEST FAILED: <the
-  criteria missed>` and a non-zero exit status.
+- **Verdict:** the last line of rank 0 that starts with `RL COMMENTED COPY` says how the job ended
+  (libraries may print more lines after it at exit), together with the exit status.
+
+  | Last line | Exit status | Meaning |
+  |---|---|---|
+  | `RL COMMENTED COPY EXAMPLE PASSED` | 0 | All rounds are done and the run met the pass criteria of section 4.3. |
+  | `RL COMMENTED COPY TEST FAILED: <criteria missed>` | 1 | All rounds are done and the run misses those criteria. |
+  | `RL COMMENTED COPY STOPPED FOR WALL TIME, NOT JUDGED: ...` | 0 | `--wall-seconds` stopped the job before the last round (section 3.3); submit the next job. |
+  | `RL COMMENTED COPY FINISHED, NOT JUDGED: ...` | 0 | `--rounds` is below 12, such as the smoke test. |
+
+  A run of 12 rounds or more is always judged when its last round is done. If the finishing job did not
+  find the earlier rounds (for example a wrong `--resume-from` directory), it fails on `rounds_logged`.
 - **To read what the policy writes,** add `--responses-dir <dir>`: every round's responses are written to
   `round-NNNN.jsonl`, one line per response with its text, the requested function and its scores.
 
@@ -273,6 +291,12 @@ state of every trainable engine (the policy, and the critic with `--critic`), so
 
 The round lines of the whole run are kept in `<dir>/rounds.jsonl`, so the job that finishes the run
 prints the summary of all rounds (section 4.1), not only of its own.
+
+- **Give `--save-dir` and `--resume-from` the same directory in every job.** A job reads the earlier
+  rounds from `--resume-from` and writes all rounds to `--save-dir`; with two directories the next job
+  would not find them.
+- **Keep `--wandb-name` the same in every job.** The name is the W&B run id, which is how the jobs append
+  to one run.
 
 ### 3.4 Smoke test
 
@@ -334,8 +358,7 @@ Fields of the summary line ("start" is the first 4 rounds, "end" the last 8):
 | `policy_tflops_per_gpu_mean`, `policy_step_tflops_per_gpu_mean` | Means of the two throughput numbers over the rounds that logged them. |
 | `kl_per_token_first_round`, `kl_per_token_max` | With `--kl-beta`. |
 | `value_abs_error_first_round`, `value_abs_error_last_round` | With `--critic`. |
-
-| `failed_criteria`, `passed` | The pass criteria of section 4.3 the run misses, and whether it meets them all. Absent for a run of fewer than 12 rounds, whose start and end overlap. |
+| `failed_criteria`, `passed` | The pass criteria of section 4.3 the run misses, and whether it meets them all. Absent when `--rounds` is below 12, where start and end overlap. |
 
 ### 4.2 The expected curve
 
@@ -366,6 +389,7 @@ can have its own; the defaults are the values calibrated on the 131,072-token mi
 | Plateau keeps the copy: mean `accuracy` over the end | `accuracy_end_mean` | at least | `--min-accuracy-end` (0.8) |
 | Plateau is stable: lowest `reward_mean` of the end | `reward_end_min` | at least | `--min-reward-end` (0.5) |
 | Trainer and vLLM agree: `train_vs_vllm_abs_logprob_diff`, every round | `train_vs_vllm_abs_logprob_diff_max` | at most | `--max-logprob-diff` (0.1) |
+| Resume was exercised: some round has `resumed_from_round` | - (named `resumed` in `failed_criteria`) | at least one job resumed | `--require-resume` (off; on in the full command) |
 
 The script judges the run when the last round is done: the summary lists the criteria missed
 (`failed_criteria`), and a miss fails the run (section 3.2). With W&B the thresholds are in the run's

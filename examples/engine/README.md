@@ -171,11 +171,11 @@ policy learns ever longer comments and changed code.
     --wandb-project <project> --wandb-entity <entity> --wandb-name rl_commented_copy128k
 ```
 
-Three options, all off by default, add engine features to the loop; with all three it is PPO with
-routing replay, and every engine takes its turn on the GPUs:
+Three options add engine features to the loop; with all three it is PPO with routing replay, and every
+engine takes its turn on the GPUs. Routing replay is on by default, the other two are off:
 
-- `--router-replay`: vllm returns the experts it routed every token to, and the policy replays them
-  when it scores and trains.
+- `--router-replay` (the default; `--no-router-replay` turns it off): vllm returns the experts it routed
+  every token to, and the policy replays them when it scores and trains.
 - `--kl-beta B`: a frozen reference engine is built from `--checkpoint`; it scores every round's samples
   and the loss gets a KL penalty of weight `B` against it.
 - `--critic`: a value-head engine predicts each response's reward (its density with `--line-credit`).
@@ -187,7 +187,7 @@ every rank, and the held-out set uses indices no round reaches. `--prompt-tokens
 must fit the recipe's sequence length. Reasoning is off in the chat template unless `--thinking` is
 given. `--batch-baseline` normalizes rewards over the round's whole batch instead of within each prompt's
 group, which is sound because every prompt is the same task; it allows `--group-size 1`, one response per
-prompt and so one sequence per GPU. `--responses-dir` writes every round's responses (training and
+prompt. `--responses-dir` writes every round's responses (training and
 held-out) to `round-NNNN.jsonl`, one line per response with its text, target function and scores.
 `--line-credit C` credits the copy per line instead of per response: the tokens of a code line that does
 not copy the requested function in its place get the advantage `-C`, and all tokens outside code lines

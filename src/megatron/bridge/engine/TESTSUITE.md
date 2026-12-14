@@ -6,7 +6,9 @@ Users should be able to take a recipe from the TrainingEngine library and run it
 
 To make sure our recipes are of good quality, we designed a test suite that contains unit, functional, recipe and E2E tests, **Every recipe must pass the entire test suite before it enters the library.** Qualification covers the model, hardware, parallel layout, precision, context length, and features exercised by those runs.
 
-The diagram shows the proposed CI schedule for the existing tests. Per-PR checks give fast feedback. Nightly jobs exercise full models.
+The diagram shows the proposed CI schedule for the existing tests. Per-PR checks give fast feedback. Nightly jobs exercise full models. The **baseline recipe** is the Qwen3.5 text recipe, `qwen35_text_35b_a3b_rl_16gpu_gb200_bf16`: the reduced model of the functional tests is derived from it, the nightly jobs run it every night, and the E2E pass thresholds were calibrated on it.
+
+Each tier below has a "How to run" part with the command, its inputs and its pass signal. Run the commands from the repository root. The container, the package versions and the cluster launch (scheduler, partition, time limit) are the choice of whoever runs the suite and are not prescribed here; where the repository's conventions call for `uv run python -m pytest`, use that in place of `python -m pytest`.
 
 ![TrainingEngine test design. Per-PR CI runs unit and functional tests. Nightly CI runs recipe tests and end-to-end RL. Both nightly suites are required for recipe admission.](RL_test_design.png)
 
@@ -28,9 +30,10 @@ The unit tests live in `tests/unit_tests/engine/`. In `test_recipes.py`, `test_e
 python -m pytest tests/unit_tests/engine
 ```
 
-- **Needs:** an environment with Megatron-Bridge and Megatron-Core importable. No GPU, no weights, no data. About a minute.
-- **Pass:** pytest reports no failure.
-- **Known dependency:** `test_refit.py` imports the reshard planner of Megatron-Core (`megatron.core.resharding.build_tensor_reshard_specs`). On a Megatron-Core without it, its two tests fail with an `ImportError`; that is the environment, not a regression.
+- **Needs:** an environment with Megatron-Bridge and Megatron-Core importable. No GPU, no weights, no data. A few seconds.
+- **Pass:** pytest reports no failure, other than the two `test_refit.py` failures of the known dependency below where it applies.
+- **Known dependency:** `test_refit.py` imports the reshard planner of Megatron-Core (`megatron.core.resharding.build_tensor_reshard_specs`). On a Megatron-Core that has the `resharding` package but not that function, its two tests fail with an `ImportError`; on one without the package, the file fails at collection and pytest stops before running anything (deselect it with `--ignore=tests/unit_tests/engine/test_refit.py`). Either is the environment, not a regression.
+- **Normal output:** on a machine without a GPU the tests that need CUDA are skipped (six in `test_offload.py`, two in `test_batching.py`), and one more test of `test_offload.py` is skipped where Transformer Engine is not installed.
 
 ### Functional test suite
 
@@ -57,7 +60,9 @@ done
 - **Needs:** one node with 4 GPUs. No weights and no dataset: the reduced model is built from the config in `reduced.py`.
 - **Run `base` first, and give every layout the same `--engine-work-dir`.** The `base` run writes the shared checkpoint and the scores and updates the other layouts compare with. The directory must be visible to all 4 processes.
 - **Layouts are separate runs** because all engines in one process must share the parallel sizes. Each test names the layouts it runs on (`@pytest.mark.layouts`); the others are deselected in that run.
-- **Pass:** every layout's run reports no failure. A single test or file can be selected with the usual pytest arguments, after a `base` run exists in the work directory.
+- **Use a fresh work directory per source revision.** An existing directory is reused as it is: the checkpoint is rebuilt only when it is missing, so one left by an older revision gives stale references.
+- **Pass:** every layout's run reports no failure. Tests deselected by layout and the tests marked `xfail` are normal: one in `test_padding.py` and one in `test_scoring.py` that runs twice (content-sized and padded), so three `xfailed` items per layout. An `xpassed` item is not a failure. A single test or file can be selected with the usual pytest arguments, after a `base` run exists in the work directory.
+- **CI wiring:** the suite is designed to run on every pull request, but it has no launch script under `tests/functional_tests/launch_scripts/` yet, and it needs 4 GPUs where the repository's functional tests are limited to 2. Until that is settled it is run by hand.
 
 ## E2E testing with a counterintuitive RL workload
 
@@ -80,7 +85,7 @@ The test generates a long prompt of Python functions with randomized names and c
 
 The upper bound discourages endless comments. During training, the loss also assigns credit line by line. It penalizes changed code lines and rewards correctly copied lines in proportion to the comment score. This helps the model recover copying accuracy as its responses grow. The reported reward still requires the entire function to match.
 
-Each round refreshes vLLM with the current policy, generates responses, grades them, and runs TrainingEngine scoring, gradient accumulation, and optimizer updates. The next round uses the updated weights. The reference GRPO configuration samples one response per prompt and uses the batch as the baseline. The full run adds router replay, a frozen reference, a critic, and checkpoint resume where supported.
+Each round refreshes vLLM with the current policy, generates responses, grades them, and runs TrainingEngine scoring, gradient accumulation, and optimizer updates. The next round uses the updated weights. The reference GRPO configuration samples one response per prompt and uses the batch as the baseline, and replays vLLM's expert routing in the policy (on by default). The full run adds a frozen reference, a critic, and checkpoint resume.
 
 The prompt generator, reward, and line-level credit rules are defined in `examples/engine/env/commented_copy.py`. The training loop lives in `examples/engine/rl_commented_copy.py`. See `examples/engine/E2E_RL_TEST.md` for launch options and pass criteria.
 
@@ -121,17 +126,21 @@ One pytest run per recipe, with one process per GPU of the recipe (16 for the cu
   ```
 
   `recipe_kwargs` are the arguments of the recipe function, so a sequence length other than the recipe's default goes there.
-- **Pass:** the run reports no failure.
+- **Checkpoint:** the recipe's HF model converted to a Megatron checkpoint with Bridge's conversion CLI, `scripts/conversion/convert.sh import --hf-model <HF directory or ID> --megatron-path <dir>` (`scripts/conversion/README.md`; `docs/bridge-guide.md` describes the conversion API behind it). The baseline recipe is text-only and needs a text-only HF directory: make it from the vision-language snapshot with `scripts/conversion/extract_qwen35_text_checkpoint.py` first, and pass that directory to the conversion and as the recipe's `hf_path`.
+- **Data:** at least 8 packs, each within the recipe's sequence length. The tests read the first 8 rows and feed them in one call and in four.
+- **Hardware:** the GPU family the recipe is registered for. A recipe in the registry is also built by model name, which looks it up by the detected GPU family; the baseline recipe is registered for GB300.
+- **Pass:** the run reports no failure. The tests of the recipes not selected are skipped, and one test is marked `xfail` (`test_score_does_not_depend_on_the_input_order`).
 
 ### E2E RL test
 
-Run Copy-Comment with the candidate recipe, with vLLM as the rollout backend on the same GPUs. The reference run uses **40 rounds, 16 prompts per round, and two policy updates per round**. Reserve up to 2,048 tokens for each response and fill the remaining context with the prompt. Record actual sequence lengths. When the run spans jobs, resume from the saved round and evaluate the combined history.
+Run Copy-Comment with the candidate recipe, with vLLM as the rollout backend on the same GPUs. The E2E test is the **full command** of `examples/engine/E2E_RL_TEST.md`: the policy with routing replay, a frozen reference, a critic, and checkpoint resume across jobs. This is the run the nightly pipeline schedules and the one a recipe must pass to enter the library. The GRPO command of that document, the policy alone, is a cheaper diagnostic for a failed full run and does not count as the test. The reference run uses **40 rounds, 16 prompts per round, and two policy updates per round**. Reserve up to 2,048 tokens for each response and fill the remaining context with the prompt. Record actual sequence lengths. The run spans at least two jobs: each later job resumes from the saved round, and the combined history is evaluated.
 
 **Judge learning over the whole curve.** Reward may dip while the model learns to add comments without changing the code. Compare the first four rounds with the last eight to check both improvement and stability. Every recipe is judged on the same signals. The thresholds are arguments of the script, so each recipe can have its own; the defaults below were calibrated on the Qwen3.5 128K recipe. Establish suitable thresholds for each new recipe and context length before using them for admission.
 
 | Signal | Reference acceptance criteria |
 |---|---|
 | Run completeness | All rounds logged and zero skipped optimizer updates. |
+| Checkpoint resume | At least one job of the run continued from a saved state. |
 | Long context | Mean prompt length reaches at least 93% of the prompt budget in every round. |
 | Reward improvement | Mean reward over the last eight rounds exceeds the first four rounds’ mean by at least 0.20. |
 | Stable plateau | In the last eight rounds, mean accuracy is at least 80% and every round’s mean reward is at least 0.50. Accuracy counts responses with positive reward. |
@@ -143,4 +152,4 @@ The script judges the run against these criteria when the last round is done, li
 
 Record the configuration, source revisions, results, and admission decision together for future comparisons.
 
-**How to run:** see `examples/engine/E2E_RL_TEST.md`: section 3 has the commands, what they need and how to split a run across jobs, and section 4.3 the pass criteria and the arguments that set them.
+**How to run:** see `examples/engine/E2E_RL_TEST.md` and use its full command: section 3 has the commands, what they need and how to split a run across jobs, and section 4.3 the pass criteria and the arguments that set them.

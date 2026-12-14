@@ -150,6 +150,11 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="Stop before this much wall time has passed since launch: save to --save-dir and exit (0: never)",
     )
+    parser.add_argument(
+        "--require-resume",
+        action="store_true",
+        help="Pass criterion: at least one job of the run continued from a saved state",
+    )
     # Pass criteria of the run summary (E2E_RL_TEST.md, 4.3); set them per recipe.
     parser.add_argument("--min-prompt-fill", type=float, default=0.93, help="Lowest prompt_fill_min that passes")
     parser.add_argument("--min-reward-hill", type=float, default=0.2, help="Lowest reward_hill that passes")
@@ -317,8 +322,8 @@ def run_summary(history: list[dict], args: argparse.Namespace) -> dict:
     """The numbers the test is judged by, from the round lines of the whole run (``E2E_RL_TEST.md``, 4.3).
 
     "Start" is the first 4 rounds and "end" the last 8. ``failed_criteria`` names the pass criteria the
-    run misses, against the thresholds in ``args``; a run of fewer than 12 rounds is not judged, because
-    its start and end overlap.
+    run misses, against the thresholds in ``args``; a run of fewer than 12 rounds (``--rounds``) is not
+    judged, because its start and end overlap.
     """
     rewards = [stats["reward_mean"] for stats in history]
     start, end = rewards[:4], rewards[-8:]
@@ -346,7 +351,8 @@ def run_summary(history: list[dict], args: argparse.Namespace) -> dict:
     if args.critic:
         summary["value_abs_error_first_round"] = history[0]["value_abs_error"]
         summary["value_abs_error_last_round"] = history[-1]["value_abs_error"]
-    if len(history) >= 12:
+    # Judged on --rounds, not on the history: a run whose earlier rounds are missing fails rounds_logged.
+    if args.rounds >= 12:
         criteria = {
             "rounds_logged": summary["rounds_logged"] == args.rounds,
             "skipped_updates_total": summary["skipped_updates_total"] == 0,
@@ -357,6 +363,8 @@ def run_summary(history: list[dict], args: argparse.Namespace) -> dict:
             "train_vs_vllm_abs_logprob_diff_max": summary["train_vs_vllm_abs_logprob_diff_max"]
             <= args.max_logprob_diff,
         }
+        if args.require_resume:
+            criteria["resumed"] = any("resumed_from_round" in stats for stats in history)
         summary["failed_criteria"] = [name for name, met in criteria.items() if not met]
         summary["passed"] = not summary["failed_criteria"]
     return summary
@@ -538,6 +546,10 @@ def main() -> None:
             engine.close()
     if failed_criteria[0]:
         print_rank_0("RL COMMENTED COPY TEST FAILED: " + ", ".join(failed_criteria[0]))
+    elif not completed:
+        print_rank_0("RL COMMENTED COPY STOPPED FOR WALL TIME, NOT JUDGED: continue with --resume-from")
+    elif args.rounds < 12:
+        print_rank_0("RL COMMENTED COPY FINISHED, NOT JUDGED: fewer than 12 rounds")
     else:
         print_rank_0("RL COMMENTED COPY EXAMPLE PASSED")
     torch.distributed.barrier()
