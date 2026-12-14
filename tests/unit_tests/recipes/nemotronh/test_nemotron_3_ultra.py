@@ -13,11 +13,13 @@
 # limitations under the License.
 
 import importlib
+from collections.abc import Callable
 
 import pytest
 import torch
 
 import megatron.bridge.recipes as recipes
+from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.perf_recipes.environment import HYBRID_EP_ENV_NAMES
 from megatron.bridge.perf_recipes.nemotronh import (
     nemotron_3_ultra_pretrain_256gpu_b200_fp8mx_config,
@@ -46,6 +48,7 @@ from megatron.bridge.recipes.nemotronh.nemotron_3_ultra import (
     nemotron_3_ultra_sft_openmathinstruct2_packed_config,
 )
 from megatron.bridge.recipes.utils.environment_utils import DETERMINISM_ENV_VARS
+from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.utils.cuda_graph import cuda_graph_module_names
 from tests.unit_tests.recipes.recipe_test_utils import (
     NEMOTRON_3_ULTRA_HYBRID_LAYER_PATTERN,
@@ -232,6 +235,30 @@ _ULTRA_GTP_RECIPES = pytest.mark.parametrize(
     [*_ULTRA_FP8MX_GTP_RECIPES.values(), *_ULTRA_NVFP4_GTP_RECIPES.values()],
     ids=[*_ULTRA_FP8MX_GTP_RECIPES, *_ULTRA_NVFP4_GTP_RECIPES],
 )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("recipe_factory", "expected_fraction"),
+    [
+        (nemotron_3_ultra_pretrain_256gpu_gb300_fp8mx_config, 0.9),
+        (nemotron_3_ultra_pretrain_256gpu_gb300_nvfp4_config, 0.9),
+        (nemotron_3_ultra_pretrain_256gpu_vrnvl72_fp8mx_config, 1.0),
+        (nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config, 1.0),
+    ],
+    ids=["gb300_fp8mx", "gb300_nvfp4", "vrnvl72_fp8mx", "vrnvl72_nvfp4"],
+)
+def test_ultra_activation_offload_fraction(
+    recipe_factory: Callable[[], ConfigContainer], expected_fraction: float
+) -> None:
+    """Only GB300 reduces activation offload for the shared Ultra recipes."""
+    cfg = recipe_factory()
+
+    assert isinstance(cfg.model, BridgeHybridModelConfig)
+    assert cfg.model.fine_grained_activation_offloading is True
+    assert cfg.model.offload_modules == ["fused_group_mlp"]
+    assert cfg.model.activation_offload_fraction == expected_fraction
+    assert cfg.ddp.num_buckets == 48
 
 
 @pytest.mark.unit
