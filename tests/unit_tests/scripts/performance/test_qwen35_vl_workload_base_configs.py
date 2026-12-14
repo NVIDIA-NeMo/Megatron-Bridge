@@ -278,36 +278,6 @@ def test_qwen35_vl_perf_recipes_enable_gdn_conv_fusion(monkeypatch: pytest.Monke
     assert config.model.gdn_pre_gated_delta_rule_fusion is True
 
 
-def test_qwen35_vl_35b_vrnvl72_fp8mx_enables_cutedsl_grouped_mlp(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The VRNVL72 35B MXFP8 recipe should route the MoE experts through the CuTe DSL grouped MLP.
-
-    Transformer Engine only matches the fused grouped MLP when the op fuser, the
-    32-wide GLU interleaving and the NVTE_CUTEDSL_FUSED_GROUPED_MLP gate are all
-    set. If any one is missing TE does not raise -- it silently falls back to the
-    cuBLASLt grouped GEMM -- so assert all three together. The GB300 MXFP8 recipe
-    runs MoK instead (test_qwen35_vl_gb300_fp8mx_runs_moe_on_mok).
-    """
-    patch_recipe_construction_dependencies(monkeypatch)
-
-    config = qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config()
-
-    assert config.model.use_transformer_engine_op_fuser is True
-    assert config.model.moe_mlp_glu_interleave_size == 32
-    assert config.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
-    assert getattr(config.model, "moe_megakernel_backend", None) is None
-
-    # The fused kernel is MXFP8-only; the recipe must still select that recipe.
-    assert config.mixed_precision.fp8 == "e4m3"
-    assert config.mixed_precision.fp8_recipe == "mxfp8"
-
-    # SwiGLU is a precondition of ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8, and the
-    # fused kernel additionally requires FC1/FC2 dims divisible by 64 with
-    # fc1_out == 2 * fc2_in.
-    assert config.model.gated_linear_unit is True
-    assert config.model.hidden_size % 64 == 0
-    assert config.model.moe_ffn_hidden_size % 64 == 0
-
-
 def test_qwen35_vl_35b_gb300_bf16_does_not_enable_cutedsl_grouped_mlp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -320,12 +290,14 @@ def test_qwen35_vl_35b_gb300_bf16_does_not_enable_cutedsl_grouped_mlp(
     assert "NVTE_CUTEDSL_FUSED_GROUPED_MLP" not in config.env_vars
 
 
-# GB300 recipes whose MoE layers run on the MoK megakernel: the MXFP8 35B-A3B and 397B-A17B benchmarks, the two the
-# megakernel was measured with on Qwen3.5-VL. MoK does not support FP8 current scaling; the BF16, 122B and other
-# platforms' recipes, including the VRNVL72 recipes built on GB300 bases, keep the native dispatcher.
+# Recipes whose MoE layers run on the MoK megakernel: the GB300 and VRNVL72 MXFP8 35B-A3B and 397B-A17B benchmarks,
+# the ones the megakernel was measured with on Qwen3.5-VL. MoK does not support FP8 current scaling; the BF16, 122B and
+# other platforms' recipes keep the native dispatcher.
 _MOK_RECIPES = (
     qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_config,
     qwen35_vl_397b_a17b_pretrain_64gpu_gb300_fp8mx_config,
+    qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config,
+    qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config,
 )
 
 
@@ -456,17 +428,11 @@ def _assert_vision_graph_covers_one_microbatch(config) -> None:
     )
 
 
-def _assert_cutedsl_grouped_mlp(config) -> None:
-    """The op fuser, the 32-wide GLU interleaving and the env gate only take effect together, under MXFP8."""
-    assert config.model.use_transformer_engine_op_fuser is True
-    assert config.model.moe_mlp_glu_interleave_size == 32
-    assert config.env_vars["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] == 1
-    assert config.mixed_precision.fp8 == "e4m3"
-    assert config.mixed_precision.fp8_recipe == "mxfp8"
-
-
 def test_qwen35_vl_35b_vrnvl72_fp8mx_uses_the_vrnvl72_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The VRNVL72 35B MXFP8 benchmark runs EP 4 with the kernel settings measured there, under forced balancing."""
+    """The VRNVL72 35B MXFP8 benchmark runs EP 4 with MoK and the settings measured there, under forced balancing.
+
+    The MoK settings themselves are checked with the other MoK recipes (test_qwen35_vl_mxfp8_benchmarks_run_moe_on_mok).
+    """
     patch_recipe_construction_dependencies(monkeypatch)
 
     config = qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config()
@@ -481,21 +447,16 @@ def test_qwen35_vl_35b_vrnvl72_fp8mx_uses_the_vrnvl72_settings(monkeypatch: pyte
     assert config.model.moe_router_force_load_balancing is True
     assert config.dataset.num_workers == 8
 
-    _assert_cutedsl_grouped_mlp(config)
+    assert config.model.moe_megakernel_backend == "mok"
     # No recompute, like the GB300 base.
     assert getattr(config.model, "recompute_granularity", None) is None
     assert config.model.recompute_modules == []
-    assert config.model.use_grouped_gemm_for_shared_expert is True
-    assert config.model.moe_shared_expert_glu_interleave_size == 32
 
+    # NCCL EP stays configured for the native path; MoK builds no dispatcher while it runs.
     assert config.model.moe_flex_dispatcher_backend == "ncclep"
-    assert config.model.moe_use_grouped_tensor is True
-    assert config.model.overlap_dispatch_backward_with_experts_wgrad is True
     assert config.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
     assert not any(name.startswith(("NUM_OF_HYBRID_EP_", "NUM_OF_TOKENS_PER_CHUNK_")) for name in config.env_vars)
 
-    assert config.model.cuda_graph_impl == "transformer_engine"
-    assert set(cuda_graph_module_names(config.model)) == {"attn", "moe_router", "moe_preprocess"}
     _assert_vision_graph_covers_one_microbatch(config)
 
     assert config.env_vars["NVTE_FWD_LAYERNORM_SM_MARGIN"] == 0
@@ -509,7 +470,7 @@ def test_qwen35_vl_35b_vrnvl72_fp8mx_uses_the_vrnvl72_settings(monkeypatch: pyte
 
 
 def test_qwen35_vl_397b_vrnvl72_fp8mx_uses_the_vrnvl72_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The VRNVL72 397B MXFP8 benchmark adds the CuTe DSL grouped MLP and the kernel settings measured on VRNVL72."""
+    """The VRNVL72 397B MXFP8 benchmark runs MoK and adds the settings measured on VRNVL72 to the GB300 MXFP8 base."""
     patch_recipe_construction_dependencies(monkeypatch)
 
     config = qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config()
@@ -519,18 +480,14 @@ def test_qwen35_vl_397b_vrnvl72_fp8mx_uses_the_vrnvl72_settings(monkeypatch: pyt
     assert config.train.global_batch_size == 1024
     assert config.model.moe_router_force_load_balancing is True
 
-    _assert_cutedsl_grouped_mlp(config)
+    assert config.model.moe_megakernel_backend == "mok"
     assert config.model.recompute_granularity == "selective"
     assert config.model.recompute_modules == ["gdn_norm_out"]
+    # NCCL EP stays configured for the native path; MoK builds no dispatcher while it runs.
     assert config.model.moe_flex_dispatcher_backend == "ncclep"
-    assert config.model.moe_use_grouped_tensor is True
     # Built on the GB300 MXFP8 base, not the tuned GB300 recipe: the Adam moments stay in FP32.
     assert config.optimizer.use_precision_aware_optimizer is False
-    assert getattr(config.model, "use_grouped_gemm_for_shared_expert", False) is False
-    assert getattr(config.model, "overlap_dispatch_backward_with_experts_wgrad", False) is False
 
-    assert config.model.cuda_graph_impl == "transformer_engine"
-    assert set(cuda_graph_module_names(config.model)) == {"attn", "moe_router", "moe_preprocess"}
     _assert_vision_graph_covers_one_microbatch(config)
 
     assert config.env_vars["NCCL_EP_HT_EM_PULL_PUSH"] == 1
@@ -852,10 +809,8 @@ _HYBRID_GRAPH_PAIR_RECIPES = (
     qwen35_vl_397b_a17b_pretrain_64gpu_gb300_fp8cs_config,
     qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_bf16_config,
     qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8cs_config,
-    qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config,
     qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_bf16_config,
     qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8cs_config,
-    qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config,
 )
 
 
@@ -908,6 +863,8 @@ def test_qwen35_vl_perf_recipe_discovery_covers_the_graph_pair_recipes() -> None
 _QWEN35_VL_MOE_SHAPES = {
     qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_config: (256, 8, 2048, 512),
     qwen35_vl_397b_a17b_pretrain_64gpu_gb300_fp8mx_config: (512, 10, 4096, 1024),
+    qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config: (256, 8, 2048, 512),
+    qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config: (512, 10, 4096, 1024),
 }
 # Options of mok.functional.MoKConfig in the supported MoK builds; Megatron-Core passes the dict to it as keywords.
 _MOK_CONFIG_OPTIONS = frozenset(
@@ -940,17 +897,33 @@ _MOK_BACKEND_CONFIGS = {
         "fwd_num_comm_sms": 40,
         "bwd_num_comm_sms": 36,
     },
+    qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config: {
+        "schedule_capacity_multiplier": 1.25,
+        "macrobatch_size": 163840,
+        "minibatch_size": 8192,
+        "fwd_num_comm_sms": 56,
+        "bwd_num_comm_sms": 52,
+    },
+    qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config: {
+        "schedule_capacity_multiplier": 0.125,
+        "macrobatch_size": 49152,
+        "minibatch_size": 4096,
+        "fwd_num_comm_sms": 56,
+        "bwd_num_comm_sms": 52,
+    },
 }
 # Whether the recipe's schedule holds any routing at its EP size, not only forced load balancing.
 _MOK_TRAP_PROOF = {
     qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_config: True,
     qwen35_vl_397b_a17b_pretrain_64gpu_gb300_fp8mx_config: False,
+    qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config: True,
+    qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config: False,
 }
 
 
 @pytest.mark.parametrize("recipe_fn", _MOK_RECIPES, ids=recipe_factory_id)
-def test_qwen35_vl_gb300_fp8mx_runs_moe_on_mok(recipe_fn: Callable, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The GB300 MXFP8 benchmarks run the MoE layers on MoK, with the settings MoK requires.
+def test_qwen35_vl_mxfp8_benchmarks_run_moe_on_mok(recipe_fn: Callable, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The GB300 and VRNVL72 MXFP8 benchmarks run the MoE layers on MoK, with the settings MoK requires.
 
     Megatron-Core checks most of these only when it finalizes the config or builds the model, which these offline
     tests never do, so assert them on the FINAL recipe.
@@ -1052,10 +1025,8 @@ def test_qwen35_vl_mok_backend_config_fits_the_benchmark_routing(
 
 
 @pytest.mark.parametrize("recipe_fn", _QWEN35_VL_PERF_RECIPES, ids=recipe_factory_id)
-def test_qwen35_vl_mok_is_limited_to_the_gb300_mxfp8_recipes(
-    recipe_fn: Callable, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only the GB300 MXFP8 35B/397B benchmarks run MoK; every other recipe, VRNVL72 included, keeps its dispatcher.
+def test_qwen35_vl_mok_is_limited_to_the_mxfp8_recipes(recipe_fn: Callable, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the GB300 and VRNVL72 MXFP8 35B/397B benchmarks run MoK; every other recipe keeps its dispatcher.
 
     The padding mask that the MoK recipes request from their mock data is limited to them as well.
     """
