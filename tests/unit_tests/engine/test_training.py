@@ -288,6 +288,10 @@ def test_value_head_model_settings_follow_bridge():
     assert apply_value_head_model_settings(model) == {}
     bare = SimpleNamespace(mtp_num_layers=None)  # fields the provider lacks are left alone, not created
     assert apply_value_head_model_settings(bare) == {} and not hasattr(bare, "mtp_enabled")
+    # A hybrid model's repeated MTP layer (one block, run mtp_num_layers times) is turned off too.
+    repeated = SimpleNamespace(mtp_num_layers=5, mtp_use_repeated_layer=True)
+    assert apply_value_head_model_settings(repeated) == {"mtp_num_layers": 5, "mtp_use_repeated_layer": True}
+    assert repeated.mtp_num_layers is None and repeated.mtp_use_repeated_layer is False
 
 
 def test_value_head_hook_loads_then_replaces(monkeypatch):

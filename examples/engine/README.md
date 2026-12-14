@@ -10,7 +10,7 @@ size (16 ranks for the Qwen3.5-35B-A3B recipe used below) and share three argume
 | `--recipe-kwargs` | JSON for the recipe function, e.g. `'{"hf_path": "/models/qwen35-text-35b-a3b"}'` (a local HF directory with config, tokenizer and safetensors) |
 | `--checkpoint` | Megatron checkpoint to load the model weights from |
 
-The construction gate and the two RL examples also accept `--model <hf dir or id> --seq-length <tokens>
+The RL examples also accept `--model <hf dir or id> --seq-length <tokens>
 [--hardware GB300]` instead of `--recipe`/`--recipe-kwargs`. They then build every engine directly with
 `TrainingEngine(model, seq_length=..., checkpoint_path=..., overrides=...)`: the recipe is resolved from the
 model's HF config, the GPU family (detected from the device name unless given) and the context length,
@@ -20,8 +20,13 @@ on GB300 up to 131072 tokens). `TrainingEngine.from_recipe` is used only on the 
 way the world size must be a multiple of the recipe's minimum GPU count (`recipes.min_gpus`: TP x PP x CP
 and ETP x EP x PP both have to divide it; 16 for this recipe), and the extra GPUs become data parallelism.
 
-The SFT, scoring and gate examples read an offline-packed parquet (`input_ids`, `seq_start_id`,
-`loss_mask` per row); the RL examples read the DAPO-Math-17k parquet (`prompt`, `reward_model`).
+The SFT example reads an offline-packed parquet (`input_ids`, `seq_start_id`, `loss_mask` per row);
+the RL examples read the DAPO-Math-17k parquet (`prompt`, `reward_model`).
+
+The engine's checks (scoring contract, gradient accumulation, `cpu()` / `cuda()`, the RL losses,
+losses on the raw logits, LoRA, save, resume and export) are pytest tests in
+`tests/functional_tests/test_groups/engine`: `functional/` runs on a reduced model on 4 GPUs, `recipe/`
+on a recipe as shipped.
 
 Environment that every run needs:
 
@@ -45,26 +50,6 @@ srun --nodes=4 --ntasks-per-node=4 --gpus-per-node=4 \
 
 ## Examples
 
-### `construct_from_recipe.py` (construction gate)
-
-Builds a trainable actor and a frozen reference from the same recipe, prints parallel info,
-parameter counts and memory, closes the actor and checks the reference still works and the actor's
-memory was released. Extra: `--skip-reference`; trailing `key=value` pairs are recipe overrides
-(`model.context_parallel_size=4`). With `--model` both engines are built through
-`TrainingEngine(model, seq_length=..., overrides=...)`, the `key=value` pairs becoming the constructor's
-`overrides` dict.
-
-### `score_packed_parquet.py` (`forward_only` contract)
-
-Scores the first `--num-packs` rows with `forward_only`, in gathered and local mode and in reversed
-order, checks the three agree, and prints the mean NLL for comparison with the baseline validation
-loss. `--with-trainable` repeats the scoring on a trainable engine and checks its gradient buffers
-stay zero.
-
-```bash
-... score_packed_parquet.py --parquet /data/packed/training.parquet --num-packs 8 --with-trainable
-```
-
 ### `sft_from_recipe.py` (SFT, checkpoints, export)
 
 Engine-driven SFT on packed data, logged to W&B. Each step consumes `--packs-per-step` rows in
@@ -78,71 +63,9 @@ takes the value per step.
 
 - `--save-at N --save-dir ROOT [--async-save]` saves an engine checkpoint after step N;
   `--resume-from ROOT` continues a run (the data cursor travels in `user_state`).
-- `--export-dir DIR` writes an HF checkpoint at the end and verifies it. With `--lora-rank` it also
-  writes and checks an adapter-only export in `DIR-adapter`, which records `--base-model-name-or-path`
-  (the HF model `--checkpoint` holds) as the adapters' base.
-- `--check-accumulation` runs the strict accumulation gate instead: one update as 1 call versus 4
-  calls from identical state, comparing gradient buffers, gradient norms and master parameters.
-
-### `rl_loss_smoke.py` (RL losses on the real model)
-
-Synthetic RL fields on SFT packs. `--output-head lm` runs `ppo_clip` and `importance_sampling`
-(with truncated importance sampling and the k3 KL term); `--output-head value` builds a value-head
-critic from the same recipe and runs `value_loss` plain and clipped.
-
-```bash
-... rl_loss_smoke.py --parquet /data/packed/training.parquet --packs-per-step 8 --output-head lm
-... rl_loss_smoke.py --parquet /data/packed/training.parquet --packs-per-step 8 --output-head value
-```
-
-### `movement_gate.py` (`cpu()` / `cuda()`)
-
-Two engines accumulate the same four calls; the second is moved to host memory mid-window while a
-frozen reference engine is built, scores the same packs and is closed, then comes back. The update
-must match the uninterrupted engine. It also checks that the GPU allocation drops by exactly what the
-engine reports it moved and prints transfer times.
-
-```bash
-NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... movement_gate.py --parquet /data/packed/training.parquet --packs-per-step 8
-```
-
-### `router_replay_gate.py` (rollout routing replay)
-
-One small vllm rollout with `enable_return_routed_experts`, then on a policy built with
-`recipe.router_replay=True`: logprobs with native and with replayed routing and their gap to vllm's
-logprobs; the overlap between the routing the policy's own routers record and the prepared
-`routed_experts` (a token-order bug would drop it to about topk / num_experts); replaying the policy's
-own recorded routing must reproduce the native logprobs and, through `forward_backward` with one
-call and with four, the native gradient norm; and with vllm's routing the gradient must be the same
-with and without MoE recompute in the backward (the queued replay). Prints `ROUTER REPLAY GATE PASSED`.
-
-```bash
-NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... router_replay_gate.py --parquet /data/dapo-math/data/dapo-math-17k.parquet \
-    --rounds 1 --prompts-per-round 8 --group-size 2 --max-tokens 2048
-```
-
-### `logits_loss_gate.py` (losses on the raw logits)
-
-Losses run with `forward_backward(return_logits=True)` receive `ModelOutput.logits` and score token
-ids themselves (here with `VocabParallelLogProbs`, defined in the script). On one engine whose weights never change, the loss sum and the gradient
-buffers of the plain cross entropy must be reproduced by a cross entropy computed from the logits and
-by one written across the target and candidate ids, which the Datums carry as a `[T, K]`
-`loss_inputs` tensor; a loss on another id must give a different gradient. Prints
-`LOGITS LOSS GATE PASSED`.
-
-```bash
-NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 ... logits_loss_gate.py --parquet /data/packed/validation.parquet \
-    --num-packs 4 --num-candidates 16
-```
-
-### `refit_vllm.py` (refit to vllm on other GPUs: performance and accuracy)
-
-A trainer on M GPUs (`--tp/--ep/--pp`, optionally `--fp8` or `--lora`) perturbs its weights and refits N
-TP-1 vllm engines started separately (one `refit_vllm.py rollout --rank r` per GPU). It times each refit
-on both sides (the rollout's time includes `reload_weights`) next to `export(streaming=True)`; checks that
-vllm samples scored by `forward_only` stay within `--max-logprob-diff` of vllm's logprobs (skipped with
-`--fp8`); and that every vllm parameter equals, bit for bit, what the same engine holds after loading the
-trainer's export. Prints `REFIT VLLM PASSED`. The launch is in the module docstring.
+- `--export-dir DIR` writes an HF checkpoint at the end. With `--lora-rank` it holds the merged weights,
+  and an adapter-only export goes to `DIR-adapter`, which records `--base-model-name-or-path` (the HF
+  model `--checkpoint` holds) as the adapters' base.
 
 ### `grpo_vllm.py` (GRPO + truncated importance sampling, vllm colocated)
 
@@ -183,17 +106,18 @@ Knobs:
   jobs append to one run.
 
 - `--rollout-world N` runs vllm on N GPUs of its own instead of colocated: start
-  `vllm_rollout_remote.py` once per rollout GPU next to the trainer. The weight refresh is a refit through
+  `vllm_utils/vllm_rollout_remote.py` once per rollout GPU next to the trainer, as a module from this
+  folder. The weight refresh is a refit through
   the refit API (`connect_rollout` once, `refit()` every round, enqueued so the policy's scoring overlaps
   the transfer), the policy stays resident, and prompts and samples go through a TCP store on rank 0
   (`--rollout-port + 1`). The rollout's `--max-model-len` must cover `--max-prompt-tokens` plus
   `--max-tokens`; pass `--rollout-address <rank 0 host>` (trainer) and `--address` (rollout) across
-  nodes. `--router-replay` and `--measure-merge-every` need the colocated rollout.
+  nodes. `--router-replay` needs the colocated rollout.
 
   ```bash
   CUDA_VISIBLE_DEVICES=0,1,2,3 ... -m torch.distributed.run --nproc-per-node 4 grpo_vllm.py \
       <arguments above> --rollout-world 4 --rollout-port 29600 &
-  for r in 0 1 2 3; do CUDA_VISIBLE_DEVICES=$((r + 4)) python vllm_rollout_remote.py --rank $r \
+  for r in 0 1 2 3; do CUDA_VISIBLE_DEVICES=$((r + 4)) python -m vllm_utils.vllm_rollout_remote --rank $r \
       --rollout-world 4 --port 29600 --hf-path <hf path> --max-model-len 128064 & done; wait
   ```
 
@@ -221,11 +145,11 @@ its full weights; the agreed setting is rank 32 with alpha 64. The weight refres
 tensors, with the adapters merged in. In `ppo_vllm.py` no reference engine is built: the policy scores
 the reference with `forward_only(disable_adapters=True)`, after the critic's update.
 
-### `grpo_commented_copy.py` (GRPO at full context with short generations)
+### `rl_commented_copy.py` (RL at full context with short generations)
 
 The `grpo_vllm.py` loop on a synthetic task whose length is in the prompt instead of the response, so
-every sequence trains at the recipe's context while a round generates only a few thousand tokens per
-sample. A prompt is a generated Python module of about `--prompt-tokens` tokens followed by the request
+every sequence trains at the recipe's context while a round generates only a few hundred tokens per
+sample. Options add the engines of `ppo_vllm.py` to the loop (see below). A prompt is a generated Python module of about `--prompt-tokens` tokens followed by the request
 to copy one named function and comment it. The reward is `density` when the copy is exact (`fidelity`
 is 1) and 0 otherwise, so `accuracy` in the round line is the share of exact copies:
 
@@ -241,17 +165,29 @@ unstable: a rewritten function with many comments is paid more than an exact cop
 policy learns ever longer comments and changed code.
 
 ```bash
-... grpo_commented_copy.py --rounds 40 --prompts-per-round 16 --group-size 8 \
-    --prompt-tokens 128000 --max-tokens 2048 --lr 1e-6 --eval-every 10 \
-    --wandb-project <project> --wandb-entity <entity> --wandb-name grpo_commented_copy128k
+... rl_commented_copy.py --rounds 40 --prompts-per-round 16 --group-size 1 --batch-baseline \
+    --prompt-tokens 128000 --max-tokens 2048 --lr 1e-6 --line-credit 2 --copied-lines density \
+    --eval-every 20 --eval-prompts 16 --eval-samples 2 \
+    --wandb-project <project> --wandb-entity <entity> --wandb-name rl_commented_copy128k
 ```
+
+Three options add engine features to the loop; with all three it is PPO with routing replay, and every
+engine takes its turn on the GPUs. Routing replay is on by default, the other two are off:
+
+- `--router-replay` (the default; `--no-router-replay` turns it off): vllm returns the experts it routed
+  every token to, and the policy replays them when it scores and trains.
+- `--kl-beta B`: a frozen reference engine is built from `--checkpoint`; it scores every round's samples
+  and the loss gets a KL penalty of weight `B` against it.
+- `--critic`: a value-head engine predicts each response's reward (its density with `--line-credit`).
+  Its estimate replaces the batch mean as the baseline of the advantages, the per-line credit is
+  applied on top, and the critic is trained on the round's samples (`--critic-lr`, `--value-clip`).
 
 No dataset is read: prompts are generated per round from `--seed` and the prompt index, identically on
 every rank, and the held-out set uses indices no round reaches. `--prompt-tokens` plus `--max-tokens`
 must fit the recipe's sequence length. Reasoning is off in the chat template unless `--thinking` is
 given. `--batch-baseline` normalizes rewards over the round's whole batch instead of within each prompt's
 group, which is sound because every prompt is the same task; it allows `--group-size 1`, one response per
-prompt and so one sequence per GPU. `--responses-dir` writes every round's responses (training and
+prompt. `--responses-dir` writes every round's responses (training and
 held-out) to `round-NNNN.jsonl`, one line per response with its text, target function and scores.
 `--line-credit C` credits the copy per line instead of per response: the tokens of a code line that does
 not copy the requested function in its place get the advantage `-C`, and all tokens outside code lines
@@ -262,12 +198,24 @@ what the tokens of correctly copied lines get: `zero` (default), `response` (the
 comment is paid on every token, and after some tens of rounds the policy writes the bare function;
 `density` keeps the bonus that repairs the copy without that payment. Round lines then add
 `line_credit_samples` and `wrong_line_tokens`. `E2E_RL_TEST.md` in this folder describes the end-to-end
-test built on this example: its design, the command and the pass criteria. The engine, update, checkpoint and W&B arguments are those of
-`grpo_vllm.py`; LoRA and routing replay are not exposed. Round lines are `[grpo] {...}` and add
-`fidelity_mean`, `density_mean` and
-`prompt_tokens_mean` (and their `eval_*` counterparts).
+test built on this example: its design, the commands, the metrics and the pass criteria. The engine,
+update, checkpoint and W&B arguments are those of `grpo_vllm.py`; LoRA is not exposed. Round lines are
+`[rl] {...}` and add `fidelity_mean`, `density_mean` and `prompt_tokens_mean` (and their `eval_*`
+counterparts), the time of every engine operation and the GPU memory; a `[setup] {...}` line opens the
+run and a `[rl summary] {...}` line closes it.
 
 ## Shared modules
+
+The example scripts are the files of this folder. What they share is in two subfolders, imported as
+packages (`from env.dapo_math import ...`, `from vllm_utils.vllm_rollout import ...`), so the scripts run
+from this folder or by their path:
+
+| Folder | Holds |
+|---|---|
+| `env/` | The RL environments: prompts, rewards and the sample-to-`Datum` assembly. |
+| `vllm_utils/` | vllm as the rollout backend: rollout in the training process or on its own GPUs, and the weight refresh. It is not named `vllm`, which would shadow the vllm package for the scripts next to it. |
+
+`env/`:
 
 - `commented_copy.py`: the commented-copy task, standard library only: the prompt generator
   (`build_prompt`) and the reward (`grade`, `score`).
@@ -277,9 +225,15 @@ test built on this example: its design, the command and the pass criteria. The e
   `without_routing` strips the field for engines that should route natively).
 - `dapo_math_reward.py`: verl's DAPO scorer, copied unchanged (Minerva-style `Answer:` extraction
   first, then the last `\boxed{}`).
+
+`vllm_utils/`:
+
+- `vllm_weights.py`: loads HF-layout weights into a running vllm model in place (`load_weights`), used by
+  both rollouts.
 - `vllm_rollout_remote.py`: vllm on its own GPUs. `RemoteVllmRollout` is the trainer's drop-in for
-  `VllmRollout` (refresh by refit, generation through a TCP store on rank 0); run as a script, it is one
-  rollout rank (a TP-1 vllm engine that loads each refit with `reload_weights`).
+  `VllmRollout` (refresh by refit, generation through a TCP store on rank 0); run as a module
+  (`python -m vllm_utils.vllm_rollout_remote`), it is one rollout rank (a TP-1 vllm engine that loads
+  each refit with `reload_weights`).
 - `vllm_rollout.py`: vllm 0.29 in the training process (`distributed_executor_backend="external_launcher"`,
   one data-parallel replica per rank, `async_scheduling=False`), weight refresh through the runner's
   layerwise reload from `engine.export(streaming=True)`, sleep level 2 between rounds, and sharded

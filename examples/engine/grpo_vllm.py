@@ -21,7 +21,7 @@ DAPO rule, normalize rewards within each group, bring the policy back, record it
 truncated importance weight ``min(exp(old - rollout), tis_coef)`` corrects for vllm's sampling
 distribution. Everything runs on every rank; vllm generates per rank and the samples are gathered.
 
-With ``--rollout-world N`` vllm runs instead on N GPUs of its own (``vllm_rollout_remote.py``, one
+With ``--rollout-world N`` vllm runs instead on N GPUs of its own (``vllm_utils/vllm_rollout_remote.py``, one
 process per GPU, started separately): the refresh is a refit through ``TrainingEngine.refit`` and the
 policy is never offloaded. The rest of the round is the same.
 """
@@ -32,13 +32,14 @@ import logging
 import time
 
 import torch
-from dapo_math import Sample, group_advantages, load_prompts, response_slice, score, to_datum, without_routing
+from env.dapo_math import Sample, group_advantages, load_prompts, response_slice, score, to_datum
 from transformers import AutoTokenizer
-from vllm_rollout import VllmRollout
-from vllm_rollout_remote import RemoteVllmRollout
+from vllm_utils.vllm_rollout import VllmRollout
+from vllm_utils.vllm_rollout_remote import RemoteVllmRollout
 
 import megatron.bridge.engine.recipes as recipes
 from megatron.bridge.engine import AdamParams, Datum, LoraConfig, TrainingEngine
+from megatron.bridge.training.utils.flop_utils import num_floating_point_operations
 from megatron.bridge.utils.common_utils import print_rank_0
 
 
@@ -71,24 +72,6 @@ def parse_args(add_arguments=None, description: str = __doc__) -> argparse.Names
         help="Train LoRA adapters of this rank on the frozen policy instead of full weights (0: full fine-tuning)",
     )
     parser.add_argument("--lora-alpha", type=float, default=64.0, help="LoRA scaling numerator (alpha / rank)")
-    parser.add_argument(
-        "--measure-merge-every",
-        type=int,
-        default=0,
-        help="With --lora-rank: every N rounds (and the last), score the round's samples with a frozen engine on "
-        "the merged weights vllm received, to split the train/vllm gap into merge rounding and kernels (0: never)",
-    )
-    parser.add_argument(
-        "--merge-dir",
-        default=None,
-        help="Scratch root for the measurement's exports; each run writes its own run-<time>-<id> subdirectory",
-    )
-    parser.add_argument(
-        "--base-model-name-or-path",
-        default=None,
-        help="HF ID or directory of the model --checkpoint holds, recorded as the adapters' base in adapter "
-        "exports (needed by --measure-merge-every)",
-    )
     parser.add_argument("--clip-low", type=float, default=0.2)
     parser.add_argument("--clip-high", type=float, default=0.28)
     parser.add_argument("--tis-coef", type=float, default=2.0)
@@ -121,15 +104,14 @@ def parse_args(add_arguments=None, description: str = __doc__) -> argparse.Names
     return parser.parse_args()
 
 
-def build_engine(args: argparse.Namespace, *, checkpoint_path: str | None = None, **kwargs) -> TrainingEngine:
+def build_engine(args: argparse.Namespace, **kwargs) -> TrainingEngine:
     """An engine on ``--checkpoint``: ``TrainingEngine(model, ...)`` for ``--model``, ``from_recipe`` for ``--recipe``.
 
     ``kwargs`` are the per-engine options (``trainable``, ``output_head``). Only the policy's Datums carry
     routing, so ``router_replay`` is set on every engine without effect on the others. ``--lora-rank``
     gives the trainable language-model engine (the policy) LoRA adapters; frozen and value-head engines
-    keep full weights. ``checkpoint_path`` replaces ``--checkpoint`` (the merge measurement's frozen engine).
+    keep full weights.
     """
-    checkpoint_path = checkpoint_path or args.checkpoint
     if (args.model is None) == (args.recipe is None):
         raise SystemExit("pass exactly one of --model or --recipe")
     if args.lora_rank and kwargs.get("trainable", True) and kwargs.get("output_head", "lm") == "lm":
@@ -141,14 +123,14 @@ def build_engine(args: argparse.Namespace, *, checkpoint_path: str | None = None
             args.model,
             seq_length=args.seq_length,
             hardware=args.hardware,
-            checkpoint_path=checkpoint_path,
+            checkpoint_path=args.checkpoint,
             overrides={"router_replay": args.router_replay, **json.loads(args.overrides)},
             **kwargs,
         )
     recipe = getattr(recipes, args.recipe)(**json.loads(args.recipe_kwargs))
     recipes.apply_recipe_overrides(recipe, json.loads(args.overrides))
     recipe.router_replay = args.router_replay
-    return TrainingEngine.from_recipe(recipe, checkpoint_path=checkpoint_path, **kwargs)
+    return TrainingEngine.from_recipe(recipe, checkpoint_path=args.checkpoint, **kwargs)
 
 
 def chunks(items: list, n: int) -> list[list]:
@@ -165,82 +147,6 @@ def consistency(datums: list[Datum], logprobs: list[torch.Tensor]) -> float:
         total += float(diff.sum())
         count += diff.numel()
     return total / max(count, 1)
-
-
-def _gap_stats(name: str, datums: list[Datum], first: list[torch.Tensor], second: list[torch.Tensor]) -> dict:
-    """Mean, p99 and max |first - second| over response tokens, and mean exp|first - second|."""
-    deltas = torch.cat(
-        [
-            (response_slice(d, a.cpu()) - response_slice(d, b.cpu())).abs().double()
-            for d, a, b in zip(datums, first, second)
-        ]
-    )
-    ordered = deltas.sort().values
-    return {
-        f"{name}_mean": float(deltas.mean()),
-        f"{name}_p99": float(ordered[int(0.99 * (len(ordered) - 1))]),
-        f"{name}_max": float(ordered[-1]),
-        f"{name}_mult_prob_error": float(deltas.exp().mean()),
-    }
-
-
-def merge_run_dir(merge_dir: str) -> str:
-    """This run's own directory under ``--merge-dir``, named on rank 0 so that every rank exports to it."""
-    import os
-    import uuid
-
-    name = [f"run-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"]
-    torch.distributed.broadcast_object_list(name, src=0)
-    return os.path.join(merge_dir, name[0])
-
-
-def measure_merge(
-    policy: TrainingEngine, datums: list[Datum], args, round_index: int, run_dir: str
-) -> dict[str, float]:
-    """Split this round's train/vllm logprob gap into merge rounding and kernel differences.
-
-    All three logprob sets are taken on the round's samples at the weights vllm sampled them with (before
-    the round's updates), with native routing: A is the policy with its adapters (``W x + s B(A x)``), B a
-    frozen engine built from the merged bf16 weights the refresh sent (``bf16(W + s B A) x``), C vllm's own
-    logprobs. ``merge_gap`` = |A - B| is the rounding alone (same kernels), ``kernel_gap`` = |B - C| matches
-    what full fine-tuning sees, ``total_gap`` = |A - C| is the example's usual agreement metric. The merged
-    HF directory and an adapter-only export of the same state stay under ``run_dir/round_<n>`` for an
-    offline per-tensor analysis, and this run's previous round is removed. ``run_dir`` belongs to this run
-    alone (``merge_run_dir``), so other runs under the same ``--merge-dir`` are never touched.
-    """
-    import os
-    import shutil
-
-    start = time.perf_counter()
-    rank0 = torch.distributed.get_rank() == 0
-    plain = without_routing(datums)
-    out_dir = os.path.join(run_dir, f"round_{round_index:04d}")
-    policy.cuda()
-    trainer = [lp.cpu() for lp in policy.forward_only(plain).logprobs]
-    policy.export(path=os.path.join(out_dir, "merged"))
-    policy.export(
-        path=os.path.join(out_dir, "adapter"),
-        adapter_only=True,
-        base_model_name_or_path=args.base_model_name_or_path,
-    )
-    policy.cpu()
-    frozen = build_engine(args, checkpoint_path=os.path.join(out_dir, "merged"), trainable=False)
-    merged = [lp.cpu() for lp in frozen.forward_only(plain).logprobs]
-    frozen.close()
-    rollout = [d.rollout_logprobs for d in datums]
-    stats = {
-        **_gap_stats("merge_gap", datums, trainer, merged),
-        **_gap_stats("kernel_gap", datums, merged, rollout),
-        **_gap_stats("total_gap", datums, trainer, rollout),
-    }
-    torch.distributed.barrier()
-    if rank0:
-        for entry in os.listdir(run_dir):
-            if entry.startswith("round_") and entry != os.path.basename(out_dir):
-                shutil.rmtree(os.path.join(run_dir, entry), ignore_errors=True)
-    stats["merge_measure_seconds"] = time.perf_counter() - start
-    print_rank_0(f"[merge] round {round_index}: " + json.dumps({k: round(v, 6) for k, v in stats.items()}))
-    return stats
 
 
 def rollout_round(
@@ -310,15 +216,31 @@ def train_round(policy: TrainingEngine, datums: list[Datum], args, *, kl_beta: f
     loss_sum = 0.0
     grad_norms = []
     mtp_grad_norms = []  # the detached MTP head's own norm; empty when the head is coupled
+    flops = forward_backward_seconds = optim_step_seconds = 0.0
     for step_datums in chunks(datums, args.steps_per_round):
         for call_datums in chunks(step_datums, args.calls_per_step):
+            call_start = time.perf_counter()
             out = policy.forward_backward(call_datums, loss_fn="ppo_clip", loss_kwargs=loss_kwargs)
+            torch.cuda.synchronize()
+            forward_backward_seconds += time.perf_counter() - call_start
+            # Bridge's estimate for a training step (forward and backward) over the real tokens; padding
+            # is not counted. TODO: it assumes every weight trains, so it is too high with LoRA.
+            lengths = [len(datum.input_ids) for datum in call_datums]
+            flops += num_floating_point_operations(
+                policy.recipe,
+                batch_size=len(lengths),
+                seqlen_sum=sum(lengths),
+                seqlen_squared_sum=sum(length**2 for length in lengths),
+            )
             tokens += out.num_loss_tokens
             loss_sum += out.loss_sum
             clipped += out.metrics["clipped_tokens"]
             truncated += out.metrics["tis_truncated_tokens"]
             kl += out.metrics.get("kl_sum", 0.0)
+        optim_start = time.perf_counter()
         result = policy.optim_step(AdamParams(learning_rate=args.lr))
+        torch.cuda.synchronize()
+        optim_step_seconds += time.perf_counter() - optim_start
         grad_norms.append(result["grad_norm"] if result["update_successful"] else None)
         if "mtp_grad_norm" in result:
             mtp_grad_norms.append(result["mtp_grad_norm"])
@@ -331,6 +253,14 @@ def train_round(policy: TrainingEngine, datums: list[Datum], args, *, kl_beta: f
             "mtp_grad_norms": mtp_grad_norms,
             "skipped_updates": sum(g is None for g in grad_norms),
             "train_seconds": time.perf_counter() - start,
+            "forward_backward_seconds": forward_backward_seconds,
+            "optim_step_seconds": optim_step_seconds,
+            "policy_tflops_per_gpu": flops / forward_backward_seconds / torch.distributed.get_world_size() / 1e12,
+            # As Bridge's training loop reports it: the same FLOPs over the whole step, optimizer included.
+            "policy_step_tflops_per_gpu": flops
+            / (forward_backward_seconds + optim_step_seconds)
+            / torch.distributed.get_world_size()
+            / 1e12,
         }
     )
     if kl_beta > 0.0:
@@ -371,6 +301,12 @@ class RunLogger:
             else:
                 flat[key] = value
         self.run.log(flat, step=stats["round"])
+
+    def summarize(self, summary: dict) -> None:
+        """One JSON line for the whole run on stdout, and the W&B run summary."""
+        print_rank_0(f"[{self.tag} summary] " + json.dumps(summary))
+        if self.run is not None:
+            self.run.summary.update(summary)
 
     def finish(self) -> None:
         if self.run is not None:
@@ -465,19 +401,12 @@ def eval_prompts_for(round_index: int, args, eval_prompts: list) -> list | None:
     return None
 
 
-def measure_this_round(args, round_index: int) -> bool:
-    """``--measure-merge-every N``: rounds 0, N, 2N, ... and the last round."""
-    if not args.measure_merge_every:
-        return False
-    return round_index % args.measure_merge_every == 0 or round_index == args.rounds - 1
-
-
 def _placement_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--rollout-world",
         type=int,
         default=0,
-        help="Run vllm on this many GPUs of its own (vllm_rollout_remote.py) instead of colocated (0: colocated)",
+        help="Run vllm on this many GPUs of its own (vllm_utils/vllm_rollout_remote.py) instead of colocated (0: colocated)",
     )
     parser.add_argument("--rollout-address", default="127.0.0.1", help="Host of rank 0, reachable from the rollout")
     parser.add_argument("--rollout-port", type=int, default=29600, help="Refit rendezvous port; commands use +1")
@@ -491,8 +420,8 @@ def _placement_arguments(parser: argparse.ArgumentParser) -> None:
 def build_rollout(args: argparse.Namespace, policy: TrainingEngine, hf_path: str) -> VllmRollout | RemoteVllmRollout:
     """``RemoteVllmRollout`` with ``--rollout-world``, else a colocated ``VllmRollout`` left asleep; policy resident."""
     if args.rollout_world:
-        if args.router_replay or args.measure_merge_every:
-            raise SystemExit("--router-replay and --measure-merge-every need the colocated rollout")
+        if args.router_replay:
+            raise SystemExit("--router-replay needs the colocated rollout")
         return RemoteVllmRollout(
             policy,
             address=args.rollout_address,
@@ -520,12 +449,7 @@ def main() -> None:
     """Entry point."""
     logging.basicConfig(level=logging.INFO)
     args = parse_args(_placement_arguments)
-    if args.measure_merge_every and not (args.lora_rank and args.merge_dir and args.base_model_name_or_path):
-        raise SystemExit("--measure-merge-every needs --lora-rank, --merge-dir and --base-model-name-or-path")
     policy = build_engine(args)
-    merge_dir = merge_run_dir(args.merge_dir) if args.measure_merge_every else None
-    if merge_dir is not None:
-        print_rank_0(f"[merge] this run's measurement exports go to {merge_dir}")
     hf_path = policy.recipe.hf_path  # tokenizer and vllm weights; the same for both construction paths
     prompts, eval_prompts = load_data(args, hf_path)
 
@@ -549,8 +473,6 @@ def main() -> None:
         stats = {"round": round_index, "rollout_seconds": time.perf_counter() - start, **summarize_samples(samples)}
         stats.update(eval_stats)
         datums = [to_datum(s) for s in samples]
-        if measure_this_round(args, round_index):
-            stats.update(measure_merge(policy, datums, args, round_index, merge_dir))
         stats.update(train_round(policy, datums, args))
         last_round_seconds = time.perf_counter() - start
         stats["round_seconds"] = last_round_seconds

@@ -39,8 +39,9 @@ sharing one runtime.
   add packs to reach such a count; `forward_only` and `forward_backward` raise with the nearest valid
   counts, and the caller passes Datums that pack into one (`preprocess` returns the microbatches
   without running the model). Not run: `overlap_p2p_comm`, a group size other than the default, and
-  the checks of `examples/engine/router_replay_gate.py` that record the policy's own routing (they
-  need one pack per call; replaying a generation backend's routing is checked).
+  recording the policy's own routing for router replay (the functional test
+  `test_own_routing_reproduces_the_native_scores` needs one pack per call; replaying given routing is
+  checked with virtual stages).
 - **Gradient-reduce overlap** (`TODO(overlap)`): `ddp.overlap_grad_reduce=True` is rejected in
   `forward_backward`. Bucket reductions have to be deferred across accumulation calls.
 - **Parameter-gather overlap** (`ddp.overlap_param_gather=True`) is supported: the all-gathers run
@@ -75,7 +76,7 @@ sharing one runtime.
   recipe's cross entropy does not run for such a call, and its options (for example an MXFP8 logits
   gradient) do not apply. The TP reduction of the normalizer and the memory of full-vocabulary
   operations are the loss's responsibility. The engine ships no scoring kernel;
-  `examples/engine/logits_loss_gate.py` carries one, adapted from Megatron RL's selective log-softmax
+  `tests/functional_tests/test_groups/engine/functional/logits_losses.py` carries one, adapted from Megatron RL's selective log-softmax
   and extended to K ids per position. Not supported: a value-head
   engine (raises) and the vision-language recipe (`TODO(multimodal)`). Not run with a logits loss:
   LoRA, pipeline parallelism, router replay and gradient accumulation over several calls.
@@ -92,17 +93,39 @@ sharing one runtime.
 
 ## Open investigations
 
-- **Logprobs depend on the input order when packs are padded.** With `pad_to_max_length=True`,
-  `examples/engine/score_packed_parquet.py` fails its reversed-order check: sequences that are last in
-  a pack in one order and not in the other get different logprobs from the first context-parallel cut
-  onward (about half their tokens differ by 1e-3 or more, worst case above 20), while per-sequence loss
-  over supervised tokens moves by at most 0.002. With `pad_to_max_length=False` both orders match.
-  The padding is attached to the last sequence of a pack, so that sequence is cut across ranks at
-  different points. Not settled: whether this is bf16 rounding amplified by discrete expert routing, or
-  an error in how a padded last sequence is handled. To do: histogram the differences on supervised
-  tokens, print the values at the worst token, compare the routing decisions of the two orders, and
-  repeat in fp32 or on a small model. Until then, use `pad_to_max_length=False` for scoring that must
-  not depend on batch composition.
+- **Batch invariance: a sequence's logprobs depend on the pack it is scored in.** A sequence scored
+  with other companions, at another place in a pack, or with another amount of pack padding gets
+  logprobs that differ in some tokens (up to 0.2 in logprobs of about -9 on the reduced model of the
+  functional tests, up to 11 on the 35B recipes, while the mean loss barely moves). The two tests that
+  ask for invariance are expected failures until this is solved
+  (`test_score_does_not_depend_on_the_input_order`, `test_padding_does_not_change_the_scores` in
+  `tests/functional_tests/test_groups/engine`); that results come back for the right Datum is tested
+  separately with the packs held fixed (`test_scores_follow_the_caller_order`), where the scores are
+  identical to the last bit. Two causes are known:
+  - *Pack padding moves the last sequence's context-parallel cuts.* Context parallelism cuts every
+    sequence into equal parts by its padded length. With `pad_to_max_length=True` the padding up to
+    `seq_length` belongs to the last sequence of a pack, so that sequence is cut at other points than
+    without padding, and its logprobs differ from its first unpadded cut onward (identical to the last
+    bit before it). Making the padding a sequence of its own keeps the cuts (tried), but attention then
+    computes on the padding as on real tokens. Proposed instead: cut the sequences first and append
+    each rank's share of the padding afterwards, declared as tokens after the last sequence boundary
+    (the padding cannot stay part of the last sequence: attention, rotary positions and the Gated
+    DeltaNet / Mamba layers all derive a rank's layout from the global padded boundaries). Megatron's
+    rotary and sequence-index code allow such a tail; whether Transformer Engine's fused attention does
+    under context parallelism is not verified.
+  - *Transformer Engine's `RMSNorm` rounds a row differently for another tensor size.* Found on the
+    reduced model with forward hooks on every module, with the first cause removed: for a padded and a
+    content-sized pack everything is identical to the last bit up to the RMS norm in front of an MoE
+    block (`decoder.layers.3.pre_mlp_layernorm`, BF16 input). Its input is identical, and its output
+    differs in one token by one BF16 step (7.8e-3) when the rank's token stream has another length
+    (738 against 1024 tokens). The router's scores for that token then differ by 1e-4, and the
+    difference grows through the expert choices. With every Transformer Engine `RMSNorm` replaced by a
+    row-wise FP32 computation (a probe), padded and content-sized packs score identically to the last
+    bit for all 16 Datums tried; the replacement is not a drop-in, it changed the mean loss of the
+    random model from 9.23 to 9.01. Shown on the reduced model only; presumed for the 35B recipes.
+    Ruled out: `torch.compile` and run-to-run noise. Options: a norm computed row by row (a change in
+    Transformer Engine, or another norm implementation chosen in the model config), or a scoring
+    contract that bounds a sequence's mean loss instead of every token.
 
 - **Two engines in one process do not get bit-identical Gated DeltaNet gradients.** Two trainable engines
   built from the same recipe and checkpoint and given the same `forward_backward` calls (Qwen3.5 text
@@ -120,21 +143,28 @@ sharing one runtime.
   random or depends on which engine was built second (the same weight difference has recurred across
   jobs), and why one differing weight changes the next update that much. To do: repeat with
   `torch.backends.cudnn.deterministic=True`, find which convolution branch runs, and compare the model's
-  bf16 weights of the two engines after the first update. `examples/engine/movement_gate.py` allows for
-  this: a looser gradient limit, and the second engine takes the first one's weights before the second
-  update. Comparisons between separate jobs (scoring, one update, resume) have reproduced exactly.
+  bf16 weights of the two engines after the first update. The movement test
+  (`tests/functional_tests/test_groups/engine/functional/test_movement.py`) allows for this: the second
+  engine takes the first one's weights before the second update. On the reduced model of the functional
+  tests the same six convolution weights differ by up to 3e-4 of the largest gradient entry, between two
+  engines and between repeated calls on one engine, so those tests compare gradients with a limit of
+  1e-3. Comparisons between separate jobs (scoring, one update, resume) have reproduced exactly.
 - **The MoE load-balancing loss makes the gradient depend on the parallel layout.** On the same packs
   (Qwen3.5 text recipe, CP 8, EP 8, 16 GPUs), the main gradient norm is 1.340354 with one data-parallel
   replica (two pipeline stages) and 1.308964 with two replicas (one stage); the loss sum and the token
   count are equal. With `model.moe_aux_loss_coeff=0` both layouts give 1.294082, and a detached MTP
   head's own norm is also equal (0.223458). So the primary and MTP gradients do not depend on the
-  layout; the load-balancing term does, by about 2% of the total norm here. Not settled: which count or
-  scale in that loss changes with the replica count, and which layout's value is the intended one.
-  To do: compare the per-layer load-balancing loss values and their gradient norms between the two
-  layouts, and read how Megatron scales that loss under `calculate_per_token_loss`.
+  layout; the load-balancing term does, by about 2% of the total norm here. A likely source: the
+  Qwen3.5 models use Megatron's `global_aux_loss`, whose routers divide a running sum of the tokens per
+  expert by the number of microbatches seen so far in the update (`Router._apply_global_aux_loss`).
+  Each replica counts its own microbatches, so the same packs give other averages when they are spread
+  over more replicas. The engine clears these counts at `optim_step` and at `zero_grad`. Not settled:
+  whether that is the whole difference, and which layout's value is the intended one. To do: compare
+  the per-layer load-balancing loss values and their gradient norms between the two layouts, and read
+  how Megatron scales that loss under `calculate_per_token_loss`.
 - **With a coupled MTP head and two pipeline stages, two engines can differ by more than rounding**
-  (`TODO(coupled-mtp-variation)`; the accumulation check allows 5e-4 for a coupled head until this is
-  understood). The accumulation check of `examples/engine/sft_from_recipe.py` builds two engines from the same
+  (the accumulation test `test_one_call_equals_four_calls[coupled_mtp]` runs on the reduced model with a
+  limit of 1e-3). The accumulation check builds two engines from the same
   checkpoint and gives one the data as 1 call and the other as 4 calls (Qwen3.5 text recipe,
   `mtp_detach_heads=False`, PP 2, CP 8, EP 8, deterministic kernels). Their reduced gradient sums
   differ either by about 2e-5 relative (the check passes) or by 1.5e-4 (largest entry off by 8.0; the
@@ -145,6 +175,23 @@ sharing one runtime.
   2e-5. Not settled: what the two values come from, and whether this is the Gated DeltaNet variation
   above made larger by the MTP term. To do: repeat the check several times to see how often each value
   occurs, and compare the two engines' gradients per parameter to find where they part.
+- **On the Lightning recipe the first `forward_backward` of an engine gives other MTP-head gradients
+  than later calls.** Three identical calls on one engine with `zero_grad` in between: the loss sums are
+  equal, scoring repeats to the last bit, and the model's weights do not change. Calls 2 and 3 differ
+  only at rounding scale in the Mamba convolution weights (1e-4 of the largest gradient entry). Call 1
+  differs from call 2 by 1.6e-3, and only in the parameters of the MTP head (15% to 30% of their
+  entries, by up to 0.3%). A check that compares a first call with later ones fails on it (8.6e-4 to
+  1.7e-3 against a limit of 1e-4), as the recipe test did at first; so did the older check with two
+  fresh engines, where one engine's single call was compared with another's first and later calls. The
+  Qwen3.5 recipe does not show it. Cause: Megatron compiles its fused functions with `torch.compile`
+  (`megatron.core.jit.jit_fuser`). With `TORCH_COMPILE_DISABLE=1` the difference is exactly 0, and
+  reseeding the random-number generators before each call changes nothing. So the first training call
+  of a process runs another compiled variant of some fused function than later calls, and the MTP head
+  shows it because its layers are not recomputed in the backward pass. The numbers of both variants
+  are valid; they differ in rounding. The recipe test therefore takes its reference from the second
+  call and prints the difference to the first. Not settled: which fused function it is. A warm-up of
+  the fused functions a recipe uses, as Megatron's `_warmup_jit_function` does for a few of them, would
+  remove the difference.
 - **Results are not repeatable on Triton 3.7.1.** The Gated DeltaNet kernel has a race on Triton 3.7.1
   that changes results from call to call; Triton 3.8.0 does not show it. An environment whose Triton is
   3.7.1 needs 3.8.0 ahead of it on the Python path.
@@ -260,8 +307,8 @@ the text recipe. Missing:
 
 ## Examples
 
-- The vllm rollout, sleep/wake and weight-refresh helpers live in `examples/engine/vllm_rollout.py`,
-  not in the package; a user writing their own loop copies that file.
+- The vllm rollout, sleep/wake and weight-refresh helpers live in `examples/engine/vllm_utils/`,
+  not in the package; a user writing their own loop copies that folder.
 - The RL examples assume the DAPO-Math parquet and a Megatron checkpoint; no HF-hub-only quickstart.
 - Convergence runs with routing replay at 128K and with LoRA have not been done; the runs so far are
   API checks.

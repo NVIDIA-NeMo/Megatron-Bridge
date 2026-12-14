@@ -29,11 +29,11 @@ import time
 
 import numpy as np
 import torch
-import vllm_weights
-from dapo_math import MathPrompt, Sample
+from env.dapo_math import MathPrompt, Sample
 
 from megatron.bridge.engine import TrainingEngine
 from megatron.bridge.utils.common_utils import print_rank_0
+from vllm_utils import vllm_weights
 
 
 _MODEL_PATHS = (
@@ -93,7 +93,9 @@ class VllmRollout:
         enforce_eager: bool = True,
         return_routed_experts: bool = False,
         moe_layers: list[int] | None = None,
+        revision: str | None = None,
     ):
+        """``revision`` is the HF revision of ``hf_path`` when it is a model ID (the recipe's ``hf_revision``)."""
         from vllm import LLM
 
         self.rank = torch.distributed.get_rank()
@@ -105,6 +107,7 @@ class VllmRollout:
         start = time.perf_counter()
         self.llm = LLM(
             model=hf_path,
+            revision=revision,
             tensor_parallel_size=1,
             # One replica per rank. Without the data-parallel declaration vllm's setup stalls when the
             # torch.distributed world is larger than TP x PP.
@@ -122,6 +125,10 @@ class VllmRollout:
             # Eager by default: the torch.compile / CUDA-graph path stalled for many minutes on this
             # image while the eager path ran every probe cleanly. Opt in with enforce_eager=False.
             enforce_eager=enforce_eager,
+            # With a flashinfer that has a BF16 MoE kernel, "auto" picks it and autotunes it for every MoE
+            # layer at load (over an hour for 40 layers). The Triton kernel needs no tuning.
+            moe_backend="triton",
+            enable_flashinfer_autotune=False,
             # Rollout routing replay: every completion then carries the expert ids each token was routed
             # to, [tokens, num_hidden_layers, topk], prompt tokens included, the last sampled token excluded.
             enable_return_routed_experts=return_routed_experts,

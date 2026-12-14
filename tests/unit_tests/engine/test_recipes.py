@@ -1,4 +1,5 @@
 import copy
+import inspect
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
 from megatron.training.models.base import ModelConfig
 from transformers import AutoConfig, NemotronHConfig, Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
 
+import megatron.bridge.engine.recipes as recipes
 from megatron.bridge import AutoBridge
 from megatron.bridge.engine.recipes import nemotronh, qwen35, registry
 from megatron.bridge.engine.recipes.base import (
@@ -469,3 +471,62 @@ def test_finalize_recipe_states_the_bf16_boundary_layers_in_the_lightning_rules(
     apply_recipe_overrides(recipe, {"te_precision_config_file": str(precision_file)})
     finalize_recipe(recipe)
     assert _rules(recipe.model.quant_recipe) == [*boundary, ("*", "mxfp8")]
+
+
+# _TINY_QWEN35_TEXT with enough GatedDeltaNet heads for the recipes' CP 8, which the engine validation checks.
+_TINY_QWEN35_TEXT_CP8 = {**_TINY_QWEN35_TEXT, "linear_num_key_heads": 8, "linear_num_value_heads": 16}
+
+# Every recipe the package exports: a function that takes ``hf_path`` and returns a ``TrainingRecipe``.
+_RECIPE_NAMES = sorted(
+    name
+    for name, function in vars(recipes).items()
+    if inspect.isfunction(function)
+    and "hf_path" in inspect.signature(function).parameters
+    and inspect.signature(function).return_annotation in ("TrainingRecipe", recipes.TrainingRecipe)
+)
+
+
+def _tiny_qwen35_text_source(monkeypatch, path):
+    Qwen3_5MoeTextConfig(architectures=["Qwen3_5MoeForCausalLM"], **_TINY_QWEN35_TEXT_CP8).save_pretrained(path)
+    monkeypatch.setattr(qwen35, "AutoBridge", _BuilderOnlyBridge)
+
+
+def _tiny_qwen35_vl_source(monkeypatch, path):
+    vision = dict(
+        depth=2,
+        hidden_size=32,
+        intermediate_size=64,
+        num_heads=2,
+        out_hidden_size=64,
+        num_position_embeddings=64,
+        deepstack_visual_indexes=[],
+    )
+    Qwen3_5MoeConfig(
+        architectures=["Qwen3_5MoeForConditionalGeneration"], text_config=_TINY_QWEN35_TEXT_CP8, vision_config=vision
+    ).save_pretrained(path)
+    monkeypatch.setattr(qwen35, "AutoBridge", _BuilderOnlyBridge)
+
+
+def _tiny_lightning_source(monkeypatch, path):
+    monkeypatch.setattr(nemotronh.AutoConfig, "from_pretrained", lambda path, **options: _tiny_nemotron_h_config())
+
+
+# How each recipe gets a small HF config of its model family. A new recipe needs an entry here.
+_TINY_HF_SOURCES = {
+    "qwen35_text_35b_a3b_rl_16gpu_gb200_bf16": _tiny_qwen35_text_source,
+    "qwen35_vl_35b_a3b_rl_16gpu_gb200_bf16": _tiny_qwen35_vl_source,
+    "nemotron_3_5_lightning_text_rl_16gpu_mxfp8": _tiny_lightning_source,
+}
+
+
+@pytest.mark.parametrize("name", _RECIPE_NAMES)
+def test_every_exported_recipe_builds_and_passes_the_engine_validation(monkeypatch, tmp_path, name):
+    assert name in _TINY_HF_SOURCES, f"add a small HF config for the new recipe {name} to _TINY_HF_SOURCES"
+    _TINY_HF_SOURCES[name](monkeypatch, tmp_path)
+    recipe = getattr(recipes, name)(hf_path=str(tmp_path), seq_length=4096)
+    # The engine deep-copies a recipe and finalizes the copy before it builds anything.
+    recipe = copy.deepcopy(recipe)
+    finalize_recipe(recipe)
+    monkeypatch.setenv("WORLD_SIZE", str(min_gpus(recipe)))
+    assert data_parallel_size(recipe) >= 1
+    assert recipe.model.seq_length == 4096 and recipe.model.calculate_per_token_loss

@@ -11,24 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Logits-loss gate: losses run with ``return_logits=True`` score token ids from the raw logits.
+"""Losses on the raw logits, for the ``forward_backward(return_logits=True)`` tests.
 
-With ``forward_backward(return_logits=True)`` the loss method receives this rank's differentiable logits
-(``ModelOutput.logits``, ``[1, T_local, V / tp]``) instead of target logprobs. The gate's losses turn
-them into logprobs at chosen token ids with ``VocabParallelLogProbs`` below (chunked, and aware of a
-vocabulary split over tensor-parallel ranks) and are compared with the engine's plain cross entropy on
-one trainable engine whose weights never change (no optimizer step):
-
-- ``logits_cross_entropy`` scores ``target_ids``: its loss sum and its gradient buffers must match the
-  plain cross entropy (the recipe's kernel).
-- ``split_cross_entropy`` also scores candidate ids the Datums carry as a ``[T, K]`` ``loss_inputs``
-  tensor (slot 0 holds the target id, the last slot repeats slot 1, the others are seeded random ids)
-  and writes the cross entropy across them: 0.25 on the target, 0.75 on slot 0, +0.5 on slot 1 and
-  -0.5 on its repeat, which cancel. It must match as well.
-- ``second_slot_nll`` trains on slot 1 alone and must give a different gradient, so the comparison is
-  not vacuous.
-
-Gradients match within ``--grad-tolerance``; two plain cross-entropy calls give the noise floor.
+With ``return_logits=True`` a loss method receives this rank's differentiable logits
+(``ModelOutput.logits``, ``[1, T_local, V / tp]``) instead of target logprobs. The losses here turn them
+into logprobs at chosen token ids with ``VocabParallelLogProbs`` (chunked, and aware of a vocabulary
+split over tensor-parallel ranks).
 
 ``VocabParallelLogProbs`` is adapted from ``_VocabParallelSelectiveLogProbs`` in Megatron-LM
 (https://github.com/NVIDIA/Megatron-LM, ``megatron/rl/rl_utils.py`` at revision
@@ -38,20 +26,10 @@ id per position. This version scores K ids per position and always returns FP32.
 
 from __future__ import annotations
 
-import argparse
-import json
-import logging
-from dataclasses import replace
-
 import torch
-from score_packed_parquet import packs_to_datums
 
-import megatron.bridge.engine.recipes as recipes
-from megatron.bridge.engine import Datum, ModelOutput, PreparedMicrobatch, TrainingEngine
-from megatron.bridge.utils.common_utils import print_rank_0
+from megatron.bridge.engine import ModelOutput, PreparedMicrobatch, TrainingEngine
 
-
-logger = logging.getLogger(__name__)
 
 CANDIDATES_KEY = "candidate_token_ids"  # a [T, K] int64 custom loss input, as an adapter would carry it
 _CHUNK_BYTES = 512 * 2**20  # bound on the FP32 temporaries of one chunk of positions
@@ -166,8 +144,8 @@ class VocabParallelLogProbs(torch.autograd.Function):
         return grad_input, None, None, None, None
 
 
-class LogitsGateEngine(TrainingEngine):
-    """Adds the three logits losses the gate trains with."""
+class LogitsLossEngine(TrainingEngine):
+    """Adds three losses that score token ids from the raw logits."""
 
     def _logprobs_at(self, output: ModelOutput, token_ids: torch.Tensor) -> torch.Tensor:
         """FP32 logprobs ``[1, T_local, N]`` at ``token_ids`` ``[1, T_local, N]``, from this rank's logits."""
@@ -188,7 +166,8 @@ class LogitsGateEngine(TrainingEngine):
         return -logprobs[batch.active_mask].sum()
 
     def split_cross_entropy(self, batch: PreparedMicrobatch, output: ModelOutput) -> torch.Tensor:
-        """The cross entropy, written across the target's score and three candidate slots."""
+        """The cross entropy, written across the target's score and three candidate slots: 0.25 on the
+        target, 0.75 on slot 0 (the target again), +0.5 on slot 1 and -0.5 on its repeat in the last slot."""
         token_ids = torch.cat([batch.target_ids.unsqueeze(-1), batch.loss_inputs[CANDIDATES_KEY]], dim=-1)
         scores = self._logprobs_at(output, token_ids)  # the target, then the K candidates
         per_token = 0.25 * scores[..., 0] + 0.75 * scores[..., 1] + 0.5 * scores[..., 2] - 0.5 * scores[..., -1]
@@ -198,104 +177,3 @@ class LogitsGateEngine(TrainingEngine):
         """Negative log-likelihood of the random id in candidate slot 1."""
         logprobs = self._logprobs_at(output, batch.loss_inputs[CANDIDATES_KEY][..., 1:2])[..., 0]
         return -logprobs[batch.active_mask].sum()
-
-
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--recipe", required=True)
-    parser.add_argument("--recipe-kwargs", default="{}")
-    parser.add_argument("--overrides", default="{}", help="Recipe fields by dotted path, as JSON")
-    parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--parquet", required=True, help="Offline-packed parquet (training or validation split)")
-    parser.add_argument("--num-packs", type=int, default=4)
-    parser.add_argument("--num-candidates", type=int, default=16)
-    parser.add_argument("--grad-tolerance", type=float, default=2e-2, help="Relative L2 gradient difference")
-    return parser.parse_args()
-
-
-def _with_candidates(datums: list[Datum], vocab_size: int, num_candidates: int) -> list[Datum]:
-    result = []
-    for index, datum in enumerate(datums):
-        generator = torch.Generator().manual_seed(1000 + index)  # the same ids on every rank
-        ids = torch.randint(0, vocab_size, (datum.num_tokens, num_candidates), generator=generator)
-        ids[:, 0] = datum.target_ids
-        ids[:, -1] = ids[:, 1]
-        result.append(replace(datum, loss_inputs={CANDIDATES_KEY: ids}))
-    return result
-
-
-def _gradient_sample(engine: TrainingEngine, sample_size: int = 65536) -> list[torch.Tensor]:
-    """A fixed strided sample of every parameter's accumulated FP32 gradient on this rank."""
-    samples = []
-    for chunk in engine.model:
-        for parameter in chunk.parameters():
-            grad = getattr(parameter, "main_grad", None)
-            if grad is not None:
-                flat = grad.flatten()
-                samples.append(flat[:: max(1, flat.numel() // sample_size)].float().clone())
-    return samples
-
-
-def _relative_difference(reference: list[torch.Tensor], other: list[torch.Tensor]) -> float:
-    """``|other - reference| / |reference|`` in L2 over the sampled gradients of every rank."""
-    sums = torch.zeros(2, dtype=torch.float64, device="cuda")
-    for a, b in zip(reference, other):
-        sums[0] += (b - a).double().square().sum()
-        sums[1] += a.double().square().sum()
-    torch.distributed.all_reduce(sums)
-    return float((sums[0] / sums[1].clamp(min=1e-300)).sqrt())
-
-
-def _check_training(
-    args: argparse.Namespace, engine: TrainingEngine, datums: list[Datum], scored: list[Datum]
-) -> None:
-    runs = [
-        ("cross_entropy", datums, "cross_entropy"),
-        ("cross_entropy, again", datums, "cross_entropy"),
-        ("logits_cross_entropy", datums, "logits_cross_entropy"),
-        ("split_cross_entropy", scored, "split_cross_entropy"),
-        ("second_slot_nll", scored, "second_slot_nll"),
-    ]
-    losses, differences, reference, previous = [], [], None, None
-    for label, data, loss_fn in runs:
-        summary = engine.forward_backward(data, loss_fn=loss_fn, return_logits=loss_fn != "cross_entropy")
-        sample = _gradient_sample(engine)
-        engine.zero_grad()  # no optimizer step: every run sees the same weights
-        reference = sample if reference is None else reference
-        losses.append(summary.loss_sum)
-        differences.append(_relative_difference(reference, sample))
-        print_rank_0(
-            f"[train] {label}: loss_sum {summary.loss_sum:.4f} tokens {summary.num_loss_tokens} "
-            f"gradient difference to the first run {differences[-1]:.2e}, "
-            f"to the previous run {_relative_difference(previous or sample, sample):.2e}"
-        )
-        previous = sample
-    for index in (1, 2, 3):
-        label = runs[index][0]
-        assert abs(losses[index] - losses[0]) < 1e-3 * abs(losses[0]), f"{label}: loss sum {losses[index]}"
-        assert differences[index] < args.grad_tolerance, f"{label}: gradients differ by {differences[index]:.2e}"
-    assert differences[4] > 10 * args.grad_tolerance, "a loss on another token id gave the cross-entropy gradient"
-
-
-def main() -> None:
-    """Run the logits-loss checks on every rank."""
-    logging.basicConfig(level=logging.INFO)
-    args = _parse_args()
-    assert args.num_candidates >= 3, "the gate uses slots 0, 1 and the last one"
-    recipe = getattr(recipes, args.recipe)(**json.loads(args.recipe_kwargs))
-    recipes.apply_recipe_overrides(recipe, json.loads(args.overrides))
-    datums = packs_to_datums(args.parquet, args.num_packs)
-    scored = _with_candidates(datums, int(recipe.model.vocab_size), args.num_candidates)
-    print_rank_0(f"[data] {len(datums)} datums, {sum(d.num_tokens for d in datums):,} tokens")
-
-    engine = LogitsGateEngine.from_recipe(recipe, checkpoint_path=args.checkpoint, trainable=True)
-    print_rank_0(f"[engine] built; parallel_info={engine.parallel_info}")
-    _check_training(args, engine, datums, scored)
-    engine.close()
-    torch.distributed.barrier()
-    print_rank_0("LOGITS LOSS GATE PASSED")
-    torch.distributed.destroy_process_group()
-
-
-if __name__ == "__main__":
-    main()

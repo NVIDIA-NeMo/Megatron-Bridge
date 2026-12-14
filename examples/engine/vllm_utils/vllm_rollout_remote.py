@@ -13,7 +13,8 @@
 # limitations under the License.
 """vllm on its own GPUs (not colocated): the trainer's ``RemoteVllmRollout`` and the rollout ranks' server.
 
-Run this file once per rollout GPU (``--rank r``); each process is one TP-1 vllm engine. The trainer
+Run this file once per rollout GPU, as a module from ``examples/engine``
+(``python -m vllm_utils.vllm_rollout_remote --rank r``); each process is one TP-1 vllm engine. The trainer
 side is ``RemoteVllmRollout``, a drop-in for ``VllmRollout`` (``vllm_rollout.py``) in the RL examples' round:
 
 - ``refresh_from(policy)`` refits the rollout with the refit API (``TrainingEngine.refit``; the rollout
@@ -36,11 +37,11 @@ import time
 from datetime import timedelta
 
 import torch
-import vllm_weights
-from dapo_math import Sample
+from env.dapo_math import Sample
 
 from megatron.bridge.engine.refit import RefitReceiver, RolloutLayout
 from megatron.bridge.utils.common_utils import print_rank_0
+from vllm_utils import vllm_weights
 
 
 logger = logging.getLogger("vllm_rollout_remote")
