@@ -62,24 +62,6 @@ The performance data includes:
 | DGX-GB300 | 256 | MXFP8 | 8192 | 2 | 4096 | 1 | 4 | 1 | 12 | 32 | 9091 | 1346 |
 | DGX-GB200 | 256 | MXFP8 | 8192 | 1 | 4096 | 1 | 8 | 1 | 3 | 32 | 7481 | 1107 |
 
-#### Model: Qwen3.5_35B_a3B
-
-| System | #-GPUs | Precision | GBS | MBS | Sequence Length | TP | PP | CP | VP | EP | Tokens / sec / GPU | Model TFLOP / sec / GPU |
-|--------|--------|-----------|-----|-----|-----------------|----|----|----|----|----|-----------------------|-------------------------|
-| DGX-VR NVL72 | 8 | BF16 | 512 | 4 | 4096 | 1 | 1 | 1 | n/a | 8 | 37992 | 872 |
-| DGX-VR NVL72 | 8 | MXFP8 | 1024 | 4 | 4096 | 1 | 1 | 1 | n/a | 4 | 50656 | 1163 |
-| DGX-GB300 | 8 | BF16 | 512 | 4 | 4096 | 1 | 1 | 1 | n/a | 8 | 28319 | 650 |
-| DGX-GB300 | 8 | MXFP8 | 512 | 4 | 4096 | 1 | 1 | 1 | n/a | 8 | 41996 | 964 |
-
-#### Model: Qwen3.5_397B_a17B
-
-| System | #-GPUs | Precision | GBS | MBS | Sequence Length | TP | PP | CP | VP | EP | Tokens / sec / GPU | Model TFLOP / sec / GPU |
-|--------|--------|-----------|-----|-----|-----------------|----|----|----|----|----|-----------------------|-------------------------|
-| DGX-VR NVL72 | 64 | BF16 | 1024 | 1 | 4096 | 1 | 1 | 1 | n/a | 32 | 9376 | 1028 |
-| DGX-VR NVL72 | 64 | MXFP8 | 1024 | 1 | 4096 | 1 | 1 | 1 | n/a | 32 | 11280 | 1238 |
-| DGX-GB300 | 64 | BF16 | 1024 | 1 | 4096 | 1 | 1 | 1 | n/a | 32 | 6124 | 672 |
-| DGX-GB300 | 64 | MXFP8 | 1024 | 1 | 4096 | 1 | 1 | 1 | n/a | 32 | 13438 | 1474 |
-
 #### Model: Nemotron_3_5_Lightning
 
 | System | #-GPUs | Precision | GBS | MBS | Sequence Length | TP | PP | CP | VP | EP | Tokens / sec / GPU | Model TFLOP / sec / GPU |
@@ -103,12 +85,6 @@ The performance data includes:
 | DGX-VR NVL72 | 256 | NVFP4 | 256 | 1 | 8192 | 1 | 1 | 1 | n/a | 64 | 6253 | 2260 |
 | DGX-GB300 | 256 | NVFP4 | 256 | 1 | 8192 | 1 | 1 | 1 | n/a | 64 | 3957 | 1433 |
 | DGX-GB200 | 256 | NVFP4 | 256 | 1 | 8192 | 2 | 1 | 1 | n/a | 64 | 3188 | 1144 |
-
-#### Model: nemotron_35_super_vl
-
-| System | #-GPUs | Precision | GBS | MBS | Sequence Length | TP | PP | CP | VP | EP | Tokens / sec / GPU | Model TFLOP / sec / GPU |
-|--------|--------|-----------|-----|-----|-----------------|----|----|----|----|----|-----------------------|-------------------------|
-| DGX-GB300 | 64 | MXFP8 | 512 | 1 | 8192 | 1 | 1 | 1 | n/a | 64 | 10547 | 895 |
 
 [^moe-training-note]: In MoE training benchmarks, we force-balance the token distribution among experts and all benchmarks are token-dropless.
 
