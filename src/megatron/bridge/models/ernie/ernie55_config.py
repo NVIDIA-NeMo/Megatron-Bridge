@@ -226,6 +226,9 @@ class Ernie55TransformerConfig(MLATransformerConfig):
             RuntimeError: If Megatron-Core lacks a piece the configured context parallelism needs (see
                 :func:`~megatron.bridge.models.ernie.modeling_ernie55.validate_ernie55_context_parallel_config`).
         """
+        # A caller overriding the dispatcher can leave the builder's flex backend unset for the new dispatcher.
+        if self.moe_token_dispatcher_type != "flex" and self.moe_flex_dispatcher_backend == "ncclep":
+            self.moe_flex_dispatcher_backend = MLATransformerConfig.moe_flex_dispatcher_backend
         super().finalize()
         if not isinstance(self.ernie_fused_ops, bool):
             raise ValueError(f"ernie_fused_ops must be a bool, got {self.ernie_fused_ops!r}.")
@@ -544,8 +547,7 @@ class Ernie55ModelConfig(BridgeHybridModelConfig):
             if transformer.num_moe_experts and transformer.moe_token_dispatcher_type == "allgather":
                 raise ValueError(
                     "ERNIE 5.5 pipeline stages exchange rows of data-dependent length (variable_seq_lengths), which "
-                    "the 'allgather' MoE token dispatcher does not support; use moe_token_dispatcher_type='alltoall' "
-                    "(the ERNIE 5.5 default)."
+                    "the 'allgather' MoE token dispatcher does not support; use a flex or all-to-all dispatcher."
                 )
             transformer.variable_seq_lengths = True
 

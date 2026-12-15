@@ -32,6 +32,14 @@ A recipe for H100 runs on 16 nodes with eight GPUs per node.
   On 16 nodes of 4 GB200 GPUs, use the GB200 recipe (see [GB200](#gb200-the-full-model-on-16-nodes)).
   On H100 it trains on 16 nodes of 8 GPUs (see [H100](#h100-the-full-model-on-16-nodes)).
 
+The ERNIE 5.5 `AutoBridge` builder uses NCCL EP (`flex` with `ncclep`) for distributed expert dispatch.
+It uses fused all-to-all when the expert-parallel and expert-tensor-parallel groups both have size one.
+The SFT recipes explicitly select unfused all-to-all to match the reference training settings.
+
+For NCCL EP, use the same dense input shape on all participating ranks. For variable-length packed
+THD inputs, set a common per-rank token bound with `max_seqlen_per_dp_cp_rank` or a packed sequence
+length with `max_seq_length_per_sample`. For unequal dense shapes, select `moe_token_dispatcher_type="alltoall"`.
+
 ## Recipe
 
 The recipe is in `megatron.bridge.recipes.ernie.ernie55` and trains with the ERNIE 5.5 forward step
