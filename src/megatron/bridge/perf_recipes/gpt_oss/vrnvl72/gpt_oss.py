@@ -145,6 +145,7 @@ def gpt_oss_20b_pretrain_64gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
     cfg.optimizer.min_lr = 0.0006
     cfg.validation.eval_interval = 384
     cfg.validation.eval_iters = 43
+    cfg.train.eval_iters = 43
     cfg.scheduler.lr_warmup_iters = 64
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {

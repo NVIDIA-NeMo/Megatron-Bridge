@@ -59,6 +59,7 @@ def gpt_oss_20b_pretrain_8gpu_gb300_fp8mx_config() -> ConfigContainer:
     cfg.optimizer.min_lr = 5e-05
     cfg.validation.eval_interval = 512
     cfg.validation.eval_iters = 43
+    cfg.train.eval_iters = 43
     cfg.scheduler.lr_warmup_iters = 256
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -110,6 +111,7 @@ def gpt_oss_20b_pretrain_8gpu_gb300_nvfp4_config() -> ConfigContainer:
     cfg.optimizer.min_lr = 4e-05
     cfg.validation.eval_interval = 512
     cfg.validation.eval_iters = 43
+    cfg.train.eval_iters = 43
     cfg.scheduler.lr_warmup_iters = 192
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -162,6 +164,7 @@ def gpt_oss_20b_pretrain_64gpu_gb300_fp8mx_config() -> ConfigContainer:
     cfg.optimizer.min_lr = 0.0001
     cfg.validation.eval_interval = 192
     cfg.validation.eval_iters = 16
+    cfg.train.eval_iters = 16
     cfg.scheduler.lr_warmup_iters = 192
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -216,6 +219,7 @@ def gpt_oss_20b_pretrain_72gpu_gb300_fp8mx_config() -> ConfigContainer:
     cfg.optimizer.min_lr = 4e-05
     cfg.validation.eval_interval = 341
     cfg.validation.eval_iters = 29
+    cfg.train.eval_iters = 29
     cfg.scheduler.lr_warmup_iters = 256
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -267,6 +271,7 @@ def gpt_oss_20b_pretrain_72gpu_gb300_nvfp4_config() -> ConfigContainer:
     cfg.optimizer.min_lr = 5.9999999999999995e-05
     cfg.validation.eval_interval = 341
     cfg.validation.eval_iters = 29
+    cfg.train.eval_iters = 29
     cfg.scheduler.lr_warmup_iters = 64
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -319,6 +324,7 @@ def gpt_oss_20b_pretrain_192gpu_gb300_fp8mx_config() -> ConfigContainer:
     cfg.optimizer.min_lr = 4.5e-05
     cfg.validation.eval_interval = 256
     cfg.validation.eval_iters = 22
+    cfg.train.eval_iters = 22
     cfg.scheduler.lr_warmup_iters = 128
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -376,6 +382,7 @@ def gpt_oss_20b_pretrain_512gpu_gb300_fp8mx_config() -> ConfigContainer:
     cfg.optimizer.min_lr = 5.2e-05
     cfg.validation.eval_interval = 192
     cfg.validation.eval_iters = 16
+    cfg.train.eval_iters = 16
     cfg.scheduler.lr_warmup_iters = 32
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {

@@ -129,6 +129,8 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.model.use_te_rng_tracker = True
     cfg.rng.te_rng_tracker = True
     cfg.model.cp_comm_type = "a2a"
+    cfg.model.calculate_per_token_loss = True
+    cfg.ddp.average_in_collective = False
     cfg.model.cpu_offloading = False
     cfg.model.cuda_graph_modules = []
     cfg.model.cuda_graph_warmup_steps = 1

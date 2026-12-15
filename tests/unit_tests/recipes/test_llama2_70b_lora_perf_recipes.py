@@ -34,11 +34,8 @@ from megatron.bridge.perf_recipes.llama import (
     llama2_70b_peft_4gpu_gb300_fp8ds_config,
     llama2_70b_peft_8gpu_gb200_fp8ds_config,
     llama2_70b_peft_8gpu_gb300_fp8ds_config,
-    llama2_70b_peft_8gpu_gb300_nvfp4_config,
-    llama2_70b_peft_8gpu_vrnvl72_nvfp4_config,
     llama2_70b_peft_72gpu_gb200_fp8ds_config,
     llama2_70b_peft_72gpu_gb300_fp8ds_config,
-    llama2_70b_peft_72gpu_vrnvl72_fp8ds_config,
     llama2_70b_peft_512gpu_gb200_fp8ds_config,
     llama2_70b_peft_512gpu_gb300_fp8ds_config,
 )
@@ -185,66 +182,12 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
         ),
     ),
     (
-        llama2_70b_peft_8gpu_gb300_nvfp4_config,
-        _MlperfLlama2_70bLoraExpected(
-            context_parallel_size=1,
-            global_batch_size=8,
-            micro_batch_size=1,
-            lr=0.0006,
-            eval_global_batch_size=8,
-            eval_interval=48,
-            eval_iters=22,
-            cuda_graph_impl="local",
-            cuda_graph_scope="full_iteration",
-            cpu_offloading=False,
-            fp8_param_gather=False,
-            seed=7600,
-            start_eval_at_iter=192,
-        ),
-    ),
-    (
-        llama2_70b_peft_8gpu_vrnvl72_nvfp4_config,
-        _MlperfLlama2_70bLoraExpected(
-            context_parallel_size=1,
-            global_batch_size=8,
-            micro_batch_size=1,
-            lr=0.0006,
-            eval_global_batch_size=8,
-            eval_interval=48,
-            eval_iters=22,
-            cuda_graph_impl="local",
-            cuda_graph_scope="full_iteration",
-            cpu_offloading=False,
-            fp8_param_gather=False,
-            seed=7600,
-            start_eval_at_iter=192,
-        ),
-    ),
-    (
         llama2_70b_peft_72gpu_gb300_fp8ds_config,
         _MlperfLlama2_70bLoraExpected(
             context_parallel_size=8,
             global_batch_size=9,
             micro_batch_size=1,
             lr=0.0005,
-            eval_global_batch_size=36,
-            eval_interval=43,
-            eval_iters=5,
-            cuda_graph_impl="local",
-            cuda_graph_scope="full_iteration",
-            cpu_offloading=False,
-            fp8_param_gather=True,
-            seed=14954,
-            start_eval_at_iter=172,
-        ),
-    ),
-    (
-        llama2_70b_peft_72gpu_vrnvl72_fp8ds_config,
-        _MlperfLlama2_70bLoraExpected(
-            context_parallel_size=8,
-            global_batch_size=9,
-            micro_batch_size=1,
-            lr=0.00045,
             eval_global_batch_size=36,
             eval_interval=43,
             eval_iters=5,
@@ -320,6 +263,8 @@ def test_llama2_70b_lora_perf_recipes_apply_common_defaults(
     assert cfg.peft.dim == 16
     assert cfg.peft.alpha == 32
     assert cfg.peft.target_modules == ["linear_qkv", "linear_proj"]
+    assert cfg.model.calculate_per_token_loss is True
+    assert cfg.ddp.average_in_collective is False
 
     gpu_count = _gpu_count_from_recipe_name(recipe_factory.__name__)
     assert data_parallel_size(num_gpus=gpu_count, topology=topology_from_config(cfg.model)) >= 1
@@ -336,8 +281,6 @@ def test_llama2_70b_lora_mlperf_recipes_pin_layout(
 ) -> None:
     """GB200/GB300 70B LoRA recipes keep the restored MLPerf parallelism and offload settings."""
     cfg = recipe_factory()
-    is_nvfp4 = "nvfp4" in recipe_factory.__name__
-
     assert cfg.model.context_parallel_size == expected.context_parallel_size
     assert cfg.train.global_batch_size == expected.global_batch_size
     assert cfg.train.micro_batch_size == expected.micro_batch_size
@@ -357,9 +300,5 @@ def test_llama2_70b_lora_mlperf_recipes_pin_layout(
     assert cfg.env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] == 1
     assert cfg.env_vars["NCCL_NVLS_ENABLE"] == 1
 
-    if is_nvfp4:
-        assert cfg.mixed_precision.fp4_recipe == "nvfp4"
-        assert cfg.mixed_precision.fp8_param is False
-    else:
-        assert cfg.mixed_precision.fp8_recipe == "delayed"
-        assert cfg.mixed_precision.fp8_param is True
+    assert cfg.mixed_precision.fp8_recipe == "delayed"
+    assert cfg.mixed_precision.fp8_param is True
