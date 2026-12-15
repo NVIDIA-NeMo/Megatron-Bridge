@@ -13,13 +13,19 @@
 # limitations under the License.
 
 from megatron.bridge.recipes.beam.h200.beam import (
+    beam_peft_8gpu_h200_nvfp4_config,
     beam_peft_16gpu_h200_bf16_config,
+    beam_peft_32gpu_h200_bf16_config,
+    beam_peft_32gpu_h200_nvfp4_config,
     beam_pretrain_128gpu_h200_bf16_config,
     beam_sft_128gpu_h200_bf16_config,
 )
 
 
 __all__ = [
+    "beam_peft_8gpu_h200_nvfp4_config",
+    "beam_peft_32gpu_h200_nvfp4_config",
+    "beam_peft_32gpu_h200_bf16_config",
     "beam_peft_16gpu_h200_bf16_config",
     "beam_pretrain_128gpu_h200_bf16_config",
     "beam_sft_128gpu_h200_bf16_config",

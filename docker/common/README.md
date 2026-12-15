@@ -4,8 +4,6 @@
 
 - Megatron-Bridge (`/opt/Megatron-Bridge/`)
 - Megatron-LM (`/opt/Megatron-Bridge/3rdparty/Megatron-LM/`)
-- Evaluator (`/opt/Evaluator/`)
-- Export-Deploy (`/opt/Export-Deploy/`)
 - NeMo (`/opt/NeMo/`)
 - Run (`/opt/Run/`)
 
@@ -16,7 +14,6 @@
 Pip installed packages:
 
 - DeepEP
-- vLLM
 - TRT-LLM
 
 Execute `pip list` to see full list of installed packages via pip.
@@ -92,7 +89,7 @@ Examples of Megatron-Bridge managed packages are TransformerEngine, nvidia-resil
 
 It is unsafe to install packages that are not part of Megatron-Bridge from within this directory. For changing those dependencies, please visit the next section.  
 
-**NeMo toolkit, Export-Deploy, Run, or Evaluator**:
+**NeMo toolkit or Run**:
 
 ```bash
 cd /opt/NeMo-FW
@@ -105,8 +102,9 @@ and will not be overwritten. For reinstalling those, please visit the next secti
 
 **vllm, tensorrt-llm, or tensorrt**:
 
-These are built from source and baked into the container at build time (see
-`docker/Dockerfile.fw_base`). They cannot be managed via `uv pip install`.
+These are built from source at container build time when enabled (see
+`docker/Dockerfile.fw_base`); this image ships without vLLM. They cannot be
+managed via `uv pip install`.
 To change them, rebuild the container.
 
 **general note:**

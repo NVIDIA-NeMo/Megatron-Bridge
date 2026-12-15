@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
@@ -377,3 +380,85 @@ def test_attention_builds_through_mcore_transformer_layer(
 
     assert isinstance(layer.self_attention, KimiK3Attention)
     assert layer.self_attention.is_kda is is_kda
+
+
+@contextmanager
+def _uninitialized_memory_reads_as_nan():
+    """Fill every uninitialized allocation with NaN, so a value nothing initialized shows up."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+
+
+def _kda_config(**kwargs) -> TransformerConfig:
+    config = TransformerConfig(num_layers=2, num_attention_heads=2, hidden_dropout=0.0, **kwargs)
+    config.kimi_kda_layers = [1]
+    config.kimi_linear_num_heads = 2
+    config.kimi_linear_head_dim = config.hidden_size // 2
+    config.kimi_linear_conv_kernel_size = 4
+    config.kimi_kda_gate_lower_bound = -5.0
+    return config
+
+
+def test_kda_decay_parameters_start_in_the_reference_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A from-scratch build draws exp(A_log) from [1, 16] and softplus(dt_bias) from [1e-3, 0.1]."""
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(
+        "megatron.bridge.models.kimi.kimi_k3_layers.get_cuda_rng_tracker",
+        lambda: SimpleNamespace(fork=nullcontext),
+    )
+    for builder in ("_column_linear", "_duplicated_linear", "_row_linear"):
+        monkeypatch.setattr(
+            KimiK3Attention,
+            builder,
+            lambda self, input_size, output_size: torch.nn.Linear(input_size, output_size, bias=False),
+        )
+    group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+    with _uninitialized_memory_reads_as_nan():
+        attention = KimiK3Attention(
+            _kda_config(hidden_size=16), layer_number=1, pg_collection=ProcessGroupCollection(tp=group, cp=group)
+        )
+
+    decay_scale = attention.A_log.exp()
+    step_size = torch.nn.functional.softplus(attention.dt_bias)
+    # The bounds allow for FP32 rounding in the log and softplus round trips.
+    assert 1 <= decay_scale.min() and decay_scale.max() < 16.0001
+    assert 0.000999 < step_size.min() and step_size.max() < 0.1001
+
+
+@pytest.fixture
+def single_rank_model_parallel(tmp_path):
+    """Give the test one-rank model-parallel groups and a seeded model-parallel RNG."""
+    owns_process_group = not torch.distributed.is_initialized()
+    if owns_process_group:
+        torch.cuda.set_device(0)
+        torch.distributed.init_process_group(
+            "nccl", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1
+        )
+    try:
+        parallel_state.initialize_model_parallel(tensor_model_parallel_size=1)
+        model_parallel_cuda_manual_seed(123)
+        yield
+    finally:
+        parallel_state.destroy_model_parallel()
+        if owns_process_group:
+            torch.distributed.destroy_process_group()
+
+
+@pytest.mark.run_only_on("gpu")
+def test_fresh_kda_layer_gives_finite_outputs(single_rank_model_parallel) -> None:
+    """Training from scratch must not read uninitialized memory, so NaN filling changes nothing."""
+    config = _kda_config(hidden_size=256, bf16=True, params_dtype=torch.bfloat16)
+    with _uninitialized_memory_reads_as_nan():
+        attention = KimiK3Attention(config, layer_number=1)
+        hidden_states = torch.randn(128, 2, 256, device="cuda", dtype=torch.bfloat16)
+        output, _ = attention(hidden_states)
+
+    assert torch.isfinite(output).all()

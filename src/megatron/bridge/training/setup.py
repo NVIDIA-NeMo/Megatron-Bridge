@@ -67,6 +67,7 @@ from megatron.bridge.training.gtp import (
     classify_gtp_remat_chains,
     configure_gtp_remat,
     get_data_distribution_group,
+    move_gtp_weights_to_symm_pool,
 )
 from megatron.bridge.training.initialize import initialize_megatron, set_jit_fusion_options
 from megatron.bridge.training.optim import (
@@ -82,7 +83,7 @@ from megatron.bridge.training.tensor_inspect import (
 from megatron.bridge.training.tokenizers.tokenizer import build_tokenizer
 from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists, is_hf_checkpoint_dir
 from megatron.bridge.training.utils.log_utils import append_to_progress_log, barrier_and_log, setup_logging
-from megatron.bridge.training.utils.optimizer_utils import uses_layer_wise_optimizer
+from megatron.bridge.training.utils.optimizer_utils import uses_layer_wise_optimizer, uses_padded_layer_wise_layout
 from megatron.bridge.training.utils.train_utils import (
     initialize_dsa_indexer_metric_tracker,
     start_memory_history_recording,
@@ -176,9 +177,7 @@ def _should_load_checkpoint(cfg: ConfigContainer, checkpoint_manager: Checkpoint
         "local_checkpoint_manager" in checkpointing_context
         and checkpointing_context["local_checkpoint_manager"].find_latest() != -1
     )
-    has_global_non_persistent_checkpoint = _has_global_non_persistent_checkpoint(
-        cfg.checkpoint.load, cfg.checkpoint
-    )
+    has_global_non_persistent_checkpoint = _has_global_non_persistent_checkpoint(cfg.checkpoint.load, cfg.checkpoint)
 
     if cfg.peft is not None:
         load_checkpoint_exists = cfg.checkpoint.load is not None and (
@@ -403,9 +402,7 @@ def setup(
                 checkpoint_path = cfg.checkpoint.pretrained_checkpoint
                 ckpt_step = None
             else:
-                raise RuntimeError(
-                    "No checkpoint source is available for ModelOpt state restoration"
-                )
+                raise RuntimeError("No checkpoint source is available for ModelOpt state restoration")
 
             if not has_modelopt_state(checkpoint_path, ckpt_step=ckpt_step):
                 raise RuntimeError(f"No modelopt_state found in selected checkpoint={checkpoint_path}")
@@ -592,7 +589,9 @@ def _register_setup_pre_wrap_hook(
             ]
         else:
             model_cfg._pre_wrap_hooks[:] = [
-                registered_hook for registered_hook in model_cfg._pre_wrap_hooks if registered_hook is not previous_hook
+                registered_hook
+                for registered_hook in model_cfg._pre_wrap_hooks
+                if registered_hook is not previous_hook
             ]
 
     setup_hooks[setup_hook_name] = hook
@@ -620,6 +619,7 @@ def _build_distributed_model(cfg: ConfigContainer, pg_collection: ProcessGroupCo
         model_config,
         reduce_scatter_with_fp32_accumulation=cfg.dist.gtp_remat_reduce_scatter_with_fp32_accumulation,
         nccl_ub=cfg.dist.gtp_remat_nccl_ub,
+        nccl_ub_collectives=cfg.dist.gtp_remat_nccl_ub_collectives,
         pg_collection=pg_collection,
     )
     if getattr(model_config, "freeze_base_model_for_mtp", False):
@@ -637,7 +637,7 @@ def _build_distributed_model(cfg: ConfigContainer, pg_collection: ProcessGroupCo
             use_megatron_fsdp=cfg.ddp.use_megatron_fsdp,
             use_torch_fsdp2=cfg.dist.use_torch_fsdp2,
             data_parallel_random_init=cfg.rng.data_parallel_random_init,
-            use_layer_wise_param_layout=getattr(cfg.optimizer, "use_layer_wise_param_layout", False),
+            use_layer_wise_param_layout=uses_padded_layer_wise_layout(cfg.optimizer),
         )
     else:
         model = model_config.provide_distributed_model(
@@ -646,10 +646,11 @@ def _build_distributed_model(cfg: ConfigContainer, pg_collection: ProcessGroupCo
             use_torch_fsdp2=cfg.dist.use_torch_fsdp2,
             overlap_param_gather_with_optimizer_step=cfg.optimizer.overlap_param_gather_with_optimizer_step,
             use_layer_wise_distributed_optimizer=uses_layer_wise_optimizer(cfg.optimizer),
-            use_layer_wise_param_layout=getattr(cfg.optimizer, "use_layer_wise_param_layout", False),
+            use_layer_wise_param_layout=uses_padded_layer_wise_layout(cfg.optimizer),
             data_parallel_random_init=cfg.rng.data_parallel_random_init,
             pg_collection=pg_collection,
         )
+    move_gtp_weights_to_symm_pool(model, model_config)
     classify_gtp_remat_chains(model, model_config)
     return model
 
@@ -672,8 +673,7 @@ def _update_model_config_funcs(
     # every backward finalizes the DP-outer axis and only the last microbatch's gradient
     # reaches the optimizer.
     if isinstance(model[0], FullyShardedDataParallelV2) or (
-        isinstance(model[0], (DistributedDataParallel, FullyShardedDataParallelV1))
-        and ddp_config.overlap_grad_reduce
+        isinstance(model[0], (DistributedDataParallel, FullyShardedDataParallelV1)) and ddp_config.overlap_grad_reduce
     ):
         assert model_config.no_sync_func is None, (
             "config.no_sync_func must be None when the wrapper supplies its own no_sync "

@@ -531,6 +531,21 @@ def test_megatron_fsdp_feature_is_scoped_to_fsdp_item():
     assert pretrain_errors == ["/items/pretrain/GB200/enabled_features/megatron_fsdp: allowed only on pretrain_fsdp"]
 
 
+@pytest.mark.parametrize("dispatcher", ["deepep", "hybridep", "ncclep"])
+def test_moe_dispatcher_accepts_supported_backends(dispatcher):
+    module = _load_validator()
+    errors = []
+
+    module._validate_enabled_features(
+        {"moe_dispatcher": dispatcher},
+        item_name="pretrain",
+        item_path=("items", "pretrain", "GB200"),
+        errors=errors,
+    )
+
+    assert errors == []
+
+
 def _import_export_card():
     validator = _load_validator()
     return {

@@ -28,6 +28,7 @@ from megatron.core.transformer.enums import AttnMaskType
 from torch import nn
 from torch.nn import functional as F
 
+from megatron.bridge.models.diffusion_gemma.joint_layout import joint_attention_mask, joint_position_index
 from megatron.bridge.models.gemma.gemma3_provider import Gemma3LanguageModelEmbedding
 from megatron.bridge.models.gemma_vl.modeling_gemma4_vl import Gemma4VLModel
 
@@ -146,8 +147,16 @@ class DiffusionGemmaModel(Gemma4VLModel):
     def _compute_attention_mask(
         self, input_ids: torch.Tensor, mm_token_type_ids: Optional[torch.Tensor] = None
     ) -> Optional[torch.Tensor]:
+        return self._encoder_blocked_mask(input_ids, mm_token_type_ids, self._encoder_padding_mask)
+
+    def _encoder_blocked_mask(
+        self,
+        input_ids: torch.Tensor,
+        mm_token_type_ids: Optional[torch.Tensor],
+        padding: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """Encoder attention mask (``True`` = blocked) with padding keys removed."""
         blocked = super()._compute_attention_mask(input_ids, mm_token_type_ids=mm_token_type_ids)
-        padding = self._encoder_padding_mask
         if blocked is None or padding is None:
             return blocked
         valid = padding.to(device=blocked.device, dtype=torch.bool)
@@ -315,55 +324,72 @@ class DiffusionGemmaModel(Gemma4VLModel):
         encoder_target_ids: Optional[torch.Tensor] = None,
         encoder_target_mask: Optional[torch.Tensor] = None,
     ) -> DiffusionGemmaBlockDiffusionOutput:
-        if position_ids is None:
-            position_ids = torch.arange(input_ids.shape[1], device=input_ids.device)[None].expand_as(input_ids)
-        encoded = self.encode(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            pixel_values=pixel_values,
-            image_position_ids=image_position_ids,
-            mm_token_type_ids=mm_token_type_ids,
-            attention_mask=encoder_attention_mask,
-            return_key_values=True,
+        """Run the encoder and the denoising decoder as one pass over ``[prompt ‖ clean canvas ‖ noisy canvas]``.
+
+        Both roles share one layer stack. A per-layer-type attention mask and per-token RoPE positions reproduce
+        ``encode()`` followed by ``decode()`` (and, for the encoder loss, ``encode()`` over prompt and clean canvas),
+        but nothing crosses between the roles except attention inputs. Activation recomputation therefore replays
+        the same function, and the prompt is encoded once. ``position_ids`` is accepted for compatibility; the
+        positions follow the joint layout.
+        """
+        del position_ids
+        if encoder_target_ids is not None and encoder_target_mask is None:
+            raise ValueError("encoder_target_mask is required with encoder_target_ids")
+        window = self.config.window_size
+        if not isinstance(window, int):
+            raise ValueError(f"DiffusionGemma expects an integer sliding window, got {window!r}")
+        prompt_length = input_ids.shape[1]
+        canvas_length = decoder_input_ids.shape[1]
+        prompt_valid = (
+            torch.ones_like(input_ids, dtype=torch.bool)
+            if encoder_attention_mask is None
+            else encoder_attention_mask.to(device=input_ids.device, dtype=torch.bool)
         )
-        logits = self.decode(
-            decoder_input_ids,
-            encoded.key_values,
-            encoder_length=input_ids.shape[1],
-            encoder_attention_mask=encoder_attention_mask,
-            self_conditioning_logits=self_conditioning_logits,
-            self_conditioning_mask=self_conditioning_mask,
+        segment_ids, segment_valid, segment_types = input_ids, prompt_valid, mm_token_type_ids
+        if encoder_target_ids is not None:
+            segment_ids = torch.cat((input_ids, encoder_target_ids), dim=1)
+            segment_valid = torch.cat((prompt_valid, encoder_target_mask.to(prompt_valid.device).bool()), dim=1)
+            if mm_token_type_ids is not None:
+                segment_types = torch.cat((mm_token_type_ids, torch.zeros_like(encoder_target_ids)), dim=1)
+        encoder_length = segment_ids.shape[1]
+
+        segment_embeds, _ = self._embed_inputs(
+            segment_ids, pixel_values=pixel_values, image_position_ids=image_position_ids
         )
+        canvas_embeds = self._decoder_embeddings(decoder_input_ids, self_conditioning_logits, self_conditioning_mask)
+        hidden = torch.cat((segment_embeds, canvas_embeds), dim=0)  # [S, B, H]
+        encoder_blocked = self._encoder_blocked_mask(segment_ids, segment_types, segment_valid)
+        attention_mask = joint_attention_mask(encoder_blocked, prompt_valid, canvas_length, window)
+        rotary = self.language_model.rotary_pos_emb(prompt_length + canvas_length)
+        index = joint_position_index(encoder_length, prompt_length, canvas_length, device=hidden.device)
+        if isinstance(rotary, tuple):
+            rotary = tuple(part.index_select(0, index) for part in rotary)
+        else:
+            rotary = rotary.index_select(0, index)
+
+        tp_group = self._tp_group()
+        if self.config.sequence_parallel:
+            hidden = scatter_to_sequence_parallel_region(hidden, group=tp_group)
+        hidden = self.language_model.decoder(
+            hidden_states=hidden, attention_mask=attention_mask, rotary_pos_emb=rotary
+        )
+        if self.config.sequence_parallel:
+            # Every consumer re-scatters its slice, so the full-sequence gradient is already reduced.
+            hidden = gather_from_sequence_parallel_region(hidden, tensor_parallel_output_grad=False, group=tp_group)
+
+        canvas_hidden = hidden[encoder_length:]
+        if self.config.sequence_parallel:
+            canvas_hidden = scatter_to_sequence_parallel_region(canvas_hidden, group=tp_group)
+        weight = self.language_model.shared_embedding_or_output_weight()
+        logits, _ = self.language_model.output_layer(canvas_hidden, weight=weight, runtime_gather_output=True)
+        logits = logits.transpose(0, 1).float().contiguous()
         encoder_loss = None
         if encoder_target_ids is not None:
-            if encoder_target_mask is None:
-                raise ValueError("encoder_target_mask is required with encoder_target_ids")
-            prompt_mask = encoder_attention_mask
-            if prompt_mask is None:
-                prompt_mask = torch.ones_like(input_ids)
-            clean_ids = torch.cat((input_ids, encoder_target_ids), dim=1)
-            clean_mask = torch.cat((prompt_mask, encoder_target_mask.to(prompt_mask.dtype)), dim=1)
-            clean_mm = None
-            if mm_token_type_ids is not None:
-                clean_mm = torch.cat((mm_token_type_ids, torch.zeros_like(encoder_target_ids)), dim=1)
-            clean_hidden = (
-                self.encode(
-                    input_ids=clean_ids,
-                    position_ids=torch.arange(clean_ids.shape[1], device=clean_ids.device)[None].expand_as(clean_ids),
-                    attention_mask=clean_mask,
-                    pixel_values=pixel_values,
-                    image_position_ids=image_position_ids,
-                    mm_token_type_ids=clean_mm,
-                )
-                .last_hidden_state.transpose(0, 1)
-                .contiguous()
-            )
             # Only positions that predict target tokens contribute to the loss. Project just those
             # hidden states: full-sequence vocabulary logits are O(prompt length x vocab) and dominate
             # memory for long multimodal prompts.
-            prompt_length = input_ids.shape[1]
             target_length = encoder_target_ids.shape[1]
-            clean_hidden = clean_hidden[prompt_length - 1 : prompt_length - 1 + target_length]
+            clean_hidden = hidden[prompt_length - 1 : prompt_length - 1 + target_length]
             targets = encoder_target_ids.masked_fill(~encoder_target_mask.bool(), -100)
             tp_size = self.config.tensor_model_parallel_size
             if self.config.sequence_parallel and target_length % tp_size:
@@ -380,7 +406,9 @@ class DiffusionGemmaModel(Gemma4VLModel):
                 clean_logits.reshape(-1, vocab_size), targets.reshape(-1), ignore_index=-100
             )
         return DiffusionGemmaBlockDiffusionOutput(
-            logits=logits, encoder_last_hidden_state=encoded.last_hidden_state, encoder_loss=encoder_loss
+            logits=logits,
+            encoder_last_hidden_state=hidden[:prompt_length].transpose(0, 1).contiguous(),
+            encoder_loss=encoder_loss,
         )
 
     def freeze(

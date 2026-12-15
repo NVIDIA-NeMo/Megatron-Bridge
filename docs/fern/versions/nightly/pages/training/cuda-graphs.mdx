@@ -36,7 +36,9 @@ block, such as Qwen3.5's MTP layer, which per-position graphs leave eager. They
 stay eager with `keep_mtp_in_bf16` in FP8 or FP4 training, and with
 `mtp_use_repeated_layer` over more than one MTP depth. Losses and gradients do
 not change. The Qwen3.5-VL GB300 and VRNVL72 recipes that capture attention
-graphs turn it on whenever the pinned Megatron Core provides it.
+graphs turn it on whenever the pinned Megatron Core provides it, except the GB300
+MXFP8 recipes: they run their MoE layers on the MoK megakernel and keep one graph
+per position, because pairing has not been validated with the megakernel.
 
 ## What Problem It Solves
 
