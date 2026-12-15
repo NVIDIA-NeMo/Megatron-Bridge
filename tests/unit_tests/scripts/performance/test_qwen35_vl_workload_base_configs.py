@@ -431,7 +431,8 @@ def _assert_vision_graph_covers_one_microbatch(config) -> None:
 def test_qwen35_vl_35b_vrnvl72_fp8mx_uses_the_vrnvl72_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """The VRNVL72 35B MXFP8 benchmark runs EP 4 with MoK and the settings measured there, under forced balancing.
 
-    The MoK settings themselves are checked with the other MoK recipes (test_qwen35_vl_mxfp8_benchmarks_run_moe_on_mok).
+    The MoK settings themselves are checked with the other MoK recipes
+    (test_qwen35_vl_mxfp8_benchmarks_run_moe_on_mok).
     """
     patch_recipe_construction_dependencies(monkeypatch)
 
