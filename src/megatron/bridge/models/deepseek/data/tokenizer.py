@@ -22,7 +22,6 @@ from transformers import BatchEncoding
 
 from megatron.bridge.data.conversation_processing import (
     get_processor_tokenizer,
-    is_text_only_chat_example,
     normalize_chat_conversation,
 )
 from megatron.bridge.models.deepseek.data.encoding_v4 import ASSISTANT_TOKEN, encode_deepseek_v4_messages_with_spans
@@ -41,10 +40,6 @@ class DeepSeekV4Tokenizer:
         self._wrapped = tokenizer
         self._hf = get_processor_tokenizer(tokenizer)
         self.thinking_mode = thinking_mode
-
-    @property
-    def chat_template_cache_key(self) -> str:
-        return f"deepseek-v4/{self.thinking_mode}/v1"
 
     @classmethod
     def from_megatron(cls, tokenizer: Any, *, thinking_mode: Literal["chat", "thinking"]) -> "DeepSeekV4Tokenizer":
@@ -89,29 +84,14 @@ class DeepSeekV4Tokenizer:
     def added_tokens_decoder(self) -> dict:
         return self._hf.added_tokens_decoder
 
-    def prepare_chat_template_example(
-        self, example: Mapping | Sequence[Mapping], kwargs: dict
-    ) -> tuple[list[dict], dict]:
-        """Carry row-level tools and DeepSeek controls into the common Bridge chat-template call."""
-        options = dict(kwargs)
-        turns = self.prepare_messages(example, options.get("tools"))
-        if isinstance(example, Mapping):
-            if {"drop_thinking", "preserve_thinking"}.intersection(example):
-                raise ValueError("DeepSeek-V4 rows use truncate_history_thinking instead of legacy options.")
-            for key in self.chat_template_fields:
-                if example.get(key) is not None:
-                    if key in options and options[key] != example[key]:
-                        raise ValueError(f"Conflicting chat template option {key!r}.")
-                    options[key] = example[key]
-            if not is_text_only_chat_example({**example, "messages": turns}):
-                raise ValueError("DeepSeek-V4 chat tokenization supports text-only examples.")
-        return turns, options
-
     def prepare_messages(
-        self, messages: Mapping | Sequence[Mapping], tools: Mapping | Sequence[Mapping] | None = None
+        self, messages: Sequence[Mapping], tools: Mapping | Sequence[Mapping] | None = None
     ) -> list[dict]:
         """Normalize supported chat rows and attach tool schemas to their owning message."""
-        turns = normalize_chat_conversation(messages, preserve_model_fields=True)
+        # DeepSeek accepts OpenAI tool-call-only messages with omitted content.
+        turns = normalize_chat_conversation(
+            [{"content": "", **message} if message.get("role") == "assistant" else message for message in messages]
+        )
         if tools:
             schemas = [tools] if isinstance(tools, Mapping) else list(tools)
             if not all(isinstance(schema, Mapping) for schema in schemas):

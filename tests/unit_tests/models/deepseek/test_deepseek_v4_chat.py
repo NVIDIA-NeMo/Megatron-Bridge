@@ -320,9 +320,9 @@ def test_deepseek_v4_collator_rejects_legacy_history_thinking_options(legacy_key
 def test_wrapper_native_boundaries_preserve_reasoning_and_quoted_role_tokens():
     tokenizer = DeepSeekV4Tokenizer(_DeepSeekV4CharacterTokenizer(), thinking_mode="thinking")
     row = {
-        "conversations": [
-            {"from": "human", "value": f"Quote {ASSISTANT_TOKEN} here."},
-            {"from": "gpt", "value": "Answer.", "thinking": "Reason."},
+        "conversation": [
+            {"role": "user", "content": f"Quote {ASSISTANT_TOKEN} here."},
+            {"role": "assistant", "content": "Answer.", "thinking": "Reason."},
         ]
     }
     expected_prompt = f"{BOS_TOKEN}{USER_TOKEN}Quote {ASSISTANT_TOKEN} here.{ASSISTANT_TOKEN}{THINKING_START_TOKEN}"
@@ -334,12 +334,12 @@ def test_wrapper_native_boundaries_preserve_reasoning_and_quoted_role_tokens():
         == THINKING_START_TOKEN + expected_answer
     )
     assert tokenized.final_assistant_start == len(expected_prompt)
-    assert "reasoning_content" not in row["conversations"][-1]
+    assert "reasoning_content" not in row["conversation"][-1]
 
     messages = [{"role": "user", "content": f"Quote {ASSISTANT_TOKEN} here."}]
     assert tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True) == expected_prompt
     with pytest.raises(ValueError, match="conflicts"):
-        tokenize_chat_example(dict(row, enable_thinking=False), tokenizer)
+        tokenize_chat_example(dict(row, chat_template_kwargs={"enable_thinking": False}), tokenizer)
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
@@ -385,27 +385,6 @@ def test_wrapper_fast_batch_padding_truncation_and_tensor_results(side):
             assert batch[key][i].item() == max(0, min(limit, row[key] + shift))
 
 
-def test_wrapper_source_normalization_retains_assistant_payloads():
-    from megatron.bridge.data.sft_processing import (
-        ChatSFTPreprocessingConfig,
-        chat_preprocessing_for_tokenizer,
-        normalize_sft_example,
-    )
-
-    config = ChatSFTPreprocessingConfig()
-    hf = _DeepSeekV4CharacterTokenizer()
-    wrapper = DeepSeekV4Tokenizer(hf, thinking_mode="thinking")
-    assert chat_preprocessing_for_tokenizer(config, hf) is config
-    preprocessing = chat_preprocessing_for_tokenizer(config, wrapper)
-    row = {"conversations": [{"from": "human", "value": "Q"}, {"from": "gpt", "thinking": "More.", "value": "A"}]}
-    source = normalize_sft_example(row, preprocessing)
-    assert source["conversation"][-1]["thinking"] == "More."
-    assert "More." in wrapper.apply_chat_template(source["conversation"], tokenize=False)
-    call = {"role": "assistant", "tool_calls": [{"function": {"name": "weather", "arguments": "{}"}}]}
-    source = normalize_sft_example({"messages": [call]}, preprocessing)
-    assert source["conversation"][-1]["tool_calls"][0]["function"]["arguments"] == {}
-
-
 def test_wrapper_respects_explicit_mask_boundaries_and_terminal_turn_after_reminder():
     from megatron.bridge.data.conversation_processing import AssistantMaskBoundaryConfig
     from megatron.bridge.data.datasets.preference_tokenization import tokenize_conversation
@@ -421,6 +400,11 @@ def test_wrapper_respects_explicit_mask_boundaries_and_terminal_turn_after_remin
     )
     result = tokenize_chat_example(messages, wrapper, boundary_config=boundary)
     assert _decode_character_ids(result.input_ids[result.assistant_mask].tolist()) == THINKING_END_TOKEN + "OK"
+    tool_only = AssistantMaskBoundaryConfig(
+        role_start_tokens=boundary.role_start_tokens, role_end_tokens=boundary.role_end_tokens, loss_roles=("tool",)
+    )
+    with pytest.raises(ValueError):
+        tokenize_chat_example(messages, wrapper, boundary_config=tool_only)
     messages.insert(1, {"role": "latest_reminder", "content": "Keep private."})
     ids, mask = tokenize_conversation(wrapper, messages, max_seq_length=512)
     assert _decode_character_ids([token for token, enabled in zip(ids, mask) if enabled]) == "OK" + EOS_TOKEN

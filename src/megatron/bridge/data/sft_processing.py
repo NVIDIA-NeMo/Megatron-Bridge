@@ -61,23 +61,6 @@ class ChatSFTPreprocessingConfig:
 
 
 @dataclass(kw_only=True)
-class _ModelFieldChatPreprocessing(ChatSFTPreprocessingConfig):
-    """Retain model-owned message payloads when materializing inputs for a native chat tokenizer."""
-
-
-def chat_preprocessing_for_tokenizer(preprocessing: SFTPreprocessingConfig, tokenizer: Any) -> SFTPreprocessingConfig:
-    """Select lossless row normalization only for native tokenizers that consume auxiliary message fields."""
-    if isinstance(preprocessing, _ModelFieldChatPreprocessing):
-        return preprocessing
-    if (
-        isinstance(preprocessing, ChatSFTPreprocessingConfig)
-        and getattr(tokenizer, "supports_assistant_boundaries", False) is True
-    ):
-        return _ModelFieldChatPreprocessing(loss_mode=preprocessing.loss_mode)
-    return preprocessing
-
-
-@dataclass(kw_only=True)
 class PromptCompletionSFTPreprocessingConfig:
     """Declarative preprocessing for unformatted prompt-completion examples.
 
@@ -239,9 +222,7 @@ def normalize_sft_example(
                 ],
                 **metadata,
             }
-        conversation = normalize_chat_conversation(
-            row, preserve_model_fields=isinstance(preprocessing, _ModelFieldChatPreprocessing)
-        )
+        conversation = normalize_chat_conversation(row)
         metadata = {
             key: value
             for key, value in row.items()

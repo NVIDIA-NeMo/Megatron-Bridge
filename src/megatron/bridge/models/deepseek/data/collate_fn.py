@@ -25,6 +25,7 @@ from megatron.bridge.data.collators.sft import text_chat_collate_fn
 from megatron.bridge.data.conversation_processing import (
     AssistantMaskBoundaryConfig,
     TokenizedConversation,
+    chat_template_kwargs_from_example,
     get_processor_tokenizer,
     tokenize_chat_example,
 )
@@ -63,6 +64,26 @@ def tokenize_deepseek_v4_example(
     tokenizer = get_processor_tokenizer(processor)
     if not isinstance(tokenizer, DeepSeekV4Tokenizer):
         tokenizer = DeepSeekV4Tokenizer(tokenizer, thinking_mode=_thinking_mode(source))
+    if {"drop_thinking", "preserve_thinking"}.intersection(source):
+        raise ValueError("DeepSeek-V4 rows use truncate_history_thinking instead of legacy options.")
+    options = chat_template_kwargs_from_example(source)
+    tools = options.pop("tools", None) or tool_schemas
+    for key in tokenizer.chat_template_fields:
+        if source.get(key) is not None:
+            if key in options and options[key] != source[key]:
+                raise ValueError(f"Conflicting chat template option {key!r}.")
+            options[key] = source[key]
+    # The model collator also accepts assistant tool calls with omitted content.
+    for key in ("messages", "conversation", "conversations"):
+        if source.get(key) is not None:
+            messages = source[key]
+            if source.get("system") and not any(
+                m.get("role") == "system" or m.get("from") == "system" for m in messages
+            ):
+                messages = [{"role": "system", "content": source["system"]}, *messages]
+            source[key] = tokenizer.prepare_messages(messages, tools)
+            break
+    source["chat_template_kwargs"] = options
     return tokenize_chat_example(
         source,
         tokenizer,

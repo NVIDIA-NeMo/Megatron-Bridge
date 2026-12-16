@@ -45,6 +45,7 @@ _PIPELINE_CONTROLLED_CHAT_TEMPLATE_KWARGS = frozenset(
         "max_length",
         "padding",
         "return_assistant_tokens_mask",
+        "return_assistant_boundaries",
         "return_dict",
         "return_tensors",
         "tokenize",
@@ -574,16 +575,13 @@ def _normalize_assistant_tool_call_arguments(turn: dict[str, Any]) -> None:
 
 def normalize_chat_conversation(
     example_or_conversation: Mapping[str, Any] | Sequence[Mapping[str, Any]],
-    *,
-    preserve_model_fields: bool = False,
 ) -> list[dict[str, Any]]:
     """Normalize supported text-chat schemas to OpenAI-style messages.
 
     Rows may use ``messages``, singular ``conversation``, or legacy plural
     ``conversations`` with ``from``/``value`` keys. Null message content is
     converted to an empty string before chat-template rendering, in either
-    supported schema. Model-owned preprocessing can retain auxiliary turn fields
-    and handle assistant turns whose payload is stored outside of content.
+    supported schema.
     """
     if isinstance(example_or_conversation, Mapping):
         source = example_or_conversation
@@ -607,8 +605,6 @@ def normalize_chat_conversation(
         if not isinstance(raw_turn, Mapping):
             raise ValueError("Chat conversation turns must be dictionaries.")
         turn = dict(raw_turn)
-        if preserve_model_fields and turn.get("role") == "assistant":
-            turn.setdefault("content", "")
         if "role" in turn and "content" in turn:
             if turn["content"] is None:
                 turn["content"] = ""
@@ -618,16 +614,12 @@ def normalize_chat_conversation(
         if "from" in turn and "value" in turn:
             role = str(turn["from"]).lower()
             value = turn["value"]
-            message = (
-                {key: item for key, item in turn.items() if key not in ("from", "value")}
-                if preserve_model_fields
-                else {}
+            normalized.append(
+                {
+                    "role": _LEGACY_CHAT_ROLE_ALIASES.get(role, role),
+                    "content": "" if value is None else value,
+                }
             )
-            message["role"] = _LEGACY_CHAT_ROLE_ALIASES.get(role, role)
-            message["content"] = "" if value is None else value
-            if preserve_model_fields:
-                _normalize_assistant_tool_call_arguments(message)
-            normalized.append(message)
             continue
         raise ValueError("Chat turns must contain role/content or legacy from/value fields.")
 
@@ -826,21 +818,14 @@ def tokenize_chat_example(
         raise ValueError("Chat SFT loss_mode must be assistant, last_turn, or full.")
     if final_assistant_span not in {"content", "turn"}:
         raise ValueError("final_assistant_span must be content or turn.")
-    tokenizer = get_processor_tokenizer(processor)
-    native_boundaries = _get_explicit_attribute(tokenizer, "supports_assistant_boundaries") is True
+    conversation = normalize_chat_conversation(example_or_conversation)
     template_kwargs = chat_template_kwargs_from_example(example_or_conversation)
     if not template_kwargs.get("tools") and tool_schemas is not None:
         # Preserve both the historical single-schema dict form and the common
         # list form. Per-row non-empty tools take precedence over this fallback.
         template_kwargs["tools"] = tool_schemas
 
-    if native_boundaries:
-        conversation, template_kwargs = tokenizer.prepare_chat_template_example(
-            example_or_conversation, template_kwargs
-        )
-    else:
-        conversation = normalize_chat_conversation(example_or_conversation)
-
+    tokenizer = get_processor_tokenizer(processor)
     tokenized_chat = None
     selected_template_owner = None
     selected_tokenize_kwargs = None
@@ -858,9 +843,9 @@ def tokenize_chat_example(
             **template_kwargs,
         }
         template = _get_chat_template(template_owner)
-        if native_boundaries:
+        if _get_explicit_attribute(template_owner, "supports_assistant_boundaries") is True:
+            tokenize_kwargs["return_assistant_tokens_mask"] = loss_mode != "full" and boundary_config is None
             tokenize_kwargs["return_assistant_boundaries"] = return_final_assistant_start or loss_mode == "last_turn"
-            tokenize_kwargs["return_assistant_tokens_mask"] = loss_mode != "full"
         elif template is not None and GENERATION_REGEX.search(template) is not None:
             tokenize_kwargs["return_assistant_tokens_mask"] = True
         if max_length is not None:
@@ -873,44 +858,19 @@ def tokenize_chat_example(
         raise ValueError("Chat preprocessing requires a processor or tokenizer with apply_chat_template.")
 
     input_ids = torch.tensor(_chat_template_input_ids(tokenized_chat), dtype=torch.long)
-    if native_boundaries:
-        # Native renderers know which delimiters they emitted and where the final payload begins.
-        # A second render of an empty assistant message can still contain the original reasoning.
-        last_turn_start = tokenized_chat.get("last_assistant_start")
-        generation_start = tokenized_chat.get("final_assistant_start")
-        # The native prompt already contains the generation delimiter. A contiguous terminal turn
-        # starts at the assistant payload, after any interleaved reminder.
-        if loss_mode == "full":
-            mask = torch.ones_like(input_ids, dtype=torch.bool)
-        elif boundary_config is not None:
-            mask = build_assistant_loss_mask(
-                {
-                    "conversation": conversation,
-                    "chat_template_kwargs": {k: v for k, v in template_kwargs.items() if k != "tools"},
-                    "tools": template_kwargs.get("tools"),
-                },
-                input_ids,
-                processor,
-                boundary_config=boundary_config,
-                warn_on_all_masked=False,
-            )
-        else:
-            mask = torch.tensor(tokenized_chat["assistant_masks"], dtype=torch.bool)
-        mask = apply_chat_loss_mode(
-            mask, input_ids, loss_mode=loss_mode, skipped_tokens=skipped_tokens, last_turn_start=last_turn_start
-        )
-        if loss_mode != "full":
-            _warn_if_all_masked(mask, example_or_conversation, warn_on_all_masked=warn_on_all_masked)
-        return TokenizedConversation(
-            input_ids=input_ids,
-            assistant_mask=mask,
-            conversation=conversation,
-            final_assistant_start=generation_start if return_final_assistant_start else None,
-        )
-
-    generation_assistant_start = None
-    last_turn_start = None
-    if return_final_assistant_start and selected_template_owner is not None and selected_tokenize_kwargs is not None:
+    # Native renderers can return exact offsets alongside the token IDs, including when reasoning
+    # is stored outside content and survives the empty-assistant render used for HF templates.
+    native_bounds = (selected_tokenize_kwargs or {}).get("return_assistant_boundaries") is True
+    generation_assistant_start = (
+        tokenized_chat["final_assistant_start"] if native_bounds and return_final_assistant_start else None
+    )
+    last_turn_start = tokenized_chat["last_assistant_start"] if native_bounds and loss_mode == "last_turn" else None
+    if (
+        not native_bounds
+        and return_final_assistant_start
+        and selected_template_owner is not None
+        and selected_tokenize_kwargs is not None
+    ):
         if final_assistant_span == "turn":
             generation_assistant_start = _infer_final_assistant_start(
                 selected_template_owner,
@@ -926,7 +886,12 @@ def tokenize_chat_example(
                 selected_tokenize_kwargs,
                 input_ids.tolist(),
             )
-    if loss_mode == "last_turn" and selected_template_owner is not None and selected_tokenize_kwargs is not None:
+    if (
+        not native_bounds
+        and loss_mode == "last_turn"
+        and selected_template_owner is not None
+        and selected_tokenize_kwargs is not None
+    ):
         last_turn_start = _infer_final_assistant_start(
             selected_template_owner,
             conversation,
@@ -974,7 +939,7 @@ def tokenize_chat_example(
             if returned_mask is None:
                 raise
             assistant_mask = returned_mask
-    if last_turn_start is not None:
+    if not native_bounds and last_turn_start is not None:
         positions = torch.arange(assistant_mask.numel(), device=assistant_mask.device)
         last_turn_positions = torch.nonzero(
             assistant_mask.to(dtype=torch.bool) & (positions >= last_turn_start),
@@ -992,7 +957,8 @@ def tokenize_chat_example(
             )
             last_turn_start = int(torch.nonzero(span_starts, as_tuple=False).flatten()[-1].item())
     if (
-        generation_assistant_start == input_ids.numel()
+        not native_bounds
+        and generation_assistant_start == input_ids.numel()
         and conversation
         and conversation[-1].get("role") == "assistant"
         and "truncation" not in (selected_tokenize_kwargs or {})

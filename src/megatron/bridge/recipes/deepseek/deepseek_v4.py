@@ -141,6 +141,10 @@ def deepseek_v4_flash_sft_openmath_thinking_packed_config() -> ConfigContainer:
         pad_seq_to_mult=2 * cfg.model.context_parallel_size,
     )
     cfg.tokenizer.tokenizer_prompt_format = "deepseek-v4-thinking"
+    # Explicit pack names identify the tokenizer and format. Override both when changing either.
+    cfg.dataset.offline_packing_specs.tokenizer_model_name = (
+        f"DeepSeek-V4-Flash--{cfg.tokenizer.tokenizer_prompt_format}-v1"
+    )
     return cfg
 
 
