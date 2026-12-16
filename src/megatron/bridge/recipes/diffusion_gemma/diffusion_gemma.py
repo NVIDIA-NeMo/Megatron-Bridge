@@ -60,15 +60,18 @@ def diffusion_gemma_26b_sft_config(
             start_weight_decay=0.0,
             end_weight_decay=0.0,
         ),
+        # Padding the prompt to a multiple of 8 keeps the attention length a multiple of 8, which TE's fused
+        # masked softmax needs; otherwise the unfused attention path falls back to a slower fp32 torch softmax.
         dataset=(
             DiffusionGemmaDatasetConfig(
                 train_path=train_path,
                 validation_path=validation_path,
                 test_path=test_path,
                 hf_processor_path=hf_model_path,
+                pad_to_multiple_of=8,
             )
             if train_path is not None
-            else MockDiffusionGemmaDatasetConfig()
+            else MockDiffusionGemmaDatasetConfig(pad_to_multiple_of=8)
         ),
         logger=LoggerConfig(log_interval=1),
         tokenizer=TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=vocab_size),

@@ -134,12 +134,15 @@ RUN --mount=type=bind,source=docker/common/install_nsys.sh,target=/opt/install_n
 ##############################################################################
 
 # Copy Wheels
+# Pin sentencepiece with vLLM: 0.2.3's sentencepiece_model_pb2 requires protobuf >=7.36.1,
+# but the base image's grpcio-tools 1.81.1 holds protobuf <7. Remove once the system
+# protobuf is >=7.36.1.
 RUN --mount=type=bind,from=vllm_wheel,source=/src/vllm/,target=/tmp/vllm/ \
     --mount=type=bind,source=docker/patches/vllm.patch,target=/opt/vllm.patch \
     if ! compgen -G "/tmp/vllm/vllm*.whl" >/dev/null; then \
     echo "No vLLM wheel produced; skipping vLLM install."; \
     else \
-    pip install /tmp/vllm/vllm*.whl && \
+    pip install /tmp/vllm/vllm*.whl "sentencepiece==0.2.2" && \
     pushd /usr/local/lib/python3.12/dist-packages/vllm && \
     patch -p1 < /opt/vllm.patch && \
     popd; \

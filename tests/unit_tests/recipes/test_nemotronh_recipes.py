@@ -300,6 +300,20 @@ def test_nemotron_3_nano_gb200_defers_vocab_size_to_training_tokenizer():
             id="nano-vrnvl72",
         ),
         pytest.param(
+            "megatron.bridge.perf_recipes.nemotronh.b200.nemotronh",
+            "nemotron_3_super_pretrain_64gpu_b200_fp8mx_config",
+            False,
+            32,
+            id="super-b200",
+        ),
+        pytest.param(
+            "megatron.bridge.perf_recipes.nemotronh.b300.nemotronh",
+            "nemotron_3_super_pretrain_64gpu_b300_fp8mx_config",
+            False,
+            32,
+            id="super-b300",
+        ),
+        pytest.param(
             "megatron.bridge.perf_recipes.nemotronh.gb200.nemotronh",
             "nemotron_3_super_pretrain_64gpu_gb200_fp8mx_config",
             False,
@@ -510,17 +524,10 @@ def test_nemotron_3_super_64gpu_b200_uses_topology_compatible_nccl_ep(recipe_nam
     assert "NVLINK_DOMAIN_SIZE" not in cfg.env_vars
 
 
-@pytest.mark.parametrize(
-    "recipe_name",
-    [
-        "nemotron_3_super_pretrain_64gpu_b200_bf16_config",
-        "nemotron_3_super_pretrain_64gpu_b200_fp8mx_config",
-    ],
-)
-def test_nemotron_3_super_64gpu_b200_uses_selective_recompute_with_scoped_graphs(recipe_name):
-    """TP2/EP8 uses activation, layernorm, and attention recompute with scoped TE graphs."""
+def test_nemotron_3_super_64gpu_b200_bf16_uses_selective_recompute_with_scoped_graphs():
+    """B200 BF16 TP2/EP8 uses activation, layernorm, and attention recompute with scoped TE graphs."""
     module = importlib.import_module("megatron.bridge.perf_recipes.nemotronh.b200.nemotronh")
-    cfg = getattr(module, recipe_name)()
+    cfg = module.nemotron_3_super_pretrain_64gpu_b200_bf16_config()
 
     assert cfg.model.recompute_granularity == "selective"
     assert cfg.model.recompute_modules == ["moe_act", "layernorm", "core_attn"]
@@ -535,15 +542,31 @@ def test_nemotron_3_super_64gpu_b200_uses_selective_recompute_with_scoped_graphs
     assert cfg.train.micro_batch_size == 1
 
 
-def test_nemotron_3_super_64gpu_b200_nvfp4_keeps_cuda_graphs_with_light_recompute():
-    """B200 NVFP4 retains all four measured TE graph scopes with light recompute."""
+@pytest.mark.parametrize(
+    ("recipe_name", "expected_recompute_granularity", "expected_recompute_modules"),
+    [
+        ("nemotron_3_super_pretrain_64gpu_b200_fp8mx_config", None, None),
+        ("nemotron_3_super_pretrain_64gpu_b200_nvfp4_config", "selective", ["moe_act", "layernorm"]),
+    ],
+)
+def test_nemotron_3_super_64gpu_b200_low_precision_uses_full_iteration_graphs(
+    recipe_name, expected_recompute_granularity, expected_recompute_modules
+):
+    """B200 MXFP8 and NVFP4 TP2/EP8 use full-iteration CUDA graphs (NVFP4 keeps selective recompute)."""
     module = importlib.import_module("megatron.bridge.perf_recipes.nemotronh.b200.nemotronh")
-    cfg = module.nemotron_3_super_pretrain_64gpu_b200_nvfp4_config()
+    cfg = getattr(module, recipe_name)()
 
-    assert cfg.model.recompute_granularity == "selective"
-    assert cfg.model.recompute_modules == ["moe_act", "layernorm"]
-    assert cfg.model.cuda_graph_impl == "transformer_engine"
-    assert cfg.model.cuda_graph_scope == ["mamba", "attn", "moe_router", "moe_preprocess"]
+    assert cfg.model.recompute_granularity == expected_recompute_granularity
+    assert cfg.model.recompute_modules == expected_recompute_modules
+    assert cfg.model.cuda_graph_impl == "full_iteration"
+    assert cfg.model.cuda_graph_scope == []
+    assert cfg.model.tensor_model_parallel_size == 2
+    assert cfg.model.sequence_parallel is True
+    assert cfg.model.pipeline_model_parallel_size == 1
+    assert cfg.model.context_parallel_size == 1
+    assert cfg.model.expert_tensor_parallel_size == 1
+    assert cfg.train.global_batch_size == 512
+    assert cfg.train.micro_batch_size == 1
 
 
 def test_nemotron_3_5_lightning_h100_convergence_recipe_uses_perf_execution_policy():

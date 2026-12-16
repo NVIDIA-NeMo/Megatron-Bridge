@@ -19,8 +19,13 @@ from __future__ import annotations
 import importlib.util
 import sys
 import types
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+
+if TYPE_CHECKING:
+    import pytest
 
 
 _REAL_CURRENT_DEVICE = torch.cuda.current_device
@@ -141,6 +146,47 @@ def cpu_current_device() -> int | str:
     if caller.partition(".")[0] in _DEVICE_AWARE_PACKAGES:
         return _REAL_CURRENT_DEVICE()
     return "cpu"
+
+
+class _ModuleProxy:
+    """Override selected module attributes without changing the shared module."""
+
+    def __init__(self, module: types.ModuleType, **overrides: Any) -> None:
+        self._module = module
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(self._module, name)
+
+
+def patch_cpu_rotary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Adapt rotary CUDA device queries alongside :func:`cpu_current_device` in CPU tests.
+
+    Newer Core builds a CUDA device from the patched current-device result and probes stream
+    capture while caching embeddings. Override only the rotary module's device/capture bindings: retain
+    Core's eager cache and embedding math, without claiming CUDA graph coverage or changing
+    torch's process-wide device constructor. The caller's monkeypatch restores the binding.
+    """
+    from megatron.core.models.common.embeddings import rotary_pos_embedding
+
+    def device(*args: Any, **kwargs: Any) -> torch.device:
+        if args == ("cuda", "cpu") and not kwargs:
+            return torch.device("cpu")
+        return torch.device(*args, **kwargs)
+
+    cuda = _ModuleProxy(torch.cuda, is_current_stream_capturing=lambda: False)
+    monkeypatch.setattr(rotary_pos_embedding, "torch", _ModuleProxy(torch, device=device, cuda=cuda))
+    register_constant = getattr(rotary_pos_embedding, "register_capture_constant", None)
+    if register_constant is not None:
+
+        def register_capture_constant(tensor: torch.Tensor) -> None:
+            # CPU constants have no CUDA graph owner; preserve registration for CUDA tensors.
+            if tensor.is_cuda:
+                register_constant(tensor)
+
+        monkeypatch.setattr(rotary_pos_embedding, "register_capture_constant", register_capture_constant)
 
 
 def mtp_row_loss_oracle(

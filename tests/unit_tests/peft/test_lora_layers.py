@@ -414,6 +414,46 @@ class TestLoRALinearWithPlainLinear:
         assert torch.allclose(wrapped_output, base_output, atol=1e-6)
 
 
+@pytest.mark.unit
+class TestTEFusedLoRALinearHooks:
+    """Test fused LoRA hook forwarding on CPU."""
+
+    def test_fused_lora_forward_hooks(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Forward current child hooks and let PyTorch run wrapper hooks once."""
+        adapter = MockLoRAAdapter()
+        fused_lora = TEFusedLoRALinear(nn.Linear(10, 10), adapter)
+        monkeypatch.setattr(fused_lora, "_make_main_branch", lambda **_: nn.Identity())
+        monkeypatch.setattr(fused_lora, "_make_lora_branch", lambda **_: nn.Identity())
+        wrapper_calls = []
+        fused_lora.register_forward_pre_hook(lambda _module, _inputs: wrapper_calls.append("pre"))
+        fused_lora.register_forward_hook(lambda _module, _inputs, _output: wrapper_calls.append("post"))
+        main_branch, lora_branch = fused_lora._make_fused_branches()
+        monkeypatch.setattr(fused_lora, "forward", lambda x: lora_branch(main_branch(x)))
+        x = torch.ones(1, 10)
+        calls: list[nn.Module] = []
+
+        def gather_hook(module: nn.Module, _inputs: tuple[torch.Tensor, ...] | None) -> None:
+            calls.append(module)
+
+        fused_lora(x)
+        assert calls == []
+        assert wrapper_calls == ["pre", "post"]
+
+        handle = adapter.linear_out.register_forward_pre_hook(gather_hook)
+        fused_lora(x)
+        assert calls == [adapter.linear_out]
+
+        handle.remove()
+        fused_lora(x)
+        assert calls == [adapter.linear_out]
+
+        handle = adapter.linear_out.register_forward_pre_hook(gather_hook)
+        fused_lora(x)
+        assert calls == [adapter.linear_out, adapter.linear_out]
+        assert wrapper_calls == ["pre", "post"] * 4
+        handle.remove()
+
+
 class TestTEFusedLoRALinear:
     """Test the TEFusedLoRALinear adapter wrapper with fused operations."""
 

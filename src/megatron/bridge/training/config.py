@@ -154,6 +154,9 @@ class OptimizerConfig(MCoreOptimizerConfig):
     synchronization, and the optimizer representation used by existing checkpoints.
     Shard-aligned buffers are opt-in and require compatible parameter routing.
     This setting has no effect unless ``use_layer_wise_distributed_optimizer`` is enabled.
+    On MCore versions with the string-valued ``layer_wise_param_layout``, this
+    Bridge option also sets that field during normalization (False -> ``compact``,
+    True -> ``padded``), keeping model buffers and optimizer state consistent.
     """
 
     def __post_init__(self) -> None:
@@ -197,6 +200,11 @@ class DistributedInitConfig(MTrainDistributedInitConfig):
 
     gtp_remat_nccl_ub: bool = False
     """Register the dense GTP remat group with an NCCL symmetric-memory user buffer."""
+
+    gtp_remat_nccl_ub_collectives: list[str] | None = None
+    """GTP collectives that use the gtp_remat_nccl_ub pool: a non-empty subset of {"ag", "rs"}.
+    None keeps Megatron-Core's default. Requires a Megatron-Core whose register_gtp_symm_pool
+    accepts ``collectives``."""
 
     enable_megatron_core_experimental: bool = False
     """Enable experimental features for Megatron Core."""
@@ -1984,6 +1992,8 @@ class ConfigContainer(Container):
         if self.peft is not None:
             assert self.checkpoint.pretrained_checkpoint is not None, "PEFT requires a pretrained checkpoint path"
 
+        self._validate_packed_expert_config()
+
         if self.dataset is not None:
             # Only validate sequence length for canonical dataset configs.
             # DatasetProvider instances may not have sequence_length attributes
@@ -2019,6 +2029,36 @@ class ConfigContainer(Container):
                     stacklevel=2,
                 )
                 setattr(self.validation, f.name, train_val)
+
+    def _validate_packed_expert_config(self) -> None:
+        """Check a model with packed NVFP4 experts (``expert_weight_format`` on the model config) against this run.
+
+        The contract lives next to the packed experts,
+        :func:`~megatron.bridge.models.common.nvfp4_grouped_linear.validate_packed_expert_config`; this hook hands
+        it the facts of the run. DoRA is refused here, before the base model is built and loaded: its magnitude is
+        initialized from the base weight, which packed experts do not hold.
+        """
+        transformer = getattr(self.model, "transformer", self.model)
+        expert_weight_format = getattr(transformer, "expert_weight_format", None)
+        if expert_weight_format is None:
+            return
+        from megatron.bridge.models.common.nvfp4_grouped_linear import validate_packed_expert_config
+        from megatron.bridge.peft.dora import DoRA
+
+        if expert_weight_format == "nvfp4" and isinstance(self.peft, DoRA):
+            raise ValueError(
+                "expert_weight_format='nvfp4' does not support DoRA: its magnitude is initialized from the base "
+                "weight, which packed experts do not hold. Use LoRA."
+            )
+        validate_packed_expert_config(
+            transformer,
+            has_peft=self.peft is not None,
+            use_megatron_fsdp=self.ddp.use_megatron_fsdp,
+            use_torch_fsdp2=self.dist.use_torch_fsdp2,
+            pretrained_checkpoint=self.checkpoint.pretrained_checkpoint,
+            world_size=get_world_size_safe(),
+            warn=warn_rank_0,
+        )
 
     def _validate_cp_comm_type(self) -> None:
         """Validate cp_comm_type and hierarchical_context_parallel_sizes consistency."""

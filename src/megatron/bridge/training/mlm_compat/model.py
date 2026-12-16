@@ -31,10 +31,9 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_spec,
     get_gpt_mtp_block_spec,
 )
-from megatron.core.models.gpt.heterogeneous.heterogeneous_layer_specs import (
-    get_gpt_heterogeneous_layer_spec,
-)
+from megatron.core.models.gpt.heterogeneous.heterogeneous_layer_specs import get_gpt_heterogeneous_layer_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_hybrid_layer_allocation import Symbols, parse_hybrid_pattern
 from megatron.core.transformer import MegatronModule, ModuleSpec, TransformerConfig
 from megatron.core.transformer.module import Float16Module
@@ -97,19 +96,26 @@ def _gpt_provider(
     pre_process: bool = True,
     post_process: bool = True,
     vp_stage: Optional[int] = None,
+    pg_collection: ProcessGroupCollection | None = None,
 ) -> GPTModel:
     """Provide the GPTModel exactly as done by MLM using an argparse args object.
 
-    May need to set `args` and `config` with functools.partial.
+    May need to set `args` and `config` with functools.partial. Omitted process groups
+    are resolved from the legacy MPU grid at this compatibility boundary.
     """
     use_te = args.transformer_impl == "transformer_engine"
 
     if config is None:
         config = _transformer_config_from_args(args)
 
+    pp_rank = None
+    if pg_collection is not None:
+        # An explicit offline collection has no PP group and represents a single stage.
+        pp_rank = pg_collection.pp.rank() if pg_collection.pp is not None else 0
+
     if getattr(args, "experimental_attention_variant", None) is not None:
         transformer_layer_spec = get_transformer_block_with_experimental_attention_variant_spec(
-            config=config, vp_stage=vp_stage
+            config=config, vp_stage=vp_stage, pp_rank=pp_rank
         )
     elif args.num_experts:
         # Define the decoder block spec
@@ -119,9 +125,10 @@ def _gpt_provider(
             normalization=args.normalization,
             qk_l2_norm=args.qk_l2_norm,
             vp_stage=vp_stage,
+            pp_rank=pp_rank,
         )
     elif args.heterogeneous_layers_config_path is not None:
-        transformer_layer_spec = get_gpt_heterogeneous_layer_spec(config, use_te)
+        transformer_layer_spec = get_gpt_heterogeneous_layer_spec(config, use_te, vp_stage=vp_stage, pp_rank=pp_rank)
     else:
         # Define the decoder layer spec
         transformer_layer_spec = _get_transformer_layer_spec(args, use_te, config.use_kitchen)
@@ -135,8 +142,11 @@ def _gpt_provider(
         else:
             transformer_layer_spec_for_mtp = transformer_layer_spec
         mtp_block_spec = get_gpt_mtp_block_spec(
-            config, transformer_layer_spec_for_mtp, use_transformer_engine=use_te, vp_stage=vp_stage
+            config, transformer_layer_spec_for_mtp, use_transformer_engine=use_te, vp_stage=vp_stage, pp_rank=pp_rank
         )
+
+    if pg_collection is None:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     return GPTModel(
         config=config,
@@ -155,6 +165,7 @@ def _gpt_provider(
         rope_scaling=args.use_rope_scaling,
         mtp_block_spec=mtp_block_spec,
         vp_stage=vp_stage,
+        pg_collection=pg_collection,
     )
 
 
@@ -164,6 +175,7 @@ def _hybrid_provider(
     pre_process: bool = True,
     post_process: bool = True,
     vp_stage: Optional[int] = None,
+    pg_collection: ProcessGroupCollection | None = None,
 ) -> HybridModel:
     """Provide the HybridModel exactly as done by MLM using an argparse args object.
 
@@ -220,6 +232,10 @@ def _hybrid_provider(
             + "The supported position embedding types are rope and none."
         )
 
+    # Keep legacy MPU resolution at the compatibility provider, outside the model.
+    if pg_collection is None:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+
     model = HybridModel(
         config=config,
         hybrid_stack_spec=hybrid_stack_spec,
@@ -236,6 +252,7 @@ def _hybrid_provider(
         rotary_percent=args.rotary_percent,
         rotary_base=args.rotary_base,
         vp_stage=vp_stage,
+        pg_collection=pg_collection,
     )
 
     return model
@@ -247,9 +264,17 @@ def _mamba_provider(
     pre_process: bool = True,
     post_process: bool = True,
     vp_stage: Optional[int] = None,
+    pg_collection: ProcessGroupCollection | None = None,
 ) -> HybridModel:
     """Backward-compatible wrapper for ``_hybrid_provider``."""
-    return _hybrid_provider(args, config=config, pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
+    return _hybrid_provider(
+        args,
+        config=config,
+        pre_process=pre_process,
+        post_process=post_process,
+        vp_stage=vp_stage,
+        pg_collection=pg_collection,
+    )
 
 
 def _get_model(

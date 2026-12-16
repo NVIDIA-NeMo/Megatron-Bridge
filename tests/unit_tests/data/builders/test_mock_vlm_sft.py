@@ -103,6 +103,7 @@ def test_builder_loads_processor_at_runtime_and_builds_requested_splits(monkeypa
         assert kwargs["pad_to_max_length"] is True
         assert kwargs["pad_to_multiple_of"] == 64
         assert kwargs["in_batch_packing_pad_to_multiple_of"] == 8
+        assert kwargs["return_padding_mask"] is False
 
 
 def test_builder_collates_super_vl_processor_with_nemotron_omni_collator(monkeypatch: pytest.MonkeyPatch):
@@ -127,6 +128,37 @@ def test_builder_collates_super_vl_processor_with_nemotron_omni_collator(monkeyp
         resolve_model_collate.cache_clear()
 
     assert calls == [(examples, processor)]
+
+
+def test_padding_mask_request_round_trips_and_reaches_the_dataset(monkeypatch: pytest.MonkeyPatch):
+    serialized = ConfigContainer._convert_value_to_dict(_config(pad_to_max_length=True, return_padding_mask=True))
+    restored = instantiate(serialized)
+    captured_kwargs = []
+
+    class CapturingDirectSFTDataset:
+        def __init__(self, **kwargs):
+            captured_kwargs.append(kwargs)
+
+    monkeypatch.setattr(builder_module.AutoProcessor, "from_pretrained", MagicMock(return_value=object()))
+    monkeypatch.setattr(builder_module, "is_safe_repo", lambda **_: False)
+    monkeypatch.setattr(builder_module, "DirectSFTDataset", CapturingDirectSFTDataset)
+
+    MockVLMSFTDatasetBuilder(restored).build(DatasetBuildContext(train_samples=1, valid_samples=0, test_samples=0))
+
+    assert isinstance(restored, MockVLMSFTDatasetConfig)
+    assert [kwargs["return_padding_mask"] for kwargs in captured_kwargs] == [True]
+
+
+@pytest.mark.parametrize("defer_in_batch_packing_to_step", [False, True])
+def test_padding_mask_request_rejects_in_batch_packing(defer_in_batch_packing_to_step):
+    config = _config(
+        return_padding_mask=True,
+        enable_in_batch_packing=True,
+        defer_in_batch_packing_to_step=defer_in_batch_packing_to_step,
+    )
+
+    with pytest.raises(ValueError, match="return_padding_mask applies to padded batches only"):
+        config.validate()
 
 
 @pytest.mark.parametrize(

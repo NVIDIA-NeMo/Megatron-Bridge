@@ -41,7 +41,12 @@ _MOCK_RESPONSE_VOCABULARY = (
 
 @dataclass(kw_only=True)
 class MockVLMSFTDatasetConfig(DataloaderConfig):
-    """Serializable settings for synthetic conversation-style VLM data."""
+    """Serializable settings for synthetic conversation-style VLM data.
+
+    ``return_padding_mask`` adds a boolean ``padding_mask`` (True marks padding)
+    to padded batches, so forward steps that consume it can keep padding tokens
+    out of MoE routing and router statistics.
+    """
 
     seq_length: int
     hf_processor_path: str
@@ -57,6 +62,7 @@ class MockVLMSFTDatasetConfig(DataloaderConfig):
     pad_to_max_length: bool = False
     pad_to_multiple_of: int = 128
     in_batch_packing_pad_to_multiple_of: int = 1
+    return_padding_mask: bool = False
 
     def validate(self) -> None:
         """Validate synthetic data settings."""
@@ -76,6 +82,11 @@ class MockVLMSFTDatasetConfig(DataloaderConfig):
             raise ValueError("pad_to_multiple_of must be greater than 0.")
         if self.in_batch_packing_pad_to_multiple_of <= 0:
             raise ValueError("in_batch_packing_pad_to_multiple_of must be greater than 0.")
+        if self.return_padding_mask and self.enable_in_batch_packing:
+            raise ValueError(
+                "return_padding_mask applies to padded batches only; in-batch packing marks padding "
+                "through its sequence boundaries instead."
+            )
 
     def finalize(self) -> None:
         """Finalize dataloader settings and validate this config."""
@@ -136,6 +147,7 @@ def build_mock_vlm_sft_split(
         enable_in_batch_packing=config.enable_in_batch_packing,
         defer_in_batch_packing_to_step=config.defer_in_batch_packing_to_step,
         in_batch_packing_pad_to_multiple_of=config.in_batch_packing_pad_to_multiple_of,
+        return_padding_mask=config.return_padding_mask,
     )
 
 

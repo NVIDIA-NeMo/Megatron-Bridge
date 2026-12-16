@@ -25,21 +25,34 @@ The Megatron model is a ``HybridModel`` with two hybrid layers per Beam layer ``
 attention at ``decoder.layers.{2i}`` and the dense MLP or MoE at ``decoder.layers.{2i+1}``.
 """
 
+import logging
+import os
 import warnings
-from typing import Any, Collection, Iterable, Mapping
+from typing import Any, Collection, Iterable, List, Mapping, Optional
 
 import torch
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.utils import unwrap_model
 
 from megatron.bridge.models.beam.beam_config import BeamModelConfig
-from megatron.bridge.models.beam.beam_mappings import BeamQKVGateMapping, split_qkv_gate_weights
+from megatron.bridge.models.beam.beam_mappings import (
+    BeamQKVGateMapping,
+    NVFP4GlobalScaleMapping,
+    NVFP4PackedExpertMapping,
+    NVFP4PackedGatedMLPMapping,
+    split_qkv_gate_weights,
+)
 from megatron.bridge.models.beam.beam_provider import BeamModelProvider
+from megatron.bridge.models.common.nvfp4_grouped_linear import has_packed_experts
 from megatron.bridge.models.conversion import quantization_utils
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping
 from megatron.bridge.models.conversion.peft_bridge import _split_hf_lora_weight_name
+
+
+logger = logging.getLogger(__name__)
 
 
 LAYER_TYPES = ("sliding_attention", "full_attention")
@@ -51,6 +64,24 @@ AutoMapping.register_module_type("BeamOutputLayer", "column")
 AutoMapping.register_module_type("AttentionOutputGateBias", "column")
 # The fp32 router subclass is replicated like Megatron-Core's TopKRouter.
 AutoMapping.register_module_type("BeamTopKRouter", "replicated")
+# Packed NVFP4 experts (expert_weight_format="nvfp4") shard like the TE grouped linears they replace.
+AutoMapping.register_module_type("NVFP4ColumnParallelGroupedLinear", "column")
+AutoMapping.register_module_type("NVFP4RowParallelGroupedLinear", "row")
+
+
+def keeps_experts_packed(megatron_model: torch.nn.Module | Iterable[torch.nn.Module]) -> bool:
+    """Return whether a Beam model keeps its routed experts packed (``expert_weight_format="nvfp4"``).
+
+    The answer comes from the model config, which is identical on every rank of the model, so all pipeline
+    stages (including dense-only ones) take the same decision. Models built without a Beam config fall back to
+    inspecting their modules.
+    """
+    chunks = [megatron_model] if isinstance(megatron_model, torch.nn.Module) else list(megatron_model)
+    for chunk in chunks:
+        expert_weight_format = getattr(getattr(chunk, "config", None), "expert_weight_format", None)
+        if expert_weight_format is not None:
+            return expert_weight_format == "nvfp4"
+    return has_packed_experts(chunks)
 
 
 def _per_layer_types(hf_config, name: str, allowed: Collection[str]) -> list[str]:
@@ -338,6 +369,9 @@ class BeamBridge(MegatronModelBridge):
             }
         return self._maybe_dequantize_fp8(hf_weights, hf_param, hf_state_dict)
 
+    # ModelOpt NVFP4 scale tensors, mapped as-is onto packed experts (expert_weight_format="nvfp4").
+    NVFP4_SCALE_SUFFIXES = (".weight_scale", ".weight_scale_2")
+
     @classmethod
     def _maybe_dequantize_fp8(
         cls,
@@ -347,6 +381,9 @@ class BeamBridge(MegatronModelBridge):
     ) -> torch.Tensor:
         """``fp8_weight * weight_scale`` in fp32 (one rounding when the mapping casts to the param dtype)."""
         if not quantization_utils.is_fp8_tensor(weight):
+            return weight
+        if param_name.endswith(cls.NVFP4_SCALE_SUFFIXES):
+            # An NVFP4 block scale is itself float8_e4m3fn and is loaded verbatim into the packed experts.
             return weight
         scale_key = f"{param_name}{cls.FP8_WEIGHT_SCALE_SUFFIX}"
         scale = hf_state_dict.get(scale_key)
@@ -363,6 +400,87 @@ class BeamBridge(MegatronModelBridge):
                 "layouts are not supported by the Beam bridge."
             )
         return quantization_utils.maybe_dequantize_fp8(weight, scale, dtype=torch.float32)
+
+    def _validate_packed_expert_source(self, hf_pretrained: Any) -> None:
+        """Check once that the HF source of a packed-expert model is an experts-only ModelOpt NVFP4 export."""
+        source = getattr(hf_pretrained, "model_name_or_path", None)
+        validated = self.__dict__.setdefault("_validated_nvfp4_sources", set())
+        if source is None or str(source) in validated:
+            return
+        if os.path.isdir(str(source)):
+            quantization_utils.validate_nvfp4_export(str(source))
+            logger.info("Validated the NVFP4 expert layout of %s", source)
+        else:
+            logger.warning(
+                "%s is not a local directory; its NVFP4 expert layout is checked tensor by tensor during the import",
+                source,
+            )
+        validated.add(str(source))
+
+    @staticmethod
+    def _source_holds_nvfp4_experts(hf_pretrained: Any) -> bool:
+        """Return whether the HF source carries ModelOpt NVFP4 expert tensors.
+
+        A local directory is judged by its quantization metadata; any other source (a Hub id, an in-memory state)
+        by its tensor names. A source without listable tensors (a configuration-only directory used to export
+        a randomly initialized model) holds no experts.
+        """
+        source = getattr(hf_pretrained, "model_name_or_path", None)
+        if source is not None and os.path.isdir(str(source)):
+            return quantization_utils.is_nvfp4_export(str(source))
+        state_source = getattr(getattr(hf_pretrained, "state", None), "source", None)
+        if state_source is None:
+            return False
+        try:
+            keys = state_source.get_all_keys()
+        except FileNotFoundError:
+            return False
+        return any(quantization_utils.is_nvfp4_expert_tensor_name(key, suffix="weight_scale_2") for key in keys)
+
+    def build_conversion_tasks(
+        self,
+        hf_pretrained: Any,
+        megatron_model: List[HybridModel],
+        weight_dtype: Optional[torch.dtype] = None,
+        *,
+        exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
+        exclude_param_patterns: tuple[str, ...] = (),
+    ) -> List[WeightConversionTask]:
+        """Validate the NVFP4 export before mapping it onto packed experts, then build the tasks.
+
+        Whether the experts are packed is decided from the model config, so every pipeline stage (dense-only ones
+        included) takes the same path before the task build's cross-pipeline collective.
+        """
+        if keeps_experts_packed(unwrap_model(megatron_model)):
+            self._validate_packed_expert_source(hf_pretrained)
+        elif self._source_holds_nvfp4_experts(hf_pretrained):
+            raise ValueError(
+                f"{getattr(hf_pretrained, 'model_name_or_path', 'the checkpoint')} holds NVFP4-packed routed experts "
+                "(ModelOpt weight / weight_scale / weight_scale_2 tensors), but this Beam model keeps its experts in "
+                "floating point. Set expert_weight_format='nvfp4' to load them packed, or start from the bf16 "
+                "checkpoint: the packed experts are not dequantized on load."
+            )
+        return super().build_conversion_tasks(
+            hf_pretrained,
+            megatron_model,
+            weight_dtype,
+            exclude_module_types=exclude_module_types,
+            exclude_param_patterns=exclude_param_patterns,
+        )
+
+    def validate_hf_export(self, megatron_model: List[HybridModel]) -> None:
+        """Refuse full-model exports of packed experts; adapter-only exports take the adapter streamer.
+
+        The decision is taken from the model config (``expert_weight_format``), which every pipeline stage
+        shares, so a dense-only stage refuses together with the expert stages instead of waiting in the base
+        streamer's cross-pipeline gather for a stage that has already raised.
+        """
+        if keeps_experts_packed(megatron_model):
+            raise NotImplementedError(
+                "This Beam model keeps its routed experts packed (expert_weight_format='nvfp4'); a full HF export "
+                "(merged or base weights) is not supported. Save the adapters only (AutoBridge.save_hf_adapter, "
+                "the PEFT checkpoint export) and merge them onto the bf16 or the dequantized base for serving."
+            )
 
     def hf_config_to_model_config_kwargs(self, hf_config) -> dict[str, Any]:
         """Flat kwargs for :class:`BeamModelConfig` (builder-backed path)."""
@@ -524,7 +642,12 @@ def _dense_mlp_layer_mappings(layer: str, hf: str) -> list:
 
 
 def _moe_layer_mappings(layer: str, hf: str) -> list:
-    """Parameters of one MoE hybrid layer."""
+    """Parameters of one MoE hybrid layer, for bf16 experts and for packed NVFP4 experts.
+
+    Both sets are registered: the import only looks up the parameters the built model has (``weight{E}`` for TE
+    grouped linears, ``weight_packed{E}`` / ``weight_block_scale{E}`` / ``weight_global_scale{E}`` for packed
+    experts), and the adapter export resolves its HF base names through the bf16 ``weight{E}`` mappings either way.
+    """
     direct = {
         "pre_mlp_layernorm.weight": "pre_feedforward_layernorm.weight",
         "mlp.router.weight": "mlp.gate.weight",
@@ -538,5 +661,44 @@ def _moe_layer_mappings(layer: str, hf: str) -> list:
             megatron_param=f"{layer}.mlp.experts.linear_fc1.weight*",
             gate=f"{hf}.mlp.experts.*.gate_proj.weight",
             up=f"{hf}.mlp.experts.*.up_proj.weight",
+        ),
+        *_nvfp4_expert_mappings(layer, hf),
+    ]
+
+
+def _nvfp4_expert_mappings(layer: str, hf: str) -> list:
+    """Packed NVFP4 expert parameters of one MoE hybrid layer (ModelOpt ``weight`` / ``weight_scale`` /
+    ``weight_scale_2`` per expert and projection).
+
+    The fused ``linear_fc1`` keeps gate rows before up rows for codes, block scales and per-row scales alike;
+    ``linear_fc2`` maps ``down_proj`` directly. The 0-dim ``weight_scale_2`` is expanded per output row. Every
+    mapping checks the dtype and the shape of its source tensors against the packed parameter before the copy,
+    whatever the source (local export, Hub download or in-memory state).
+    """
+    experts = f"{hf}.mlp.experts.*"
+    fc1 = f"{layer}.mlp.experts.linear_fc1"
+    fc2 = f"{layer}.mlp.experts.linear_fc2"
+    return [
+        NVFP4PackedGatedMLPMapping(
+            megatron_param=f"{fc1}.weight_packed*",
+            gate=f"{experts}.gate_proj.weight",
+            up=f"{experts}.up_proj.weight",
+        ),
+        NVFP4PackedGatedMLPMapping(
+            megatron_param=f"{fc1}.weight_block_scale*",
+            gate=f"{experts}.gate_proj.weight_scale",
+            up=f"{experts}.up_proj.weight_scale",
+        ),
+        NVFP4GlobalScaleMapping(
+            megatron_param=f"{fc1}.weight_global_scale*",
+            hf_param={"gate": f"{experts}.gate_proj.weight_scale_2", "up": f"{experts}.up_proj.weight_scale_2"},
+        ),
+        NVFP4PackedExpertMapping(megatron_param=f"{fc2}.weight_packed*", hf_param=f"{experts}.down_proj.weight"),
+        NVFP4PackedExpertMapping(
+            megatron_param=f"{fc2}.weight_block_scale*", hf_param=f"{experts}.down_proj.weight_scale"
+        ),
+        NVFP4GlobalScaleMapping(
+            megatron_param=f"{fc2}.weight_global_scale*",
+            hf_param={"down": f"{experts}.down_proj.weight_scale_2"},
         ),
     ]

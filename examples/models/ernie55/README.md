@@ -239,6 +239,9 @@ The recipe uses the reference implementation's SFT settings:
   rate 1e-4. The router runs in fp32. Dispatch is all-to-all with grouped GEMMs.
 * **Kernels.** The cuDNN DSA backend and the reference's Triton kernels for SiTU-GLU, the multimax head and the
   context-parallel RoPE (`model.ernie_fused_ops=false` runs the eager code).
+  The H-layer grouped output projection uses Megatron-Core's legacy 2-D parameter and einsum implementation.
+  This preserves per-output-group Muon updates and HF checkpoint names; TE's newer `BatchedLinear` optimization
+  is not used for this projection because its 3-D weight bypasses the split-QKV Muon path.
 * **Recompute.** Full recompute of every layer.
 * **Optimizer.** `dist_muon`: Muon with momentum 0.95, Nesterov, spectral scale, extra scale 0.2 and 5 quintic
   Newton-Schulz steps. Like the reference, Muon orthogonalizes the attention projections per head (and per output
