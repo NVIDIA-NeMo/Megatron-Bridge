@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import pickle
 from typing import Any
 
 import pytest
 import torch
 
+from megatron.bridge.data.conversation_processing import get_processor_tokenizer, tokenize_chat_example
 from megatron.bridge.models.deepseek.data.collate_fn import (
     deepseek_v4_collate_fn,
     tokenize_deepseek_v4_example,
@@ -22,6 +24,7 @@ from megatron.bridge.models.deepseek.data.encoding_v4 import (
     USER_TOKEN,
     encode_deepseek_v4_messages,
 )
+from megatron.bridge.models.deepseek.data.tokenizer import DeepSeekV4Tokenizer
 
 
 pytestmark = pytest.mark.unit
@@ -312,3 +315,112 @@ def test_deepseek_v4_collator_rejects_legacy_history_thinking_options(legacy_key
 
     with pytest.raises(ValueError, match="use truncate_history_thinking"):
         deepseek_v4_collate_fn([example], _DeepSeekV4CharacterTokenizer())
+
+
+def test_wrapper_native_boundaries_preserve_reasoning_and_quoted_role_tokens():
+    tokenizer = DeepSeekV4Tokenizer(_DeepSeekV4CharacterTokenizer(), thinking_mode="thinking")
+    row = {
+        "conversations": [
+            {"from": "human", "value": f"Quote {ASSISTANT_TOKEN} here."},
+            {"from": "gpt", "value": "Answer.", "thinking": "Reason."},
+        ]
+    }
+    expected_prompt = f"{BOS_TOKEN}{USER_TOKEN}Quote {ASSISTANT_TOKEN} here.{ASSISTANT_TOKEN}{THINKING_START_TOKEN}"
+    expected_answer = f"Reason.{THINKING_END_TOKEN}Answer.{EOS_TOKEN}"
+    tokenized = tokenize_chat_example(row, tokenizer, return_final_assistant_start=True)
+    assert _decode_character_ids(tokenized.input_ids.tolist()) == expected_prompt + expected_answer
+    assert (
+        _decode_character_ids(tokenized.input_ids[tokenized.assistant_mask].tolist())
+        == THINKING_START_TOKEN + expected_answer
+    )
+    assert tokenized.final_assistant_start == len(expected_prompt)
+    assert "reasoning_content" not in row["conversations"][-1]
+
+    messages = [{"role": "user", "content": f"Quote {ASSISTANT_TOKEN} here."}]
+    assert tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True) == expected_prompt
+    with pytest.raises(ValueError, match="conflicts"):
+        tokenize_chat_example(dict(row, enable_thinking=False), tokenizer)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_wrapper_fast_batch_padding_truncation_and_tensor_results(side):
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {piece: i for i, piece in enumerate(["<pad>", "<unk>", *sorted(set("Shortlonger."))])}
+    backend = Tokenizer(BPE(vocab=vocab, merges=[], unk_token="<unk>"))
+    backend.add_special_tokens([BOS_TOKEN, EOS_TOKEN, ASSISTANT_TOKEN, USER_TOKEN, THINKING_END_TOKEN])
+    hf = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>")
+    wrapper = DeepSeekV4Tokenizer(hf, thinking_mode="chat")
+    wrapper.padding_side = wrapper.truncation_side = side
+    restored = pickle.loads(pickle.dumps(wrapper))
+    assert get_processor_tokenizer(restored) is restored
+    assert restored.padding_side == restored.truncation_side == side
+
+    examples = [
+        [{"role": "user", "content": "Short"}, {"role": "assistant", "content": reply}] for reply in ("S", "longer.")
+    ]
+    aligned = dict(return_assistant_tokens_mask=True, return_assistant_boundaries=True)
+    full = [wrapper.apply_chat_template(messages, **aligned) for messages in examples]
+    limit = len(full[1]["input_ids"]) - 1
+    batch = restored.apply_chat_template(
+        examples, padding=True, truncation=True, max_length=limit, return_tensors="pt", **aligned
+    )
+    assert batch["input_ids"].shape == batch["assistant_masks"].shape == (2, limit)
+    for i, row in enumerate(full):
+        visible = batch["attention_mask"][i].bool()
+        ids = wrapper.apply_chat_template(examples[i], return_dict=False)
+        assert (
+            ids
+            == row["input_ids"]
+            == hf.encode(wrapper.apply_chat_template(examples[i], tokenize=False), add_special_tokens=False)
+        )
+        keep = slice(-limit, None) if side == "left" else slice(0, limit)
+        assert batch["input_ids"][i, visible].tolist() == ids[keep]
+        assert batch["assistant_masks"][i, visible].tolist() == row["assistant_masks"][keep]
+        assert not batch["assistant_masks"][i, ~visible].any()
+        shift = limit - len(ids) if side == "left" else 0
+        for key in ("final_assistant_start", "last_assistant_start"):
+            assert batch[key][i].item() == max(0, min(limit, row[key] + shift))
+
+
+def test_wrapper_source_normalization_retains_assistant_payloads():
+    from megatron.bridge.data.sft_processing import (
+        ChatSFTPreprocessingConfig,
+        chat_preprocessing_for_tokenizer,
+        normalize_sft_example,
+    )
+
+    config = ChatSFTPreprocessingConfig()
+    hf = _DeepSeekV4CharacterTokenizer()
+    wrapper = DeepSeekV4Tokenizer(hf, thinking_mode="thinking")
+    assert chat_preprocessing_for_tokenizer(config, hf) is config
+    preprocessing = chat_preprocessing_for_tokenizer(config, wrapper)
+    row = {"conversations": [{"from": "human", "value": "Q"}, {"from": "gpt", "thinking": "More.", "value": "A"}]}
+    source = normalize_sft_example(row, preprocessing)
+    assert source["conversation"][-1]["thinking"] == "More."
+    assert "More." in wrapper.apply_chat_template(source["conversation"], tokenize=False)
+    call = {"role": "assistant", "tool_calls": [{"function": {"name": "weather", "arguments": "{}"}}]}
+    source = normalize_sft_example({"messages": [call]}, preprocessing)
+    assert source["conversation"][-1]["tool_calls"][0]["function"]["arguments"] == {}
+
+
+def test_wrapper_respects_explicit_mask_boundaries_and_terminal_turn_after_reminder():
+    from megatron.bridge.data.conversation_processing import AssistantMaskBoundaryConfig
+    from megatron.bridge.data.datasets.preference_tokenization import tokenize_conversation
+
+    hf = _DeepSeekV4CharacterTokenizer()
+    hf.eos_token_id = None
+    wrapper = DeepSeekV4Tokenizer(hf, thinking_mode="chat")
+    messages = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "OK"}]
+    boundary = AssistantMaskBoundaryConfig(
+        role_start_tokens={"assistant": hf.encode(ASSISTANT_TOKEN)},
+        role_end_tokens={"assistant": hf.encode(EOS_TOKEN)},
+        include_end_tokens_for_roles=(),
+    )
+    result = tokenize_chat_example(messages, wrapper, boundary_config=boundary)
+    assert _decode_character_ids(result.input_ids[result.assistant_mask].tolist()) == THINKING_END_TOKEN + "OK"
+    messages.insert(1, {"role": "latest_reminder", "content": "Keep private."})
+    ids, mask = tokenize_conversation(wrapper, messages, max_seq_length=512)
+    assert _decode_character_ids([token for token, enabled in zip(ids, mask) if enabled]) == "OK" + EOS_TOKEN

@@ -170,7 +170,7 @@ def _render_message(
     thinking_mode: Literal["chat", "thinking"],
     truncate_history_thinking: bool,
     reasoning_effort: Literal["high", "max"] | None,
-) -> str:
+) -> tuple[str, int]:
     if not 0 <= index < len(messages):
         raise IndexError(f"DeepSeek-V4 message index {index} is out of range.")
 
@@ -263,23 +263,27 @@ def _render_message(
         raise ValueError(f"Unsupported DeepSeek-V4 chat role: {role!r}.")
 
     if index + 1 < len(messages) and messages[index + 1].get("role") not in {"assistant", "latest_reminder"}:
-        return prompt
+        return prompt, 0
 
+    supervised_prefix = ""
     task = message.get("task")
     if task is not None:
         if task not in _TASK_TOKENS:
             raise ValueError(f"Unsupported DeepSeek-V4 quick-instruction task: {task!r}.")
         if task == "action":
             prompt += ASSISTANT_TOKEN
-            prompt += THINKING_START_TOKEN if thinking_mode == "thinking" else THINKING_END_TOKEN
-        prompt += _TASK_TOKENS[task]
+            supervised_prefix = (
+                THINKING_START_TOKEN if thinking_mode == "thinking" else THINKING_END_TOKEN
+            ) + _TASK_TOKENS[task]
+        else:
+            prompt += _TASK_TOKENS[task]
     elif role in {"user", "developer"}:
         prompt += ASSISTANT_TOKEN
         if thinking_mode == "thinking" and (not truncate_history_thinking or index >= _last_user_index(messages)):
-            prompt += THINKING_START_TOKEN
+            supervised_prefix = THINKING_START_TOKEN
         else:
-            prompt += THINKING_END_TOKEN
-    return prompt
+            supervised_prefix = THINKING_END_TOKEN
+    return prompt + supervised_prefix, len(supervised_prefix)
 
 
 def _merge_tool_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -381,6 +385,32 @@ def encode_deepseek_v4_messages(
     Returns:
         Fully rendered DeepSeek-V4 conversation text ready for tokenization.
     """
+    return encode_deepseek_v4_messages_with_spans(
+        messages,
+        thinking_mode=thinking_mode,
+        truncate_history_thinking=truncate_history_thinking,
+        reasoning_effort=reasoning_effort,
+        add_bos=add_bos,
+    )[0]
+
+
+def encode_deepseek_v4_messages_with_spans(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    thinking_mode: Literal["chat", "thinking"],
+    truncate_history_thinking: bool = True,
+    reasoning_effort: Literal["high", "max"] | None = None,
+    add_bos: bool = True,
+) -> tuple[str, list[tuple[int, int]], int, int | None]:
+    """Render text, assistant character spans, and terminal response boundary.
+
+    Boundaries come from the same full-context render as the text. Literal
+    control markers in message content cannot create or end assistant spans.
+    The terminal response boundary excludes the model's generation prefix;
+    assistant loss spans include its thinking delimiters and terminating EOS.
+    The final value identifies the last logical assistant loss span, including
+    a generation delimiter separated from the answer by a latest reminder.
+    """
     if thinking_mode not in {"chat", "thinking"}:
         raise ValueError("DeepSeek-V4 thinking_mode must be 'chat' or 'thinking'.")
     if reasoning_effort not in {None, "high", "max"}:
@@ -392,12 +422,32 @@ def encode_deepseek_v4_messages(
         normalized = _drop_historical_thinking(normalized)
 
     prompt = BOS_TOKEN if add_bos else ""
+    spans = []
+    final_assistant_start = None
+    last_assistant_start = None
+    pending_prefix = None
     for index in range(len(normalized)):
-        prompt += _render_message(
+        message = normalized[index]
+        role = message.get("role")
+        if role not in {"assistant", "latest_reminder"}:
+            pending_prefix = None
+        start = len(prompt)
+        piece, prefix_length = _render_message(
             index,
             normalized,
             thinking_mode=thinking_mode,
             truncate_history_thinking=effective_truncate_history,
             reasoning_effort=reasoning_effort,
         )
-    return prompt
+        prompt += piece
+        if role == "assistant":
+            if index == len(normalized) - 1:
+                final_assistant_start = start
+            last_assistant_start = start if pending_prefix is None else pending_prefix[0]
+            if pending_prefix is not None:
+                spans.append(pending_prefix)
+            spans.append((start, len(prompt)))
+            pending_prefix = None
+        elif prefix_length:
+            pending_prefix = (len(prompt) - prefix_length, len(prompt))
+    return prompt, spans, len(prompt) if final_assistant_start is None else final_assistant_start, last_assistant_start

@@ -17,7 +17,7 @@
 import importlib
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Literal
 
@@ -33,6 +33,7 @@ from megatron.bridge.data.sft_processing import (
     ChatSFTPreprocessingConfig,
     PromptCompletionSFTPreprocessingConfig,
     SFTPreprocessingConfig,
+    chat_preprocessing_for_tokenizer,
     is_text_only_prompt_completion_example,
     normalize_sft_example,
     normalize_sft_examples,
@@ -389,6 +390,9 @@ def build_direct_hf_sft_split(
     from megatron.bridge.data.collators.registry import always_use_model_collate, resolve_model_collate
 
     if examples is None:
+        preprocessing = chat_preprocessing_for_tokenizer(config.preprocessing, processor)
+        if preprocessing is not config.preprocessing:
+            config = replace(config, preprocessing=preprocessing)
         examples = _load_split_examples(config, source)
     collate_key = _model_collate_key(processor)
     if collate_impl is None and always_use_model_collate(collate_key):
@@ -484,10 +488,14 @@ class DirectHFSFTDatasetBuilder:
             and getattr(context.tokenizer, "library", None) in {"sentencepiece", "tiktoken"}
         ):
             processor = normalize_direct_hf_sft_processor(context.tokenizer)
-        train_examples = load_direct_hf_sft_train_examples(self.config) if context.train_samples > 0 else None
+        config = self.config
+        preprocessing = chat_preprocessing_for_tokenizer(config.preprocessing, processor)
+        if preprocessing is not config.preprocessing:
+            config = replace(config, preprocessing=preprocessing)
+        train_examples = load_direct_hf_sft_train_examples(config) if context.train_samples > 0 else None
         train_dataset = build_direct_hf_sft_split(
-            self.config,
-            self.config.training_sources[0],
+            config,
+            config.training_sources[0],
             context.train_samples,
             processor,
             collate_impl=self._collate_impl,
@@ -495,24 +503,24 @@ class DirectHFSFTDatasetBuilder:
         )
         valid_dataset = (
             build_direct_hf_sft_split(
-                self.config,
+                config,
                 validation_source,
                 context.valid_samples,
                 processor,
                 collate_impl=self._collate_impl,
             )
-            if self.config.do_validation
+            if config.do_validation
             else None
         )
         test_dataset = (
             build_direct_hf_sft_split(
-                self.config,
+                config,
                 test_source,
                 context.test_samples,
                 processor,
                 collate_impl=self._collate_impl,
             )
-            if self.config.do_test
+            if config.do_test
             else None
         )
         return train_dataset, valid_dataset, test_dataset

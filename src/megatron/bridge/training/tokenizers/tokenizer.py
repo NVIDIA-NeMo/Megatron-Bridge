@@ -156,4 +156,16 @@ def build_tokenizer(config: TokenizerConfig, **kwargs) -> MegatronTokenizer:
         config = copy(config)
         config.sft_tokenizer_prompt_format = prompt_format
 
-    return build_mcore_tokenizer(_resolve_hf_tokenizer_revision(config), **kwargs)
+    tokenizer = build_mcore_tokenizer(_resolve_hf_tokenizer_revision(config), **kwargs)
+    if config.tokenizer_type == "HuggingFaceTokenizer" and prompt_format in (
+        "deepseek-v4-chat",
+        "deepseek-v4-thinking",
+    ):
+        from megatron.bridge.models.deepseek.data.tokenizer import DeepSeekV4Tokenizer
+
+        if config.chat_template is not None:
+            raise ValueError("DeepSeek-V4 native rendering conflicts with a custom chat template.")
+        return DeepSeekV4Tokenizer.from_megatron(
+            tokenizer, thinking_mode="thinking" if prompt_format == "deepseek-v4-thinking" else "chat"
+        )
+    return tokenizer

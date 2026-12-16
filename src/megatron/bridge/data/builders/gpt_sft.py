@@ -21,7 +21,7 @@ import math
 import re
 import time
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
@@ -47,6 +47,7 @@ from megatron.bridge.data.sft_processing import (
     ChatSFTPreprocessingConfig,
     PromptCompletionSFTPreprocessingConfig,
     SFTPreprocessingConfig,
+    chat_preprocessing_for_tokenizer,
     normalize_sft_examples,
     validate_sft_preprocessing_config,
 )
@@ -825,7 +826,15 @@ class GPTSFTDatasetBuilder:
         if tokenizer is None:
             raise ValueError("GPTSFTDatasetBuilder requires an initialized tokenizer.")
         config.validate()
-        dataset_root = resolve_gpt_sft_dataset_root(config)
+        self._source_config = config
+        if config.hf_dataset is not None:
+            preprocessing = resolve_gpt_sft_preprocessing(config)
+            effective = chat_preprocessing_for_tokenizer(preprocessing, tokenizer)
+            if effective is not preprocessing:
+                # Raw materialization only consumes source settings. Runtime dataset kwargs (including
+                # deprecated implicit chat options) still belong to the caller's original config.
+                self._source_config = replace(config, preprocessing=effective, dataset_kwargs=None)
+        dataset_root = resolve_gpt_sft_dataset_root(self._source_config)
         self._source_root = Path(dataset_root) if config.hf_dataset is not None else None
         self._split_blends = _load_gpt_sft_data_blends(config)
 
@@ -865,6 +874,11 @@ class GPTSFTDatasetBuilder:
         )
         self._rewrite_packed_data = config.hf_dataset is not None and config.hf_rewrite
         self._packing_fingerprint = _packing_fingerprint(config, config.dataset_kwargs)
+        template_key = getattr(tokenizer, "chat_template_cache_key", None)
+        if isinstance(template_key, str):
+            self._packing_fingerprint = hashlib.sha256(
+                f"{self._packing_fingerprint}:{template_key}".encode()
+            ).hexdigest()[:16]
 
         self.do_validation = config.do_validation
         self.do_test = config.do_test
@@ -882,7 +896,7 @@ class GPTSFTDatasetBuilder:
         """
         if self.config.hf_dataset is not None:
             assert self._source_root is not None
-            materialize_hf_dataset(self.config, self._source_root)
+            materialize_hf_dataset(self._source_config, self._source_root)
         self.prepare_packed_data()
 
     def prepare_packed_data(self) -> None:
