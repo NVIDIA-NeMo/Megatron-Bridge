@@ -76,12 +76,7 @@ def tokenize_deepseek_v4_example(
     # The model collator also accepts assistant tool calls with omitted content.
     for key in ("messages", "conversation", "conversations"):
         if source.get(key) is not None:
-            messages = source[key]
-            if source.get("system") and not any(
-                m.get("role") == "system" or m.get("from") == "system" for m in messages
-            ):
-                messages = [{"role": "system", "content": source["system"]}, *messages]
-            source[key] = tokenizer.prepare_messages(messages, tools)
+            source[key] = tokenizer.prepare_messages(source[key], tools, system=source.get("system"))
             break
     source["chat_template_kwargs"] = options
     return tokenize_chat_example(

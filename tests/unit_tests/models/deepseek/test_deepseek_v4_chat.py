@@ -304,6 +304,25 @@ def test_deepseek_v4_collator_shifts_labels_and_pads_rows():
     assert batch["tokens"].data_ptr() == batch["input_ids"].data_ptr()
 
 
+@pytest.mark.parametrize("explicit_system", [True, False])
+def test_legacy_system_prompt_takes_precedence_over_fallback(explicit_system):
+    turns = [{"from": "Human", "value": "Q"}, {"from": "GPT", "value": "A"}]
+    if explicit_system:
+        turns.insert(0, {"from": "System", "value": "Explicit"})
+    row = {"conversations": turns, "system": "Fallback", "thinking_mode": "chat"}
+    result = tokenize_deepseek_v4_example(row, _DeepSeekV4CharacterTokenizer())
+    expected_system = "Explicit" if explicit_system else "Fallback"
+    expected = encode_deepseek_v4_messages(
+        [
+            {"role": "system", "content": expected_system},
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "A"},
+        ],
+        thinking_mode="chat",
+    )
+    assert _decode_character_ids(result.input_ids.tolist()) == expected
+
+
 def test_deepseek_v4_collator_requires_explicit_thinking_mode():
     with pytest.raises(ValueError, match="require thinking_mode"):
         deepseek_v4_collate_fn([{"messages": ORDINARY_MESSAGES}], _DeepSeekV4CharacterTokenizer())
@@ -348,11 +367,19 @@ def test_wrapper_fast_batch_padding_truncation_and_tensor_results(side):
     from tokenizers.models import BPE
     from transformers import PreTrainedTokenizerFast
 
+    from megatron.bridge.data.builders.direct_hf_sft import normalize_direct_hf_sft_processor
+
     vocab = {piece: i for i, piece in enumerate(["<pad>", "<unk>", *sorted(set("Shortlonger."))])}
     backend = Tokenizer(BPE(vocab=vocab, merges=[], unk_token="<unk>"))
     backend.add_special_tokens([BOS_TOKEN, EOS_TOKEN, ASSISTANT_TOKEN, USER_TOKEN, THINKING_END_TOKEN])
-    hf = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>")
+    hf = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=EOS_TOKEN, unk_token="<unk>")
     wrapper = DeepSeekV4Tokenizer(hf, thinking_mode="chat")
+    assert hf.pad_token_id is None
+    normalize_direct_hf_sft_processor(wrapper)
+    assert wrapper.pad_token_id == hf.pad_token_id == hf.eos_token_id
+    wrapper.pad_token_id = hf.convert_tokens_to_ids("<pad>")
+    assert hf.pad_token == "<pad>"
+    wrapper.pad_token = EOS_TOKEN
     wrapper.padding_side = wrapper.truncation_side = side
     restored = pickle.loads(pickle.dumps(wrapper))
     assert get_processor_tokenizer(restored) is restored
@@ -380,6 +407,7 @@ def test_wrapper_fast_batch_padding_truncation_and_tensor_results(side):
         assert batch["input_ids"][i, visible].tolist() == ids[keep]
         assert batch["assistant_masks"][i, visible].tolist() == row["assistant_masks"][keep]
         assert not batch["assistant_masks"][i, ~visible].any()
+        assert (batch["input_ids"][i, ~visible] == hf.eos_token_id).all()
         shift = limit - len(ids) if side == "left" else 0
         for key in ("final_assistant_start", "last_assistant_start"):
             assert batch[key][i].item() == max(0, min(limit, row[key] + shift))

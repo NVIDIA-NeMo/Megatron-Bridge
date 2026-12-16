@@ -65,6 +65,22 @@ class DeepSeekV4Tokenizer:
         return self._hf(*args, **kwargs)
 
     @property
+    def pad_token(self) -> str | None:
+        return self._hf.pad_token
+
+    @pad_token.setter
+    def pad_token(self, value: str | None) -> None:
+        self._hf.pad_token = value
+
+    @property
+    def pad_token_id(self) -> int | None:
+        return self._hf.pad_token_id
+
+    @pad_token_id.setter
+    def pad_token_id(self, value: int | None) -> None:
+        self._hf.pad_token_id = value
+
+    @property
     def padding_side(self) -> str:
         return self._hf.padding_side
 
@@ -85,12 +101,22 @@ class DeepSeekV4Tokenizer:
         return self._hf.added_tokens_decoder
 
     def prepare_messages(
-        self, messages: Sequence[Mapping], tools: Mapping | Sequence[Mapping] | None = None
+        self,
+        messages: Sequence[Mapping],
+        tools: Mapping | Sequence[Mapping] | None = None,
+        *,
+        system: str | None = None,
     ) -> list[dict]:
         """Normalize supported chat rows and attach tool schemas to their owning message."""
         # DeepSeek accepts OpenAI tool-call-only messages with omitted content.
         turns = normalize_chat_conversation(
-            [{"content": "", **message} if message.get("role") == "assistant" else message for message in messages]
+            {
+                "messages": [
+                    {"content": "", **message} if message.get("role") == "assistant" else message
+                    for message in messages
+                ],
+                "system": system,
+            }
         )
         if tools:
             schemas = [tools] if isinstance(tools, Mapping) else list(tools)
