@@ -28,6 +28,8 @@ from megatron.bridge.models.conversion.utils import get_module_and_param_from_na
 
 
 def _kv_spec(attention: torch.nn.Module) -> tuple[str, bool] | None:
+    # Returns (KV format, whether Q has a calibrated scale). A constant-amax query is cast with
+    # scale 1, which deployment assumes when the checkpoint has no Q scale.
     quantizers = [getattr(attention, f"{name}_bmm_quantizer", None) for name in ("q", "k", "v")]
     # ModelOpt applies these transforms even when quantization is disabled.
     # Scalar scale companions cannot describe or compensate for either one.
@@ -55,17 +57,22 @@ def _kv_spec(attention: torch.nn.Module) -> tuple[str, bool] | None:
             raise NotImplementedError(f"ModelOpt {name} export does not support custom quantization backends")
         fp8 = name == "Q" or spec == "FP8"
         block_sizes = None if fp8 else {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
+        actual_block_sizes = quantizer.block_sizes
+        if isinstance(actual_block_sizes, dict):
+            # fp8_upcast only simulates the engine reading the NVFP4 cache as FP8; the exported
+            # format and scales are unchanged.
+            actual_block_sizes = {key: value for key, value in actual_block_sizes.items() if key != "fp8_upcast"}
         if (
             quantizer.num_bits != ((4, 3) if fp8 else (2, 1))
             or quantizer.axis is not None
-            or quantizer.block_sizes != block_sizes
+            or actual_block_sizes != block_sizes
             or quantizer._dynamic
             or getattr(quantizer, "bias", None) is not None
             or getattr(quantizer, "bias_value", None) is not None
         ):
             layout = "per-tensor E4M3" if fp8 else "block-16 E2M1 with dynamic E4M3 block scales"
             raise NotImplementedError(f"ModelOpt {name} export requires static symmetric {layout} quantization")
-    return spec, enabled[0]
+    return spec, enabled[0] and not quantizers[0]._use_constant_amax
 
 
 @dataclass(frozen=True)
@@ -75,7 +82,7 @@ class _KVExportHook:
     hf_parent: str
     spec: tuple[str, bool] | None
     values: torch.Tensor | None = None
-    # Checkpoints follow ModelOpt's exporters: FP8 K/V scales of at least one, and no Q scale unless Q is quantized.
+    # Checkpoints follow ModelOpt's exporters: FP8 K/V scales of at least one, and no Q scale unless Q is calibrated.
     checkpoint: bool = False
 
     def validate(self) -> None:
@@ -98,7 +105,7 @@ class _KVExportHook:
         if state is None:
             raise ValueError("KV quantizers were disabled after export planning")
         q_scale = torch.ones_like(state.k_scale)
-        if self.spec[1] and not self.attention.q_bmm_quantizer._use_constant_amax:
+        if self.spec[1]:
             from modelopt.torch.export.quant_utils import get_scaling_factor
 
             q_scale = get_scaling_factor(self.attention.q_bmm_quantizer)

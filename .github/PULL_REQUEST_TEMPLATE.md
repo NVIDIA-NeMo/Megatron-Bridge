@@ -1,3 +1,17 @@
+> [!IMPORTANT]
+> **Stop: Megatron Bridge is now in maintenance mode.**
+>
+> Only critical bug fixes are accepted in this repository. Please contribute new features to
+> [Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
+>
+> This repository will become a public archive on **December 21, 2026**.
+>
+> Please read the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html)
+> and post any questions in [the consolidation announcement issue](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888).
+>
+> Thank you for your support and contributions over the past year. We look forward to
+> continuing to collaborate with you in Megatron-LM!
+
 # What does this PR do ?
 
 Add a one line overview of what this PR aims to accomplish.

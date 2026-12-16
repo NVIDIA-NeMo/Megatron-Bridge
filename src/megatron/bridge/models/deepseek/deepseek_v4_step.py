@@ -33,6 +33,7 @@ from typing import Iterable
 import torch
 from megatron.core import parallel_state
 from megatron.core.models.gpt import GPTModel
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import (
     is_pp_first_stage,
     is_pp_last_stage,
@@ -41,6 +42,7 @@ from megatron.core.pipeline_parallel.utils import (
 )
 from megatron.core.utils import get_batch_on_this_cp_rank
 
+from megatron.bridge.models.deepseek.deepseek_v4_data import FixedTHDMockDatasetConfig
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.training.gpt_step import (
     _create_loss_function,
@@ -48,9 +50,14 @@ from megatron.bridge.training.gpt_step import (
     _forward_step_common,
     _has_packed_sequence_metadata,
     _middle_pp_stage_needs_batch,
+    _rank_reads_batch,
+    _StageBatchFields,
+    _uses_inter_document_masking,
+    _validate_inter_document_masking,
     get_batch_from_iterator,
 )
 from megatron.bridge.training.state import GlobalState
+from megatron.bridge.training.utils.packed_seq_utils import get_packed_seq_params
 
 
 logger = logging.getLogger(__name__)
@@ -77,17 +84,29 @@ _DSV4_LEGACY_PACKED_SEQ_PARAM_KEYS = (
 )
 
 
-def _packed_metadata_for_forward(batch: dict) -> dict | None:
-    """Extract global packed-sequence boundaries for native DSv4 attention.
+def _packed_metadata_for_forward(batch: dict, *, include_padding_mask: bool = False) -> dict | None:
+    """Extract global boundaries, preserving native DSv4 router-padding semantics.
 
-    Unlike gpt_step, this does not forward ``padding_mask`` to the model, so
-    MoE router statistics still count alignment padding in DSv4 packed batches.
+    Only the fixed THD benchmark requests padding_mask forwarding. Normal native
+    packed batches continue counting alignment padding in router statistics.
     """
     if batch.get("cu_seqlens_q") is not None:
-        return {k: batch[k] for k in _DSV4_CURRENT_PACKED_SEQ_PARAM_KEYS if batch.get(k) is not None}
-    if batch.get("cu_seqlens") is not None:
-        return {k: batch[k] for k in _DSV4_LEGACY_PACKED_SEQ_PARAM_KEYS if batch.get(k) is not None}
-    return None
+        keys = _DSV4_CURRENT_PACKED_SEQ_PARAM_KEYS
+    elif batch.get("cu_seqlens") is not None:
+        keys = _DSV4_LEGACY_PACKED_SEQ_PARAM_KEYS
+    else:
+        return None
+    metadata = {key: batch[key] for key in keys if batch.get(key) is not None}
+    if include_padding_mask and batch.get("padding_mask") is not None:
+        metadata["padding_mask"] = batch["padding_mask"]
+    return metadata
+
+
+def _get_dsv4_packed_seq_params(batch: dict) -> PackedSeqParams:
+    """Build packed-sequence parameters without the SSM sequence index."""
+    # DSv4 has no SSM layers, so it does not need the seq_idx allocation that
+    # PackedSeqParams derives from total_tokens for generic hybrid models.
+    return get_packed_seq_params({key: value for key, value in batch.items() if key != "total_tokens"})
 
 
 # Sequence-length metadata keys — excluded from token-dimension slicing.
@@ -166,20 +185,11 @@ def _partition_packed_batch_contiguous(
     return batch
 
 
-def get_batch(  # pragma: no cover
-    data_iterator: Iterable, cfg: ConfigContainer, use_mtp: bool = False, *, pg_collection, vp_stage: int | None = None
-):
-    """get_batch with DSv4 contiguous CP partition support.
-
-    Native attention_cp_layout selects contiguous partitioning. Every CP
-    pipeline stage consumes the global packed metadata before token slicing.
-    """
+def _stage_batch_fields(
+    cfg: ConfigContainer, *, pg_collection, use_mtp: bool, vp_stage: int | None
+) -> _StageBatchFields:
+    """Return the batch fields the DSv4 ``get_batch`` reads on this PP/VPP stage."""
     model_cfg = getattr(cfg, "model", None)
-    cp_size = pg_collection.cp.size()
-    if cp_size > 1 and getattr(model_cfg, "attention_cp_layout", None) != "contiguous":
-        raise ValueError("DSv4 packed context parallelism requires attention_cp_layout='contiguous'.")
-    if cp_size > 1 and getattr(model_cfg, "linear_cp_layout", None) != "contiguous":
-        raise ValueError("DSv4 packed context parallelism requires linear_cp_layout='contiguous'.")
     vp_size = getattr(model_cfg, "virtual_pipeline_model_parallel_size", None)
     is_first = is_pp_first_stage(pg_collection.pp) and (
         vp_stage is None or is_vp_first_stage(vp_stage=vp_stage, vp_size=vp_size)
@@ -190,22 +200,58 @@ def get_batch(  # pragma: no cover
     is_middle = (not is_first) and (not is_last)
     # Packed datasets already request full fields. With CP>1, also read a
     # non-packed batch on middle stages so every stage rejects it consistently.
-    include_full_batch_fields = is_middle and (cp_size > 1 or _middle_pp_stage_needs_batch(cfg))
-    include_mtp_inputs = use_mtp and _current_stage_needs_mtp_inputs_from_layout(
-        cfg, pg_collection=pg_collection, is_last=is_last, vp_stage=vp_stage
+    middle_stage_needs_batch = pg_collection.cp.size() > 1 or _middle_pp_stage_needs_batch(cfg)
+    return _StageBatchFields(
+        is_first=is_first,
+        is_last=is_last,
+        include_full_batch_fields=is_middle and middle_stage_needs_batch,
+        include_mtp_inputs=use_mtp
+        and _current_stage_needs_mtp_inputs_from_layout(
+            cfg, pg_collection=pg_collection, is_last=is_last, vp_stage=vp_stage
+        ),
     )
-    if is_middle and not include_full_batch_fields and not include_mtp_inputs:
+
+
+def _reads_batch_on_skip(cfg: ConfigContainer, pg_collection) -> bool:
+    """Return whether the DSv4 step reads the data iterator on this rank.
+
+    ``train()`` uses it on skipped iterations (``train.iterations_to_skip``) to advance the same
+    ranks that read batches in a real iteration.
+    """
+    return _rank_reads_batch(cfg, pg_collection=pg_collection, stage_batch_fields=_stage_batch_fields)
+
+
+def get_batch(  # pragma: no cover
+    data_iterator: Iterable, cfg: ConfigContainer, use_mtp: bool = False, *, pg_collection, vp_stage: int | None = None
+):
+    """get_batch with DSv4 contiguous CP partition support.
+
+    Native attention_cp_layout selects contiguous partitioning. Every CP
+    pipeline stage consumes the global packed metadata before token slicing.
+    """
+    inter_document_masking = _uses_inter_document_masking(cfg)
+    if inter_document_masking:
+        _validate_inter_document_masking(cfg)
+    model_cfg = getattr(cfg, "model", None)
+    cp_size = pg_collection.cp.size()
+    if cp_size > 1 and getattr(model_cfg, "attention_cp_layout", None) != "contiguous":
+        raise ValueError("DSv4 packed context parallelism requires attention_cp_layout='contiguous'.")
+    if cp_size > 1 and getattr(model_cfg, "linear_cp_layout", None) != "contiguous":
+        raise ValueError("DSv4 packed context parallelism requires linear_cp_layout='contiguous'.")
+    stage = _stage_batch_fields(cfg, pg_collection=pg_collection, use_mtp=use_mtp, vp_stage=vp_stage)
+    if not stage.reads_batch:
         return None, None, None, None, None, None
 
     batch = get_batch_from_iterator(
         data_iterator,
-        include_mtp_inputs=include_mtp_inputs,
+        include_mtp_inputs=stage.include_mtp_inputs,
         skip_getting_attention_mask_from_dataset=getattr(
             cfg.dataset, "skip_getting_attention_mask_from_dataset", True
         ),
-        is_first_pp_stage=is_first,
-        is_last_pp_stage=is_last,
-        include_full_batch_fields=include_full_batch_fields,
+        is_first_pp_stage=stage.is_first,
+        is_last_pp_stage=stage.is_last,
+        include_full_batch_fields=stage.include_full_batch_fields,
+        inter_document_masking=inter_document_masking,
     )
 
     has_packed = _has_packed_sequence_metadata(batch)
@@ -222,7 +268,7 @@ def get_batch(  # pragma: no cover
         batch["loss_mask"],
         batch.get("attention_mask"),
         batch["position_ids"],
-        _packed_metadata_for_forward(batch),
+        _packed_metadata_for_forward(batch, include_padding_mask=isinstance(cfg.dataset, FixedTHDMockDatasetConfig)),
     )
 
 
@@ -231,10 +277,19 @@ def forward_step(  # pragma: no cover
 ):
     """Forward training step for DSv4 with contiguous CP partition support."""
     output, loss_mask = _forward_step_common(
-        state, data_iterator, model, return_schedule_plan, _get_batch_fn=get_batch
+        state,
+        data_iterator,
+        model,
+        return_schedule_plan,
+        _get_batch_fn=get_batch,
+        _get_packed_seq_params_fn=_get_dsv4_packed_seq_params,
     )
     return output, _create_loss_function(
         loss_mask,
         check_for_nan_in_loss=state.cfg.rerun_state_machine.check_for_nan_in_loss,
         check_for_spiky_loss=state.cfg.rerun_state_machine.check_for_spiky_loss,
     )
+
+
+# Read by train() before it wraps the step, so skipped iterations advance the ranks that read batches.
+forward_step.reads_batch_on_skip = _reads_batch_on_skip

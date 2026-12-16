@@ -216,6 +216,11 @@ class TestInProcessRestartIntegration:
     @pytest.mark.run_only_on("GPU")
     def test_inprocess_restart_integration(self, tmp_path):
         """Test basic in-process restart functionality without faults."""
+        pytest.importorskip(
+            "nvidia_resiliency_ext.inprocess",
+            reason="In-process restart was removed from nvidia-resiliency-ext 0.7.1",
+            exc_type=ModuleNotFoundError,
+        )
         # NOTE: Do not call initialize_distributed() here - inprocess restart must handle distributed initialization
         # from within the wrapped function
 

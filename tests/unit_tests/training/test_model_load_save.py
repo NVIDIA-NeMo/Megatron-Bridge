@@ -15,6 +15,7 @@
 import os
 import tempfile
 from contextlib import nullcontext
+from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
@@ -50,7 +51,7 @@ from megatron.bridge.training.model_load_save import (
     torch_dtype_from_mcore_config,
 )
 from megatron.bridge.training.utils.checkpoint_utils import read_run_config
-from megatron.bridge.utils.instantiate_utils import InstantiationException
+from megatron.bridge.utils.instantiate_utils import InstantiationException, target_allowlist
 
 
 class TestNormalizeMoeDispatcherSmConfig:
@@ -721,6 +722,33 @@ class TestLoadMegatronModel:
 
         with pytest.raises(InstantiationException, match="bypass target validation"):
             load_model_config(str(tmp_path))
+
+    @pytest.mark.parametrize("call_target", [False, True], ids=["reference", "call"])
+    def test_load_model_config_rejects_nested_allowlist_mutator_alias(self, tmp_path, monkeypatch, call_target):
+        """Reject references and calls to the shared allowlist's disable method."""
+        disable_called = Mock()
+
+        @wraps(type(target_allowlist).disable)
+        def record_disable(self):
+            disable_called(self)
+
+        monkeypatch.setattr(type(target_allowlist), "disable", record_disable)
+        model = {
+            "_target_": "torch.nn.Identity",
+            "nested": {"_target_": "megatron.training.config.target_allowlist.disable", "_call_": call_target},
+        }
+        (tmp_path / "run_config.yaml").write_text(yaml.safe_dump({"model": model}))
+        was_enabled = target_allowlist.enabled
+        allowed_prefixes = target_allowlist.allowed_prefixes
+        allowed_exact = target_allowlist.allowed_exact
+
+        with pytest.raises(InstantiationException, match="bypass target validation"):
+            load_model_config(str(tmp_path))
+
+        disable_called.assert_not_called()
+        assert target_allowlist.enabled == was_enabled
+        assert target_allowlist.allowed_prefixes == allowed_prefixes
+        assert target_allowlist.allowed_exact == allowed_exact
 
     @pytest.mark.parametrize(
         "pipeline_layout",
@@ -2038,7 +2066,7 @@ class TestSaveMegatronModel:
         from megatron.bridge.training.checkpointing import _interleave_glu_tensor
 
         interleave_size = 2
-        key = "decoder.layers.0.mlp.experts.local_experts.0.linear_fc1.weight"
+        key = "decoder.layers.0.mlp.experts.linear_fc1.weight0"
         contiguous_weight = torch.arange(32, dtype=torch.float32).reshape(8, 4)
         runtime_weight = _interleave_glu_tensor(contiguous_weight, interleave_size)
 
@@ -2046,7 +2074,7 @@ class TestSaveMegatronModel:
         module.register_parameter("linear_fc1_weight", torch.nn.Parameter(runtime_weight.clone()))
         models = [module]
 
-        provider = GPTModelProvider(num_layers=1, hidden_size=8, num_attention_heads=1)
+        provider = GPTModelProvider(num_layers=1, hidden_size=8, num_attention_heads=1, gated_linear_unit=True)
         provider.moe_mlp_glu_interleave_size = interleave_size
 
         def build_factory(

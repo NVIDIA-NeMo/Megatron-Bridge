@@ -19,6 +19,7 @@ from typing import List, Optional
 
 from omegaconf import OmegaConf
 
+from megatron.bridge.models.deepseek.deepseek_v4_data import FixedTHDMockDatasetConfig
 from megatron.bridge.perf_recipes.environment import HYBRID_EP_ENV_NAMES
 from megatron.bridge.recipes.deepseek.deepseek_v3 import set_deepseek_v3_pipeline_model_parallel_layout
 from megatron.bridge.recipes.kimi.kimi_k2 import _get_kimi_k2_pipeline_layout
@@ -550,14 +551,20 @@ def set_user_overrides(recipe: ConfigContainer, args: argparse.Namespace) -> Con
             # Override the dataset configuration for LLM models.
             # For vlm models, use the default dataset configuration in model recipe,
             # becuase preprocess of dataset is different for each vlm model.
-            recipe.dataset = create_mock_dataset_config(
-                seq_length=recipe.model.seq_length,
-                num_workers=recipe.dataset.num_workers,
-                pin_memory=recipe.dataset.pin_memory,
-                persistent_workers=recipe.dataset.persistent_workers,
-                create_attention_mask=getattr(recipe.dataset, "create_attention_mask", True),
-                prefetch_factor=getattr(recipe.dataset, "prefetch_factor", None),
-            )
+            if isinstance(recipe.dataset, FixedTHDMockDatasetConfig):
+                # DSv4's benchmark owns its THD padding and contiguous-CP contract.
+                recipe.dataset.seq_length = recipe.model.seq_length
+                # Rebuild the packing specs, which validation compares with the model length.
+                recipe.dataset.finalize()
+            else:
+                recipe.dataset = create_mock_dataset_config(
+                    seq_length=recipe.model.seq_length,
+                    num_workers=recipe.dataset.num_workers,
+                    pin_memory=recipe.dataset.pin_memory,
+                    persistent_workers=recipe.dataset.persistent_workers,
+                    create_attention_mask=getattr(recipe.dataset, "create_attention_mask", True),
+                    prefetch_factor=getattr(recipe.dataset, "prefetch_factor", None),
+                )
     elif args.data == "rp2":
         if not args.dataset_paths or not args.index_mapping_dir:
             raise ValueError("--dataset-paths and --index-mapping-dir are required for rp2 dataset")
@@ -617,13 +624,16 @@ def set_user_overrides(recipe: ConfigContainer, args: argparse.Namespace) -> Con
     if args.hidden_size is not None:
         recipe.model.hidden_size = args.hidden_size
     if args.num_layers is not None or args.first_k_dense_replace is not None:
-        if args.first_k_dense_replace is not None:
-            num_dense_layers = args.first_k_dense_replace
-        else:
-            num_dense_layers = recipe.model.moe_layer_freq.count(0)
         if args.num_layers is not None:
             recipe.model.num_layers = args.num_layers
-        recipe.model.moe_layer_freq = [0] * num_dense_layers + [1] * (recipe.model.num_layers - num_dense_layers)
+        # An int moe_layer_freq (every k-th layer is MoE; dense models keep the default 1) fits any
+        # depth. A per-layer list is rebuilt as dense layers followed by MoE layers.
+        if args.first_k_dense_replace is not None or isinstance(recipe.model.moe_layer_freq, list):
+            if args.first_k_dense_replace is not None:
+                num_dense_layers = args.first_k_dense_replace
+            else:
+                num_dense_layers = recipe.model.moe_layer_freq.count(0)
+            recipe.model.moe_layer_freq = [0] * num_dense_layers + [1] * (recipe.model.num_layers - num_dense_layers)
     if args.num_moe_experts is not None:
         recipe.model.num_moe_experts = args.num_moe_experts
     if args.pipeline_model_parallel_layout is not None:

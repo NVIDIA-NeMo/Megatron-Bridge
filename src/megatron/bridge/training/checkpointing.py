@@ -37,7 +37,12 @@ import torch
 import torch.nn.functional as F
 from megatron.core import dist_checkpointing, tensor_parallel
 from megatron.core.dist_checkpointing.dict_utils import nested_values
-from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, ShardedTensor
+from megatron.core.dist_checkpointing.mapping import (
+    ShardedObject,
+    ShardedStateDict,
+    ShardedTensor,
+    ShardedTensorFactory,
+)
 from megatron.core.dist_checkpointing.serialization import StateDict
 from megatron.core.dist_checkpointing.strategies.fully_parallel import (
     FullyParallelLoadStrategyWrapper,
@@ -50,10 +55,10 @@ from megatron.core.dist_checkpointing.strategies.torch import (
 )
 from megatron.core.dist_checkpointing.utils import _clean_metadata_for_serialization
 from megatron.core.distributed import DistributedDataParallel
+from megatron.core.fp8_utils import FP8_TENSOR_CLASS, HAVE_TE_FP8_TENSOR_CLASS
 from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.optimizer import DistributedOptimizer, MegatronOptimizer, distrib_optimizer
-from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.transformer import MegatronModule
@@ -74,6 +79,16 @@ from modelopt.torch.opt.plugins import (
 )
 from torch.distributed.tensor import DTensor
 
+from megatron.bridge.models.conversion.glu import (
+    classify_glu_fc1,
+    get_glu_interleave_size,
+)
+from megatron.bridge.models.conversion.glu import (
+    deinterleave_glu_tensor as _deinterleave_glu_tensor,
+)
+from megatron.bridge.models.conversion.glu import (
+    interleave_glu_tensor as _interleave_glu_tensor,
+)
 from megatron.bridge.peft.base import PEFT
 from megatron.bridge.training import fault_tolerance
 from megatron.bridge.training.callbacks import CallbackContext, CallbackManager, should_fire
@@ -106,7 +121,7 @@ from megatron.bridge.training.utils.checkpoint_utils import (
     read_train_state,
 )
 from megatron.bridge.training.utils.log_utils import append_to_progress_log
-from megatron.bridge.training.utils.optimizer_utils import uses_distributed_optimizer
+from megatron.bridge.training.utils.optimizer_utils import uses_distributed_optimizer, uses_layer_wise_optimizer
 from megatron.bridge.training.utils.pg_utils import get_pg_collection
 from megatron.bridge.utils.common_utils import (
     get_rank_safe,
@@ -1381,17 +1396,6 @@ def save_checkpoint(
     # Checkpoint name.
     checkpoint_name = get_checkpoint_name(save_dir, train_state.step, release=False)
 
-    # Save LayerWiseDistributedOptimizer state - only for 'torch' (local) checkpoints.
-    # For torch_dist/fsdp_dtensor formats, optimizer state is already included in the
-    # distributed checkpoint via optimizer.sharded_state_dict(), so writing separate
-    # per-rank files is unnecessary and the files would never be loaded on resume.
-    if isinstance(optimizer, LayerWiseDistributedOptimizer) and ckpt_format == "torch":
-        dp_rank = get_data_distribution_group(pg_collection, cfg.model).rank()
-        optim_checkpoint_name = os.path.join(save_dir, f"layer_wise_optimizer_{dp_rank}.pt")
-        ensure_directory_exists(optim_checkpoint_name)
-        if not optimizer.is_stub_optimizer:
-            optimizer.save_state_dict_to_file(optim_checkpoint_name)
-
     async_save_request = None
     if ckpt_cfg.async_save:
         if ckpt_type == CheckpointType.GLOBAL and ckpt_cfg.ckpt_format not in ["torch_dist", "fsdp_dtensor"]:
@@ -2593,36 +2597,6 @@ def load_checkpoint(
     )
 
 
-def _deinterleave_glu_tensor(tensor: torch.Tensor, interleave_size: int) -> torch.Tensor:
-    """De-interleave SwiGLU fc1 tensor along dim 0: block-interleaved -> contiguous [W_all, V_all].
-
-    Same layout for ``linear_fc1.weight`` (dim 0 + remaining dims) and ``linear_fc1.bias`` (dim 0 only).
-    Interleaved format (dim 0): [W0:k, V0:k, Wk:2k, Vk:2k, ...] with ``k = interleave_size``.
-    """
-    shape = tensor.shape
-    x = tensor.reshape(
-        shape[0] // (2 * interleave_size),
-        2,
-        interleave_size,
-        *shape[1:],
-    )
-    x = x.transpose(0, 1).contiguous()
-    return x.reshape(shape)
-
-
-def _interleave_glu_tensor(tensor: torch.Tensor, interleave_size: int) -> torch.Tensor:
-    """Interleave SwiGLU fc1 tensor along dim 0: contiguous [W_all, V_all] -> block-interleaved."""
-    shape = tensor.shape
-    x = tensor.reshape(
-        2,
-        shape[0] // (2 * interleave_size),
-        interleave_size,
-        *shape[1:],
-    )
-    x = x.transpose(0, 1).contiguous()
-    return x.reshape(shape)
-
-
 def _is_swiglu_fc1_checkpoint_key(
     key: str,
     *,
@@ -2636,27 +2610,18 @@ def _is_swiglu_fc1_checkpoint_key(
     Shared experts are enabled separately by ``moe_shared_expert_glu_interleave_size``
     before this helper is called.
     """
-    is_swiglu_fc1_dense = (
-        include_dense
-        and os.environ.get("USE_ACT_FUSION_FOR_DENSE", "0") == "1"
-        and "experts" not in key
-        and "mlp" in key
-        and ("linear_fc1.weight" in key or "linear_fc1.bias" in key)
+    fc1_kind = classify_glu_fc1(key)
+    return (
+        (fc1_kind == "dense" and include_dense)
+        or (fc1_kind == "shared_expert" and include_shared_experts)
+        or (fc1_kind == "routed_expert" and include_routed_experts)
     )
-    is_swiglu_fc1_shared = (
-        include_shared_experts and "shared_experts" in key and ("linear_fc1.weight" in key or "linear_fc1.bias" in key)
-    )
-    is_swiglu_fc1_moe = (
-        include_routed_experts
-        and "shared_experts" not in key
-        and "experts" in key
-        and ("linear_fc1.weight" in key or "linear_fc1.bias" in key)
-    )
-    return is_swiglu_fc1_dense or is_swiglu_fc1_shared or is_swiglu_fc1_moe
 
 
 def _apply_glu_interleave_to_tensor_data(tensor: torch.Tensor, interleave_size: int, interleave: bool) -> torch.Tensor:
     """Run interleave or de-interleave on fc1 weight or bias (identical dim-0 layout)."""
+    if HAVE_TE_FP8_TENSOR_CLASS and isinstance(tensor, FP8_TENSOR_CLASS):
+        tensor = tensor.dequantize(dtype=tensor.dtype)
     return (
         _interleave_glu_tensor(tensor, interleave_size)
         if interleave
@@ -2731,6 +2696,22 @@ def _process_state_dict_for_glu_interleaving(
             num_keys_processed += 1
             continue
 
+        if isinstance(value, ShardedTensorFactory):
+            if value.data is None:
+                processed_state_dict[key] = value
+                continue
+            if value.flattened_range is not None:
+                raise ValueError(
+                    f"{key}: GLU interleaving requires a complete FC1 tensor, not a flattened factory shard"
+                )
+            # Gated MCore FC1 weights/biases use factories whose build function
+            # splits canonical gate/up rows. Convert before the factory runs,
+            # preserving its callbacks and the live model parameter.
+            new_data = _apply_glu_interleave_to_tensor_data(value.data, interleave_size, interleave)
+            processed_state_dict[key] = replace(value, data=new_data)
+            num_keys_processed += 1
+            continue
+
         if isinstance(value, ShardedTensor):
             if value.data is None:
                 processed_state_dict[key] = value
@@ -2793,8 +2774,8 @@ def _get_model_glu_interleave_sizes(
     except Exception:
         pass
 
-    routed_interleave_size = getattr(model_config, "moe_mlp_glu_interleave_size", None)
-    shared_interleave_size = getattr(model_config, "moe_shared_expert_glu_interleave_size", None)
+    routed_interleave_size = get_glu_interleave_size(model_config, "mlp.experts.linear_fc1.weight")
+    shared_interleave_size = get_glu_interleave_size(model_config, "mlp.shared_experts.linear_fc1.weight")
     return routed_interleave_size, shared_interleave_size
 
 
@@ -3101,6 +3082,18 @@ def _load_checkpoint_from_path(
             and cfg.checkpoint.load_optim
             and run_config["checkpoint"]["save_optim"]
         ):
+            # MLM #8919 moved legacy Muon's Adam state into a separate DistributedOptimizer.
+            # The old optimizer representation cannot be resumed with the new layout.
+            if (
+                uses_layer_wise_optimizer(cfg.optimizer)
+                and _has_distributed_optimizer(optimizer)
+                and state_dict.get("optimizer") is not None
+                and not _has_distributed_optimizer_state(state_dict["optimizer"])
+            ):
+                raise RuntimeError(
+                    "This checkpoint uses the legacy layer-wise optimizer format, which this MCore version "
+                    "cannot resume. Set checkpoint.load_optim=False to load model weights with a fresh optimizer."
+                )
             gen_sd_optim = optimizer
             gen_sd_opt_param_scheduler = opt_param_scheduler
 
@@ -3415,25 +3408,15 @@ def _load_checkpoint_from_path(
                 and optimizer is not None
                 and not getattr(optimizer, "is_stub_optimizer", False)
             ):
-                if isinstance(optimizer, LayerWiseDistributedOptimizer) and ckpt_type == CheckpointType.LOCAL:
-                    # Local checkpoints save LayerWiseDistributedOptimizer state to a
-                    # separate per-rank file at the base local checkpoint directory rather
-                    # than embedding it in the sharded distributed checkpoint.
-                    # Load it back from that file here.
-                    dp_rank = get_data_distribution_group(pg_collection, cfg.model).rank()
-                    local_ckpt_dir = checkpointing_context["local_checkpoint_manager"].local_ckpt_dir
-                    optim_ckpt_path = os.path.join(local_ckpt_dir, f"layer_wise_optimizer_{dp_rank}.pt")
-                    optimizer.load_state_dict_from_file(optim_ckpt_path)
-                else:
-                    # torch.no_grad() is needed for local checkpoints: the
-                    # DistributedOptimizer copies loaded tensors into main
-                    # params via .copy_(), which fails on leaf Variables that
-                    # require grad without this context.
-                    with torch.no_grad(), hybrid_optimizer_state_loading(optimizer):
-                        optimizer.load_state_dict(state_dict["optimizer"])
-                    # Direct checkpoint callers also need HDO's loaded working
-                    # copies and advancing CPU/GPU step counters synchronized.
-                    sync_hybrid_device_optimizer_fp32_master_copies(optimizer)
+                # torch.no_grad() is needed for local checkpoints: the
+                # DistributedOptimizer copies loaded tensors into main
+                # params via .copy_(), which fails on leaf Variables that
+                # require grad without this context.
+                with torch.no_grad(), hybrid_optimizer_state_loading(optimizer):
+                    optimizer.load_state_dict(state_dict["optimizer"])
+                # Direct checkpoint callers also need HDO's loaded working
+                # copies and advancing CPU/GPU step counters synchronized.
+                sync_hybrid_device_optimizer_fp32_master_copies(optimizer)
 
             if opt_param_scheduler is not None:
                 if "lr_scheduler" in state_dict:
