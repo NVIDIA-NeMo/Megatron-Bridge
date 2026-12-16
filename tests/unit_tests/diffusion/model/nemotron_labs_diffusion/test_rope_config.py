@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.transformer.enums import AttnMaskType
 from transformers import PretrainedConfig
 
@@ -17,12 +18,18 @@ from megatron.bridge.diffusion.models.common.nemotron_labs_diffusion_attention i
     NemotronLabsDiffusionAttention,
     PaddedBlockMaskCache,
 )
+from megatron.bridge.diffusion.models.nemotron_labs_diffusion.nemotron_labs_diffusion_provider import (
+    NemotronLabsDiffusionModelProvider,
+)
+from megatron.bridge.diffusion.recipes.nemotron_labs_diffusion import continuous_pretraining as cpt
+from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.models.ministral3.ministral3_provider import MinistralTEDotProductAttention
 
 
 pytestmark = [pytest.mark.unit]
 
 
-def source_config(rope_type, factor=8.0):
+def source_config(rope_type: str, factor: float = 8.0) -> PretrainedConfig:
     rope = {"rope_type": rope_type, "rope_theta": 1000000.0}
     if rope_type == "yarn":
         rope.update(
@@ -110,6 +117,49 @@ def test_yarn_without_query_scaling_is_supported():
     assert provider.yarn_rotary_scaling_factor == 8.0
 
 
+def _cpt_attention_class(
+    source: PretrainedConfig, length: int
+) -> tuple[type[TEDotProductAttention], NemotronLabsDiffusionModelProvider]:
+    with patch.object(PreTrainedCausalLM, "from_pretrained", return_value=SimpleNamespace(config=source)):
+        provider = cpt.nemotron_labs_diffusion_3b_finetune_config().model
+    assert isinstance(provider, NemotronLabsDiffusionModelProvider)
+    assert not hasattr(provider, "hf_config")
+    provider.seq_length = length
+    assert callable(provider.transformer_layer_spec)
+    spec = provider.transformer_layer_spec(provider)
+    assert hasattr(spec.submodules, "self_attention")
+    core = spec.submodules.self_attention.submodules.core_attention
+    assert issubclass(core, TEDotProductAttention)
+    return core, provider
+
+
+@pytest.mark.parametrize("length", [4096, 32768])
+def test_cpt_query_scaling_matches_ministral(length: int) -> None:
+    source = source_config("yarn")
+    core, provider = _cpt_attention_class(source, length)
+    # Compare the queries entering TE without constructing a distributed attention kernel.
+    module = core.__new__(core)
+    torch.nn.Module.__init__(module)
+    module.config = provider
+    query = torch.randn(length, 2, 2, 4, requires_grad=True)
+    with patch.object(TEDotProductAttention, "forward", side_effect=lambda q, *args: q):
+        actual = module(query, query, query, None, AttnMaskType.causal)
+    rope = source.rope_parameters
+    scale = MinistralTEDotProductAttention._get_llama_4_attn_scale(
+        torch.arange(length), rope["llama_4_scaling_beta"], rope["original_max_position_embeddings"], query.shape
+    )
+    torch.testing.assert_close(actual, query * scale)
+    actual.sum().backward()
+    torch.testing.assert_close(query.grad, scale.expand_as(query))
+
+
+def test_cpt_without_query_scaling_uses_standard_attention() -> None:
+    source = source_config("yarn")
+    del source.rope_parameters["llama_4_scaling_beta"]
+    core, _ = _cpt_attention_class(source, 32768)
+    assert core is TEDotProductAttention
+
+
 def test_query_scaling_requires_explicit_parameters():
     provider = NemotronLabsDiffusionBridge().provider_bridge(SimpleNamespace(config=source_config("default")))
     provider.apply_llama4_style_query_key_layer_scaling = True
@@ -125,10 +175,6 @@ def test_unsupported_rope_fails_at_conversion():
 
 
 def test_provider_does_not_accept_hf_config():
-    from megatron.bridge.diffusion.models.nemotron_labs_diffusion.nemotron_labs_diffusion_provider import (
-        NemotronLabsDiffusionModelProvider,
-    )
-
     with pytest.raises(TypeError, match="hf_config"):
         NemotronLabsDiffusionModelProvider(hf_config=source_config("yarn"))
 
