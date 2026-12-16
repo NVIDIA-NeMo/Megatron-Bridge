@@ -15,12 +15,16 @@ summary: >
   model setup.
 
   DeepSeek-V4-Flash verification covers GPU import at the item-pinned Bridge revision.
-  The verified 64-GPU GB200 MXFP8 library pretraining run uses PP4/VPP4/EP16 with
+  The August 2026 pretraining and checkpoint-resume results use The Pile. The
+  64-GPU GB200 MXFP8 library pretraining run used PP4/VPP4/EP16 with
   imported model weights, natural routing, grouped GEMM, TE fused cross entropy, and
   selective recompute without activation offload. It completed 100 finite steps with
   full-state checkpoints at steps 50 and 100. A direct step-50 continuation restored
   optimizer, scheduler, data-order, and RNG state, completed steps 51-100, and passed
-  both loss-sentinel comparisons. A capacity-1.5 performance screen averaged 206.56
+  both loss-sentinel comparisons. On NeMo 26.12.rc4, changing selective recompute
+  to [mla_up_proj, moe] let the 64-GPU GB200 library recipe complete 100 steps on
+  WikiText-103. See the GB200 pretraining entry for the OOM comparison.
+  A capacity-1.5 performance screen averaged 206.56
   TFLOP/s/GPU over steps 2-8, but dropped 66.16% of expert assignments and 64.23% of
   routing probability mass; that result is benchmark-only and is excluded from the
   natural-routing library recipe and verification metrics. CPU conversion remains
@@ -228,6 +232,16 @@ items:
         state at steps 50 and 100. The item-specific Bridge revision pins the
         compatible Megatron-LM dev revision used by this workload without changing
         the card's default environment for other verification items.
+
+        On NeMo 26.12.rc4 (Bridge dc3fe4608f5b97fa12980485e30169e429d1b841),
+        deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config ran out of GPU
+        memory at step 2 with its original [mhc, mla_up_proj] setting. Changing only
+        model.recompute_modules=[mla_up_proj,moe] let the 64-GB200 run on indexed
+        WikiText-103 complete 100 steps with zero skipped or NaN iterations. LM loss
+        went from 1.964934 to 1.699066. The run saved checkpoints at steps 50 and
+        100, and the lowest sampled free GPU memory across all 64 GPUs was 24,262 MiB.
+        The command, metrics, and checkpoint-resume comparison pinned to August 2026
+        use The Pile. The RC4 result covers uninterrupted pretraining.
 
   sft:
     GB200:
