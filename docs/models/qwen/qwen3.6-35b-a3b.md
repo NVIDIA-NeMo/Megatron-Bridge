@@ -384,38 +384,38 @@ GPU export completed on four GB300 GPUs at TP1/PP1/EP4/ETP1. All 1,811 keys and 
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>GB200</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>2026-10-28</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-04</dd></div>
       </dl>
       <section class="verification-recorded-metrics">
         <h5>Recorded metrics</h5>
         <dl class="verification-metric-list">
           <div>
             <dt>Initial loss</dt>
-            <dd>2.203229</dd>
+            <dd>2.203172</dd>
           </div>
           <div>
             <dt>Final loss</dt>
-            <dd>2.137179</dd>
+            <dd>2.134898</dd>
           </div>
           <div>
             <dt>Step time · last 10 avg</dt>
-            <dd>24,539.100 ms</dd>
+            <dd>16,299.950 ms</dd>
           </div>
           <div>
             <dt>Model throughput · last 10 avg</dt>
-            <dd>240.070 TFLOP/s/GPU</dd>
+            <dd>360.540 TFLOP/s/GPU</dd>
           </div>
           <div>
             <dt>Token throughput · last 10 avg</dt>
-            <dd>10,682.706 tokens/s/GPU</dd>
+            <dd>16,082.503 tokens/s/GPU</dd>
           </div>
           <div>
             <dt>Peak allocated memory</dt>
-            <dd>124.928 GiB</dd>
+            <dd>124.965 GiB</dd>
           </div>
           <div>
             <dt>Peak reserved memory</dt>
-            <dd>132.527 GiB</dd>
+            <dd>132.499 GiB</dd>
           </div>
         </dl>
       </section>
@@ -431,7 +431,7 @@ GPU export completed on four GB300 GPUs at TP1/PP1/EP4/ETP1. All 1,811 keys and 
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>Early, unoptimized library recipe: on two four-GPU GB200 nodes in one segment-2 NVLink domain, the language-only Qwen3.5 text 35B-A3B recipe completes exactly 100 RedPajama2 pretraining steps at 240.070 model TFLOP/s/GPU, below the roughly 400 TFLOP/s/GPU BF16 readiness target, at TP1/PP1/CP1/EP8/ETP1 and MBS1/GBS512 (64 micro-batches per step), sequence length 4096, with HybridEP, Transformer Engine CUDA graphs over attention and the MoE router and preprocess, and no activation recompute. The recipe builds its model from the Qwen3.5-35B-A3B-Base text config at revision 0f0813072d23, which matches this card&#x27;s language model: 40 layers (30 Gated DeltaNet, 10 gated attention), 256 experts with natural top-8 routing, and one MTP layer. The command warm-starts weights only from a language checkpoint of the card&#x27;s pinned revision: scripts/conversion/extract_qwen35_text_checkpoint.py keeps the language model and its MTP layer, and a GPU import at EP4 writes the Megatron checkpoint. The vision tower is not part of this workload. The data is documents [0, 256498) of the RedPajama2 head_01 shard re-encoded with the Qwen3.5 Base tokenizer, which shares this model&#x27;s vocabulary and merges: 300,001,001 tokens, of which 100 steps read 209,715,200 token slots. The learning rate warms up for 40 steps to 3e-4 and decays (cosine) to 3e-5 at step 100. GBS 512, FP32 gradient reduction without the precision-aware optimizer, and no checkpoint saves differ from the text-pretraining cohort, so this is support verification, not cohort convergence evidence. LM loss is finite from 2.203229 to 2.137179 and MTP loss from 2.582565 to 2.414493, with zero skipped or NaN iterations. Steps 91-100 average 24,539.100 ms, 240.070 model TFLOP/s/GPU, and 10,682.706 token slots/s/GPU, with 124.928 GiB peak allocated and 132.527 GiB peak reserved memory on rank 0. The persisted post-setup config records the exact runtime. The run used a NeMo 26.10 release-candidate base container with the pinned Megatron-Core submodule, and the process exits successfully.
+        <p>Early, unoptimized library recipe: on two four-GPU GB200 nodes in one segment-2 NVLink domain, the language-only Qwen3.5 text 35B-A3B recipe completes exactly 100 RedPajama2 pretraining steps at 360.540 model TFLOP/s/GPU, below the roughly 400 TFLOP/s/GPU BF16 readiness target, at TP1/PP1/CP1/EP8/ETP1 and MBS1/GBS512 (64 micro-batches per step), sequence length 4096, with NCCL EP, Transformer Engine CUDA graphs over attention and the MoE router and preprocess, and no activation recompute. The recipe builds its model from the Qwen3.5-35B-A3B-Base text config at revision 0f0813072d23, which matches this card&#x27;s language model: 40 layers (30 Gated DeltaNet, 10 gated attention), 256 experts with natural top-8 routing, and one MTP layer. The command warm-starts weights only from a language checkpoint of the card&#x27;s pinned revision: scripts/conversion/extract_qwen35_text_checkpoint.py keeps the language model and its MTP layer, and a GPU import at EP4 writes the Megatron checkpoint. The vision tower is not part of this workload. The data is documents [0, 256498) of the RedPajama2 head_01 shard re-encoded with the Qwen3.5 Base tokenizer, which shares this model&#x27;s vocabulary and merges: 300,001,001 tokens, of which 100 steps read 209,715,200 token slots. The learning rate warms up for 40 steps to 3e-4 and decays (cosine) to 3e-5 at step 100. GBS 512, FP32 gradient reduction without the precision-aware optimizer, and no checkpoint saves differ from the text-pretraining cohort, so this is support verification, not cohort convergence evidence. LM loss is finite from 2.203172 to 2.134898 and MTP loss from 2.582588 to 2.409409, with zero skipped or NaN iterations. Steps 91-100 average 16,299.950 ms, 360.540 model TFLOP/s/GPU, and 16,082.503 token slots/s/GPU, with 124.965 GiB peak allocated and 132.499 GiB peak reserved memory on the last rank (TensorBoard). The persisted post-setup config records the exact runtime. The run used a NeMo nightly base container (2026-12-03) with the pinned Megatron-Core submodule, and the process exits successfully.
 </p>
       </section>
     </article>
@@ -552,30 +552,30 @@ Qwen3.5 observed metrics: {&quot;final_loss&quot;: 0.03088333, &quot;initial_los
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>GB200</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>2026-11-09</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-03</dd></div>
       </dl>
       <section class="verification-recorded-metrics">
         <h5>Recorded metrics</h5>
         <dl class="verification-metric-list">
           <div>
             <dt>Initial loss</dt>
-            <dd>2.209864</dd>
+            <dd>2.208772</dd>
           </div>
           <div>
             <dt>Final loss</dt>
-            <dd>0.9722831</dd>
+            <dd>1.005384</dd>
           </div>
           <div>
             <dt>Step time · last 10 avg</dt>
-            <dd>5,580.560 ms</dd>
+            <dd>5,247.430 ms</dd>
           </div>
           <div>
             <dt>Model throughput · last 10 avg</dt>
-            <dd>67.550 TFLOP/s/GPU</dd>
+            <dd>71.830 TFLOP/s/GPU</dd>
           </div>
           <div>
             <dt>Token throughput · last 10 avg</dt>
-            <dd>2,935.906 tokens/s/GPU</dd>
+            <dd>3,122.290 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -591,7 +591,7 @@ Qwen3.5 observed metrics: {&quot;final_loss&quot;: 0.03088333, &quot;initial_los
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>On 8x GB200, measured at this item&#x27;s Bridge commit, the shared Qwen3.5/Qwen3.6-VL functional recipe completed exactly 100 MedPix SFT steps at TP1/PP1/CP1/EP8/ETP1, MBS1/GBS32, natural routing, HybridEP, no activation recompute, and BF16 gradient reduction. Loss was finite from 2.209864 to 0.9722831 with zero skipped or NaN iterations. Steps 91-100 averaged 5,580.560 ms and 67.550 model TFLOP/s/GPU. The recipe intentionally disables checkpoint output for this bounded functional run; reload/export coverage remains represented by the H100 SFT and sft_export_inference items.
+        <p>On 8x GB200, measured at this item&#x27;s Bridge commit, the shared Qwen3.5/Qwen3.6-VL functional recipe completed exactly 100 MedPix SFT steps at TP1/PP1/CP1/EP8/ETP1, MBS1/GBS32, natural routing, NCCL EP, no activation recompute, and BF16 gradient reduction. Loss was finite from 2.208772 to 1.005384 with zero skipped or NaN iterations. Steps 91-100 averaged 5,247.430 ms and 71.830 model TFLOP/s/GPU. The recipe intentionally disables checkpoint output for this bounded functional run; reload/export coverage remains represented by the H100 SFT and sft_export_inference items. Run on a NeMo nightly base container (2026-12-03), loading an imported-megatron checkpoint written by the hf_to_megatron_gpu command in that container.
 </p>
       </section>
     </article>
@@ -642,7 +642,7 @@ Qwen3.5 observed metrics: {&quot;final_loss&quot;: 0.03088333, &quot;initial_los
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>Qwen3.6 on eight GB300 GPUs at this item&#x27;s Bridge commit: the command above completed all 100 MedPix-VQA SFT steps from the card&#x27;s imported-megatron checkpoint with finite losses and zero skipped or NaN iterations, and step 100 saved the final checkpoint. The persisted runtime config records TP1/PP1/CP1/EP8/ETP1, sequence length 4096 and MBS1/GBS32. Metrics average steps 91-100; token-slot throughput uses 4096 times GBS32 per step. The imported-megatron checkpoint must be produced by the hf_to_megatron_gpu command at this same Bridge commit; a checkpoint imported at the card-wide commit does not load here. At this commit the recipe dispatches MoE tokens with NCCL EP, which has no HybridEP combine-chunk setting, so the command passes no NUM_OF_TOKENS_PER_CHUNK_COMBINE_API override. Run on a NeMo nightly base container (2026-11-16). This verifies bounded full-model SFT, not full convergence.
+        <p>Qwen3.6 on eight GB300 GPUs at this item&#x27;s Bridge commit: the command above completed all 100 MedPix-VQA SFT steps from the card&#x27;s imported-megatron checkpoint with finite losses and zero skipped or NaN iterations, and step 100 saved the final checkpoint. The persisted runtime config records TP1/PP1/CP1/EP8/ETP1, sequence length 4096 and MBS1/GBS32. Metrics average steps 91-100; token-slot throughput uses 4096 times GBS32 per step. The imported-megatron checkpoint must be produced by the hf_to_megatron_gpu import (TP2/EP8) at this same Bridge commit; a checkpoint imported at the card-wide commit uses the previous GPT-based layout and does not load with the Hybrid implementation. At this commit the recipe dispatches MoE tokens with NCCL EP, which has no HybridEP combine-chunk setting, so the command passes no NUM_OF_TOKENS_PER_CHUNK_COMBINE_API override. This verifies bounded full-model SFT, not full convergence.
 
 Supplementary shared-Hybrid-implementation validation only: Qwen/Qwen3.5-35B-A3B, revision 59d61f3ce65a6d9863b86d2e96597125219dc754, NeMo 26.10. These observations do not verify the Qwen3.6 checkpoint. Bridge commit: 3152313c10d1043350edb588c5c87aee9b8389de. Verified on 2026-11-03.
 Executed Qwen3.5 command(s):
@@ -821,30 +821,30 @@ Qwen3.5 observed metrics: {&quot;final_loss&quot;: 1.024277, &quot;initial_loss&
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>GB200</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>2026-07-30</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-03</dd></div>
       </dl>
       <section class="verification-recorded-metrics">
         <h5>Recorded metrics</h5>
         <dl class="verification-metric-list">
           <div>
             <dt>Initial loss</dt>
-            <dd>2.214827</dd>
+            <dd>2.208772</dd>
           </div>
           <div>
             <dt>Final loss</dt>
-            <dd>1.254138</dd>
+            <dd>1.324921</dd>
           </div>
           <div>
             <dt>Step time · last 10 avg</dt>
-            <dd>5,511.530 ms</dd>
+            <dd>7,010.690 ms</dd>
           </div>
           <div>
             <dt>Model throughput · last 10 avg</dt>
-            <dd>68.410 TFLOP/s/GPU</dd>
+            <dd>53.700 TFLOP/s/GPU</dd>
           </div>
           <div>
             <dt>Token throughput · last 10 avg</dt>
-            <dd>2,972.677 tokens/s/GPU</dd>
+            <dd>2,337.002 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -860,7 +860,7 @@ Qwen3.5 observed metrics: {&quot;final_loss&quot;: 1.024277, &quot;initial_loss&
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>On the same 8x GB200 topology and MedPix schedule as the controlled SFT item, LoRA completed exactly 100 finite steps with zero skipped or NaN iterations. The persisted configs differ only in the evidence-output path, the intended PEFT LR/min-LR, and the LoRA block; model, data, topology, batch, schedule, and safety settings match. Step-1 loss 2.214827 differs from SFT&#x27;s 2.212866 by only 0.001961, or 0.088618%, ruling out an initial-forward configuration mismatch. The later loss difference reflects LoRA&#x27;s trainable parameter set and learning rate. Steps 91-100 averaged 5,511.530 ms and 68.410 model TFLOP/s/GPU.
+        <p>On the same 8x GB200 topology and MedPix schedule as the controlled SFT item, LoRA completed exactly 100 finite steps with NCCL EP and zero skipped or NaN iterations. The logged runtime configs differ in the evidence-output path, the intended PEFT LR/min-LR, the LoRA block, and the recipe&#x27;s cross-entropy fusion, vision CUDA graph length, HybridEP preprocessing SM count, dispatch-backward/expert-wgrad overlap, and batched P2P sync; model, data, topology, batch, schedule, and safety settings match. Step-1 loss 2.208772 equals the SFT item&#x27;s step-1 loss in the same container, ruling out an initial-forward configuration mismatch. The later loss difference reflects LoRA&#x27;s trainable parameter set and learning rate. Steps 91-100 averaged 7,010.690 ms and 53.700 model TFLOP/s/GPU. Run on a NeMo nightly base container (2026-12-03), loading an imported-megatron checkpoint written by the hf_to_megatron_gpu command in that container.
 </p>
       </section>
     </article>
@@ -872,30 +872,30 @@ Qwen3.5 observed metrics: {&quot;final_loss&quot;: 1.024277, &quot;initial_loss&
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>GB300</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>2026-11-16</dd></div>
+        <div><dt>Last verified</dt><dd>2026-11-24</dd></div>
       </dl>
       <section class="verification-recorded-metrics">
         <h5>Recorded metrics</h5>
         <dl class="verification-metric-list">
           <div>
             <dt>Initial loss</dt>
-            <dd>2.211639</dd>
+            <dd>2.211273</dd>
           </div>
           <div>
             <dt>Final loss</dt>
-            <dd>1.275493</dd>
+            <dd>1.31927</dd>
           </div>
           <div>
             <dt>Step time · last 10 avg</dt>
-            <dd>4,353.950 ms</dd>
+            <dd>3,732.350 ms</dd>
           </div>
           <div>
             <dt>Model throughput · last 10 avg</dt>
-            <dd>86.580 TFLOP/s/GPU</dd>
+            <dd>100.790 TFLOP/s/GPU</dd>
           </div>
           <div>
             <dt>Token throughput · last 10 avg</dt>
-            <dd>3,763.020 tokens/s/GPU</dd>
+            <dd>4,389.728 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -906,12 +906,14 @@ Qwen3.5 observed metrics: {&quot;final_loss&quot;: 1.024277, &quot;initial_loss&
             <span>Command</span>
             <button type="button" class="verification-copy-command">Copy</button>
           </div>
-          <pre><code class="language-bash">./scripts/training/train.sh --nodes 2 --gpus-per-node 4 --wait --recipe qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config --mode lora --dataset medpix --pretrained_checkpoint work/model-verification/qwen3.6-35b-a3b/imported-megatron/iter_0000000 --max_steps 100 --warmup_iters 10 scheduler.lr_decay_iters=100 &#x27;dataset.source.load_kwargs={revision:69eb219d477ab8699296da1fd6b89beb768042d3}&#x27; &#x27;dataset.source.adapter_kwargs={resized_height:448,resized_width:448}&#x27; dataset.hf_processor_path=Qwen/Qwen3.6-35B-A3B &#x27;dataset.hf_processor_kwargs={revision:995ad96eacd98c81ed38be0c5b274b04031597b0}&#x27; env_vars.NUM_OF_TOKENS_PER_CHUNK_COMBINE_API=64 checkpoint.load=null --save_dir work/model-verification/qwen3.6-35b-a3b/peft/checkpoints --save_interval 100 logger.log_interval=1 logger.log_throughput=true logger.save_config_filepath=work/model-verification/qwen3.6-35b-a3b/peft/resolved-config.yaml</code></pre>
+          <pre><code class="language-bash">./scripts/training/train.sh --nodes 2 --gpus-per-node 4 --wait --recipe qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config --mode lora --dataset medpix --pretrained_checkpoint work/model-verification/qwen3.6-35b-a3b/imported-megatron/iter_0000000 --max_steps 100 --warmup_iters 10 scheduler.lr_decay_iters=100 &#x27;dataset.source.load_kwargs={revision:69eb219d477ab8699296da1fd6b89beb768042d3}&#x27; &#x27;dataset.source.adapter_kwargs={resized_height:448,resized_width:448}&#x27; dataset.hf_processor_path=Qwen/Qwen3.6-35B-A3B &#x27;dataset.hf_processor_kwargs={revision:995ad96eacd98c81ed38be0c5b274b04031597b0}&#x27; train.empty_unused_memory_level=0 checkpoint.load=null --save_dir work/model-verification/qwen3.6-35b-a3b/peft/checkpoints --save_interval 100 logger.log_interval=1 logger.log_throughput=true logger.save_config_filepath=work/model-verification/qwen3.6-35b-a3b/peft/resolved-config.yaml</code></pre>
         </div>
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>Qwen3.6 on eight GB300 GPUs: the command above, loading the card&#x27;s imported-megatron checkpoint, completed all 100 MedPix-VQA LoRA steps with finite losses and zero skipped or NaN iterations, and step 100 saved the adapter checkpoint. The persisted runtime config records TP1/PP1/CP1/EP8/ETP1, sequence length 4096 and MBS1/GBS32. Metrics average steps 91-100; token-slot throughput uses 4096 times GBS32 per step. Run at this card&#x27;s Bridge commit on a NeMo nightly base container (2026-11-16). This verifies bounded adapter training, not full convergence.
+        <p>Qwen3.6 on eight GB300 GPUs at this item&#x27;s Bridge commit: the workload above completed all 100 MedPix-VQA LoRA steps with finite losses and gradient norms, zero skipped or NaN iterations, and an adapter checkpoint saved at step 100. All 592 trainable adapter tensors per rank had finite updates. The saved checkpoint config records TP1/PP1/CP1/EP8/ETP1, sequence length 4096, MBS1/GBS32, seed 1234, and train.empty_unused_memory_level=0. NCCL EP and grouped tensors remain enabled. Retaining the cache avoids repeated release and remapping of expandable CUDA allocations; the maximum PyTorch reserved memory across ranks was 54.416 GiB, excluding allocations owned by external libraries.
+
+Metrics average unprofiled steps 91-100; token-slot throughput is 4096 times GBS32 divided by mean step time and eight GPUs. The run included diagnostic callbacks and profiling earlier in training, outside the reported timing window. The imported-megatron checkpoint must be produced by the hf_to_megatron_gpu import (TP2/EP8) at this same Bridge commit; a checkpoint imported at the card-wide commit uses the previous GPT-based layout and does not load with the Hybrid implementation. The recipe uses NCCL EP, so the command passes no HybridEP NUM_OF_TOKENS_PER_CHUNK_COMBINE_API override. This item was measured with a later NeMo runtime; these results are not established on the card-wide NeMo 26.06 container. These observations verify bounded adapter training; they do not establish full convergence or optimizer/RNG checkpoint resume.
 
 Supplementary shared-Hybrid-implementation validation only: Qwen/Qwen3.5-35B-A3B, revision 59d61f3ce65a6d9863b86d2e96597125219dc754, NeMo 26.10. These observations do not verify the Qwen3.6 checkpoint. Bridge commit: 3152313c10d1043350edb588c5c87aee9b8389de. Verified on 2026-11-03.
 Executed Qwen3.5 command(s):

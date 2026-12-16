@@ -97,7 +97,7 @@ class TestAmaxFanoutMapping:
 
 
 class TestDeriveKvBmmAmaxMap:
-    def test_derives_kv_bmm_amax_mappings_from_qkv_mapping(self):
+    def test_derives_attention_bmm_amax_mappings_from_qkv_mapping(self):
         mapping = QKVMapping(
             megatron_param="decoder.layers.*.self_attention.linear_qkv.weight",
             q="model.layers.*.self_attn.q_proj.weight",
@@ -116,10 +116,14 @@ class TestDeriveKvBmmAmaxMap:
                 "decoder.layers.*.self_attention.core_attention.v_bmm_quantizer._amax",
                 "model.layers.*.self_attn.v_bmm_quantizer._amax",
             ),
+            (
+                "decoder.layers.*.self_attention.core_attention.q_bmm_quantizer._amax",
+                "model.layers.*.self_attn.q_bmm_quantizer._amax",
+            ),
         ]
         assert all(isinstance(mapping, AmaxMapping) for mapping in result)
 
-    def test_derives_kv_bmm_amax_mappings_from_step_qkvg_mapping(self):
+    def test_derives_attention_bmm_amax_mappings_from_step_qkvg_mapping(self):
         mapping = QKVGMapping(
             megatron_param="decoder.layers.*.self_attention.linear_qkv.weight",
             q="model.layers.*.self_attn.q_proj.weight",
@@ -138,6 +142,10 @@ class TestDeriveKvBmmAmaxMap:
             (
                 "decoder.layers.*.self_attention.core_attention.v_bmm_quantizer._amax",
                 "model.layers.*.self_attn.v_bmm_quantizer._amax",
+            ),
+            (
+                "decoder.layers.*.self_attention.core_attention.q_bmm_quantizer._amax",
+                "model.layers.*.self_attn.q_bmm_quantizer._amax",
             ),
         ]
 
@@ -159,6 +167,10 @@ class TestDeriveKvBmmAmaxMap:
             (
                 "language_model.decoder.layers.*.self_attention.core_attention.v_bmm_quantizer._amax",
                 "language_model.model.layers.*.self_attn.v_bmm_quantizer._amax",
+            ),
+            (
+                "language_model.decoder.layers.*.self_attention.core_attention.q_bmm_quantizer._amax",
+                "language_model.model.layers.*.self_attn.q_bmm_quantizer._amax",
             ),
         ]
 

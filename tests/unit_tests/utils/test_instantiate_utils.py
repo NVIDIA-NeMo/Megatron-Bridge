@@ -48,7 +48,7 @@ from megatron.bridge.utils.instantiate_utils import (
 # on NumPy 2 the only remaining alias is rejected earlier by the private-segment rule.
 if hasattr(importlib.import_module("numpy.lib.npyio"), "load"):
     _NUMPY_LOAD_ALIAS = "numpy.lib.npyio.load"
-    _NUMPY_LOAD_ALIAS_ERROR = "resolves to the unsafe target"
+    _NUMPY_LOAD_ALIAS_ERROR = "resolves to the unsafe target|bypass target validation"
 else:
     _NUMPY_LOAD_ALIAS = "numpy.lib._npyio_impl.load"
     _NUMPY_LOAD_ALIAS_ERROR = "private target path segments"
@@ -867,7 +867,11 @@ class TestTargetPrefixValidation:
         "target,error",
         [
             pytest.param(_NUMPY_LOAD_ALIAS, _NUMPY_LOAD_ALIAS_ERROR, id=_NUMPY_LOAD_ALIAS),
-            pytest.param("torch.serialization.load", "resolves to the unsafe target", id="torch.serialization.load"),
+            pytest.param(
+                "torch.serialization.load",
+                "resolves to the unsafe target|bypass target validation",
+                id="torch.serialization.load",
+            ),
         ],
     )
     def test_instantiate_rejects_canonical_aliases_and_dynamic_code_helpers(self, target, error):
@@ -889,7 +893,7 @@ class TestTargetPrefixValidation:
     @pytest.mark.parametrize(
         "target,error",
         [
-            ("torch.serialization.os.system", "is not in the allowlist"),
+            ("torch.serialization.os.system", "is not in the allowlist|not a supported torch configuration target"),
             ("transformers.dynamic_module_utils.os.system", "bypass target validation"),
         ],
     )
@@ -922,7 +926,7 @@ class TestTargetPrefixValidation:
             "name": "safe",
             "unused": {"_target_": "torch.serialization.load", "_call_": False},
         }
-        with pytest.raises(InstantiationException, match="resolves to the unsafe target"):
+        with pytest.raises(InstantiationException, match="resolves to the unsafe target|bypass target validation"):
             instantiate(config)
 
     @pytest.mark.parametrize(
@@ -939,6 +943,30 @@ class TestTargetPrefixValidation:
         config = {"_target_": target, "_args_": ["os."]}
         with pytest.raises(InstantiationException, match="bypass target validation"):
             instantiate(config)
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "megatron.training.config.target_allowlist",
+            "megatron.training.config.TargetAllowlist",
+            "megatron.training.config.TargetAllowlist.add_prefix",
+        ],
+    )
+    def test_instantiate_rejects_target_allowlist_references(self, target):
+        with pytest.raises(
+            InstantiationException,
+            match="bypass target validation|Target allowlist objects cannot be deserialized",
+        ):
+            instantiate({"_target_": target, "_call_": False})
+
+    def test_instantiate_rejects_partial_allowlist_mutator(self):
+        with pytest.raises(InstantiationException, match="bypass target validation"):
+            instantiate({"_target_": "megatron.training.config.target_allowlist.disable", "_partial_": True})
+
+    @pytest.mark.parametrize("method", ["from_auto_config", "load_megatron_model"])
+    def test_instantiate_rejects_trust_bearing_bridge_method_aliases(self, method):
+        with pytest.raises(InstantiationException, match="bypass target validation"):
+            instantiate({"_target_": f"megatron.bridge.AutoBridge.{method}", "_call_": False})
 
     def test_instantiate_rejects_private_target_segments(self):
         """Test that configs cannot reach private target attributes."""
