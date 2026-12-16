@@ -79,6 +79,26 @@ class TestDiffusionGemmaParity:
         assert "text_long_prompt" in report["cases"]
 
     @pytest.mark.run_only_on("GPU")
+    def test_combined_objective_parity_with_full_recompute(self, tmp_path):
+        """Full activation recomputation (the 26B recipe setting) replays the same function."""
+        report_path = tmp_path / "parity_recompute.json"
+        _torchrun(
+            1,
+            "toy_training_parity.py",
+            "--variant",
+            "base-sft",
+            "--encoder-loss-weight",
+            "1",
+            "--recompute",
+            "full",
+            "--output",
+            str(report_path),
+        )
+        report = json.loads(report_path.read_text())
+        assert report["passed"]
+        assert report["recompute"] == "full"
+
+    @pytest.mark.run_only_on("GPU")
     @pytest.mark.parametrize("tp,ep", [(2, 1), (1, 2)], ids=["TP2", "EP2"])
     def test_model_parallel_parity(self, tmp_path, tp, ep):
         """Check TP/EP gradient reduction against the unsharded reference."""

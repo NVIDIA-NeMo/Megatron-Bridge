@@ -497,6 +497,32 @@ class AdapterAttributes:
     replicate_adapter: bool = False
 
 
+def _packed_expert_linear_parallel_mode(module: nn.Module) -> str | None:
+    """Return ``"column"`` / ``"row"`` for a packed NVFP4 grouped expert linear, ``None`` for other modules."""
+    # Imported lazily: megatron.bridge.models imports this module through the conversion bridges.
+    from megatron.bridge.models.common.nvfp4_grouped_linear import NVFP4GroupedLinear
+
+    if isinstance(module, NVFP4GroupedLinear):
+        return module.parallel_mode
+    return None
+
+
+def is_packed_expert_linear(module: nn.Module) -> bool:
+    """Return whether ``module`` is a packed NVFP4 grouped expert linear (codes and scales instead of a weight)."""
+    return _packed_expert_linear_parallel_mode(module) is not None
+
+
+def adapter_params_dtype(module: nn.Module) -> torch.dtype:
+    """Return the dtype a LoRA adapter on ``module`` trains in.
+
+    TE and Megatron linears train their adapter in their weight dtype. A packed NVFP4 grouped expert linear stores
+    ``uint8`` codes and ``float8_e4m3fn`` / ``float32`` scales, so its adapter uses the model's parameter dtype.
+    """
+    if _packed_expert_linear_parallel_mode(module) is not None:
+        return module.config.params_dtype
+    return next(module.parameters()).dtype
+
+
 def get_adapter_attributes_from_linear(
     m: nn.Module,
     is_expert: bool = False,
@@ -561,7 +587,17 @@ def get_adapter_attributes_from_linear(
             1,
         ),
     )
-    if isinstance(m, TopKRouter):
+    packed_parallel_mode = _packed_expert_linear_parallel_mode(m)
+    if packed_parallel_mode == "column":
+        # Packed NVFP4 grouped experts expose TE's local in/out geometry; the adapter trains in bf16 on top.
+        input_is_parallel = False
+        in_features = m.in_features
+        out_features = m.out_features * tp_size
+    elif packed_parallel_mode == "row":
+        input_is_parallel = True
+        in_features = m.in_features * tp_size
+        out_features = m.out_features
+    elif isinstance(m, TopKRouter):
         input_is_parallel = False
         in_features = m.weight.shape[1]
         out_features = m.weight.shape[0]

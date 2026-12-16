@@ -55,6 +55,7 @@ from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_utils import PreTrainedModel
 
 from megatron.bridge.models.common import ModelConfigOverrideMixin
+from megatron.bridge.models.common.nvfp4_grouped_linear import PACKED_EXPERT_PARAM_PREFIXES
 from megatron.bridge.models.conversion import quantization_utils
 from megatron.bridge.models.conversion.fp8_export import (
     FP8ExportLayout,
@@ -417,6 +418,9 @@ def _get_ep_group(megatron_model: MegatronModule | List[MegatronModule] | None):
     return parallel_state.get_expert_model_parallel_group()
 
 
+_PACKED_EXPERT_PARAM_RE = re.compile(r"\.(" + "|".join(PACKED_EXPERT_PARAM_PREFIXES) + r")\d+(?=$|\.)")
+
+
 def _megatron_local_name_to_global(
     models: MegatronModule | List[MegatronModule],
     config: TransformerConfig,
@@ -477,6 +481,10 @@ def _megatron_local_name_to_global(
             param_name = _update_grouped_expert_number(param_name, "weight")
         elif re.search(r"\.bias\d+(?=$|\.)", param_name):
             param_name = _update_grouped_expert_number(param_name, "bias")
+        # Packed NVFP4 experts keep three numbered parameters per expert
+        # (weight_packed0, weight_block_scale0, weight_global_scale0).
+        elif packed_match := _PACKED_EXPERT_PARAM_RE.search(param_name):
+            param_name = _update_grouped_expert_number(param_name, packed_match.group(1))
 
     return param_name
 
@@ -594,6 +602,19 @@ class MegatronModelBridge(
     # the scale companions of quantized source weights. A bridge that quantizes such weights back on its
     # default export writes these keys there, so strict saving ignores them for plain exports only.
     PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ("_scale_inv",)
+
+    def validate_hf_export(self, megatron_model: List[MegatronModel]) -> None:
+        """Check that ``megatron_model`` can be exported to HuggingFace before the export starts.
+
+        Called on every rank at the beginning of :meth:`stream_weights_megatron_to_hf` (and therefore of the
+        grouped ModelOpt export), before the conversion tasks are built and before any collective. Bridges whose
+        models cannot be written back to the HF layout in some configuration raise ``NotImplementedError`` here.
+        The pipeline stages of a model enter the export's collectives together, so an override must decide from
+        state every stage shares (the model config), not from the modules of the current stage.
+
+        Args:
+            megatron_model: Unwrapped Megatron model chunks (one per virtual pipeline stage).
+        """
 
     def hf_export_ignored_source_keys(self, hf_pretrained: Any, source_keys: Iterable[str]) -> Iterable[str]:
         """Source checkpoint tensors that this bridge never writes back on export.
@@ -2033,6 +2054,8 @@ class MegatronModelBridge(
             megatron_model = [megatron_model]
 
         unwrapped_model_list = unwrap_model(megatron_model)
+        # Refuse unexportable models on every rank before the task build's cross-pipeline collective.
+        self.validate_hf_export(unwrapped_model_list)
         self.hf_pretrained = hf_pretrained
         self.hf_config = hf_pretrained.config if hasattr(hf_pretrained, "config") else hf_pretrained
 

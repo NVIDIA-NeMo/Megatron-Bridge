@@ -40,10 +40,34 @@ are not consumed by those components. The standalone permutation-fusion flag
 is not consumed by HybridEP dispatch. The library recipe therefore retains
 BF16 and full-block recomputation instead of advertising inactive flags.
 
-The separate performance recipe `kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config`
-is unchanged from Ze Yang’s [#7066](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7066).
-It requires the pinned MCore `dev` stack and uses MXFP8, MoK, FLA attention
-residuals and Muon for a 24-block, random-init mock-data proxy with forced routing.
+The separate native-Hybrid performance recipes require the pinned MCore `dev`
+stack, MoK, FLA attention residuals and compatible Emerging-Optimizers. Both use
+8K sequences, GBS2048/MBS1, TP1/EP64/CP1, MXFP8 and Muon with chunked optimizer
+state offload. Random initialization, mock data and forced balanced expert
+routing make these performance benchmarks rather than convergence recipes.
+
+| Performance recipe | GPUs | Trunk | Pipeline | MTP |
+| --- | --- | --- | --- | --- |
+| `kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config` | 64 GB300 | 24 full-width blocks | PP1 | Disabled |
+| `kimi_k3_pretrain_256gpu_gb300_fp8mx_config` | 256 GB300 | 93 blocks | PP4 | 1 layer |
+
+The proxy originated in Ze Yang's [#7066](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7066).
+Its ordinary PP1 schedule does not establish full-model memory fit or throughput.
+The full recipe splits the trunk into 24/24/24/21 blocks across four pipeline
+stages and places MTP on the last stage. Keep each EP64 group within one NVLink
+domain, using 16 nodes with four GB300 GPUs each.
+
+After `./scripts/switch_mcore.sh dev` and provisioning the optional dependencies,
+launch the full benchmark through the standard training entry point:
+
+```bash
+./scripts/training/train.sh --nodes 64 --gpus-per-node 4 \
+  --recipe kimi_k3_pretrain_256gpu_gb300_fp8mx_config --mode pretrain \
+  --max_steps 20 scheduler.lr_decay_iters=50 scheduler.lr_warmup_iters=0
+```
+
+Use the cluster's supported launcher and topology allocation options. For a
+20-step performance sample, discard steps 1–10 and measure steps 11–20.
 
 **Conversion scope:** language-backbone import/export, including MXFP4 expert
 conversion and unchanged multimodal-weight passthrough during export.

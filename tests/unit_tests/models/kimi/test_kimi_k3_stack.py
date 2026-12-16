@@ -7,11 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.utils import WrappedTensor
 from torch import nn
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from megatron.bridge.models.kimi.kimi_k3_ops import KimiRMSNorm
-from megatron.bridge.models.kimi.kimi_k3_pipeline import unpack_stage_boundary
+from megatron.bridge.models.kimi.kimi_k3_pipeline import bank_num_rows, pack_stage_boundary, unpack_stage_boundary
 from megatron.bridge.models.kimi.modeling_kimi_k3 import stack as stack_module
 
 
@@ -182,3 +183,47 @@ def test_snapshot_bank_grows_only_at_attention_residual_boundaries(cpu_stack_bui
         else:
             assert bank is previous
         assert bank.requires_grad
+
+
+@pytest.mark.parametrize("offset", [0, 3])
+def test_wrapped_input_preserves_outputs_gradients_and_stage_selection(cpu_stack_builders, offset):
+    torch.manual_seed(123)
+    model = _stack(offset=offset, blocks=6 - offset)
+    source = torch.randn(3, 2, 8)
+    if offset:
+        bank = torch.randn(3, 2, bank_num_rows(offset, model.config.kimi_attn_res_block_size), 8)
+        source = pack_stage_boundary(source, bank)
+    plain = source.detach().clone().requires_grad_()
+    wrapped_source = source.detach().clone().requires_grad_()
+    if offset:
+        model.set_input_tensor(plain)
+    expected = model(plain if not offset else None)
+    cotangent = torch.randn_like(expected)
+    (expected * cotangent).sum().backward()
+    expected_gradients = {
+        name: parameter.grad.detach().clone() if parameter.grad is not None else None
+        for name, parameter in model.named_parameters()
+    }
+    model.zero_grad(set_to_none=True)
+
+    wrapped = WrappedTensor(wrapped_source)
+    if offset:
+        model.set_input_tensor(wrapped)
+        ignored = WrappedTensor(torch.full_like(source, float("nan")))
+        actual = model(ignored)
+        # A later pipeline stage must consume its stored input, not the argument.
+        assert torch.isnan(ignored.unwrap()).all()
+    else:
+        actual = model(wrapped)
+    with pytest.raises(RuntimeError, match="already been unwrapped"):
+        wrapped.unwrap()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    (actual * cotangent).sum().backward()
+    torch.testing.assert_close(wrapped_source.grad, plain.grad, rtol=0, atol=0)
+    assert torch.isfinite(actual).all() and torch.isfinite(wrapped_source.grad).all()
+    for name, parameter in model.named_parameters():
+        expected_gradient = expected_gradients[name]
+        assert (parameter.grad is None) == (expected_gradient is None), name
+        if expected_gradient is not None:
+            assert torch.isfinite(parameter.grad).all(), name
+            torch.testing.assert_close(parameter.grad, expected_gradient, rtol=0, atol=0, msg=name)

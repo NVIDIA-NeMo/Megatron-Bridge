@@ -48,6 +48,7 @@ def test_quantized_resume_requires_successful_main_parameter_restore(
     cfg.peft = None
     cfg.scheduler.override_opt_param_scheduler = override
     cfg.optimizer.lr, cfg.optimizer.min_lr = 0.02, 0.002
+    cfg.optimizer.optimizer = "adam"
     cfg.optimizer.use_distributed_optimizer = distributed
     cfg.optimizer.use_layer_wise_distributed_optimizer = False
     fixtures["mock_model"][0].hide_loss_modules.return_value = nullcontext()
