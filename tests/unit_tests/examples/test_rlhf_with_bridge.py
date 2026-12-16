@@ -155,3 +155,31 @@ def test_rlhf_loss_has_no_prompt_token_gradient() -> None:
 
     assert torch.count_nonzero(logits.grad[:, :2]) == 0
     assert torch.count_nonzero(logits.grad[:, 2:4]) > 0
+
+
+def test_rlhf_model_construction_forwards_pretrained_hook() -> None:
+    build_model = next(
+        statement
+        for statement in _main_function().body
+        if isinstance(statement, ast.Assign)
+        and isinstance(statement.value, ast.Call)
+        and isinstance(statement.value.func, ast.Name)
+        and statement.value.func.id == "get_model"
+    )
+
+    def hook(models):
+        return models
+
+    cfg = SimpleNamespace(
+        model=SimpleNamespace(pre_wrap_hook=hook),
+        ddp=object(),
+        dist=SimpleNamespace(use_torch_fsdp2=False),
+        rng=SimpleNamespace(data_parallel_random_init=False),
+    )
+
+    def get_model(*_args, pre_wrap_hook=None, **_kwargs):
+        assert pre_wrap_hook is hook
+        return [object()]
+
+    snippet = ast.Module(body=[build_model], type_ignores=[])
+    exec(compile(snippet, str(_SCRIPT), "exec"), dict(cfg=cfg, get_model=get_model, pg_collection=object()))
