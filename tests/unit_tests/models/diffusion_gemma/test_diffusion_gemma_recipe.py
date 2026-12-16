@@ -70,6 +70,7 @@ def test_recipe_has_trainable_ep8_distributed_optimizer_and_explicit_splits(monk
     assert cfg.dataset.train_path == "train.jsonl"
     assert cfg.dataset.validation_path == "validation.jsonl"
     assert cfg.dataset.test_path == "test.jsonl"
+    assert cfg.dataset.pad_to_multiple_of == 8
     assert cfg.checkpoint.pretrained_checkpoint is None  # HF hook, not an invalid HF path masquerading as MCore
     assert cfg.checkpoint.ckpt_format == "torch_dist"
     assert cfg.mixed_precision == "bf16_mixed"
@@ -80,6 +81,7 @@ def test_recipe_defaults_to_synthetic_data(monkeypatch):
     cfg = diffusion_gemma_26b_sft_config()
     assert calls == [True]
     assert isinstance(cfg.dataset, MockDiffusionGemmaDatasetConfig)
+    assert cfg.dataset.pad_to_multiple_of == 8
 
 
 @pytest.mark.parametrize("split", ["validation_path", "test_path"])

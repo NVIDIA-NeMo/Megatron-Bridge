@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import os
+import runpy
+import sys
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +25,42 @@ from megatron.bridge.training.inprocess_restart import inprocess_restart, maybe_
 from megatron.bridge.training.state import GlobalState
 
 
+@pytest.mark.unit
+def test_training_without_inprocess_module(monkeypatch):
+    """NVRx 0.7.1 removed the restart module used by earlier releases."""
+    from megatron.bridge.training import inprocess_restart as restart_module
+    from megatron.bridge.training import pretrain as pretrain_module
+
+    monkeypatch.setitem(sys.modules, "nvidia_resiliency_ext.inprocess", None)
+    # Execute fresh module bodies even if another test already imported them.
+    train_fn = runpy.run_path(pretrain_module.__file__)["pretrain"]
+    restart = runpy.run_path(restart_module.__file__)
+    maybe_wrap = restart["maybe_wrap_for_inprocess_restart"]
+    restart_directly = restart["inprocess_restart"]
+    config = InProcessRestartConfig(enabled=False)
+    state = MagicMock(spec=GlobalState)
+
+    with patch("torch.distributed.TCPStore") as store:
+        assert maybe_wrap(train_fn, config, state) == (train_fn, None)
+        config.enabled = True
+        with pytest.raises(RuntimeError, match="nvidia-resiliency-ext 0.7.1"):
+            maybe_wrap(train_fn, config, state)
+        with pytest.raises(RuntimeError, match="nvidia-resiliency-ext 0.7.1"):
+            restart_directly(train_fn, config, state)
+        store.assert_not_called()
+
+
+@pytest.fixture
+def legacy_inprocess():
+    """Run legacy backend tests only where NVRx still supplies that backend."""
+    pytest.importorskip(
+        "nvidia_resiliency_ext.inprocess",
+        reason="NVRx 0.7.1 removed in-process restart; absence is covered separately",
+        exc_type=ModuleNotFoundError,
+    )
+
+
+@pytest.mark.usefixtures("legacy_inprocess")
 class TestInProcessRestart:
     """Test cases for the inprocess_restart function."""
 
@@ -433,6 +471,7 @@ class TestInProcessRestart:
             mock_warn.assert_not_called()
 
 
+@pytest.mark.usefixtures("legacy_inprocess")
 class TestAbortCheckpoint:
     """Test cases for the AbortCheckpoint class functionality."""
 
@@ -596,6 +635,7 @@ class TestAbortCheckpoint:
         assert result == mock_frozen_state
 
 
+@pytest.mark.usefixtures("legacy_inprocess")
 class TestAdapterFunction:
     """Test cases for the _adapter function behavior."""
 
@@ -719,6 +759,7 @@ class TestMaybeWrapForInProcessRestart:
             patch.dict(
                 os.environ, {"MASTER_ADDR": "localhost", "MASTER_PORT": "29500", "WORLD_SIZE": "2", "RANK": "0"}
             ),
+            patch("megatron.bridge.training.inprocess_restart._require_inprocess") as require_inprocess,
             patch("torch.distributed.TCPStore") as mock_tcp_store,
             patch("megatron.bridge.training.inprocess_restart.inprocess_restart") as mock_inprocess_restart,
         ):
@@ -729,6 +770,7 @@ class TestMaybeWrapForInProcessRestart:
             mock_inprocess_restart.return_value = mock_wrapped_fn
 
             result_fn, result_store = maybe_wrap_for_inprocess_restart(mock_train_fn, mock_config, mock_state)
+            require_inprocess.assert_called_once_with()
 
             # Verify TCPStore creation
             mock_tcp_store.assert_called_once_with(
@@ -758,6 +800,7 @@ class TestMaybeWrapForInProcessRestart:
             patch.dict(
                 os.environ, {"MASTER_ADDR": "localhost", "MASTER_PORT": "29500", "WORLD_SIZE": "4", "RANK": "2"}
             ),
+            patch("megatron.bridge.training.inprocess_restart._require_inprocess") as require_inprocess,
             patch("torch.distributed.TCPStore") as mock_tcp_store,
             patch("megatron.bridge.training.inprocess_restart.inprocess_restart") as mock_inprocess_restart,
         ):
@@ -768,6 +811,7 @@ class TestMaybeWrapForInProcessRestart:
             mock_inprocess_restart.return_value = mock_wrapped_fn
 
             result_fn, result_store = maybe_wrap_for_inprocess_restart(mock_train_fn, mock_config, mock_state)
+            require_inprocess.assert_called_once_with()
 
             # Verify TCPStore creation with is_master=False
             mock_tcp_store.assert_called_once_with(
@@ -799,6 +843,7 @@ class TestMaybeWrapForInProcessRestart:
                     # WORLD_SIZE and RANK not set, should use defaults
                 },
             ),
+            patch("megatron.bridge.training.inprocess_restart._require_inprocess") as require_inprocess,
             patch("torch.distributed.TCPStore") as mock_tcp_store,
             patch("megatron.bridge.training.inprocess_restart.inprocess_restart") as mock_inprocess_restart,
         ):
@@ -809,6 +854,7 @@ class TestMaybeWrapForInProcessRestart:
             mock_inprocess_restart.return_value = mock_wrapped_fn
 
             result_fn, result_store = maybe_wrap_for_inprocess_restart(mock_train_fn, mock_config, mock_state)
+            require_inprocess.assert_called_once_with()
 
             # Verify TCPStore creation with default values
             mock_tcp_store.assert_called_once_with(

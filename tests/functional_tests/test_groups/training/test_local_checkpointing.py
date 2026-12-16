@@ -120,6 +120,7 @@ def _make_config(
     non_persistent_save_interval: int | None = None,
     most_recent_k: int = -1,
     load_dir: str | None = None,
+    optimizer: str = "adam",
 ) -> ConfigContainer:
     """Build a ConfigContainer for local-checkpoint testing.
 
@@ -141,7 +142,7 @@ def _make_config(
         ),
         validation=ValidationConfig(eval_interval=1000, eval_iters=2),
         optimizer=OptimizerConfig(
-            optimizer="adam",
+            optimizer=optimizer,
             bf16=True,
             fp16=False,
             adam_beta1=0.9,
@@ -211,7 +212,8 @@ class TestLocalCheckpointing:
     """Functional tests for local (non-persistent) checkpointing."""
 
     @pytest.mark.run_only_on("GPU")
-    def test_local_checkpoint_save_and_resume(self, tmp_path):
+    @pytest.mark.parametrize("optimizer", ["adam", "muon"])
+    def test_local_checkpoint_save_and_resume(self, tmp_path, optimizer):
         """Verify that training can save a local checkpoint and then
         resume from it, restoring the correct iteration and training
         counters.  No global checkpoint is involved.
@@ -236,6 +238,7 @@ class TestLocalCheckpointing:
                 checkpoint_dir=checkpoint_dir,
                 local_ckpt_dir=local_ckpt_dir,
                 tensorboard_dir=tensorboard_dir,
+                optimizer=optimizer,
                 train_iters=5,
                 non_persistent_save_interval=5,
             )
@@ -250,6 +253,7 @@ class TestLocalCheckpointing:
                 checkpoint_dir=checkpoint_dir,
                 local_ckpt_dir=local_ckpt_dir,
                 tensorboard_dir=tensorboard_dir,
+                optimizer=optimizer,
                 train_iters=10,
                 non_persistent_save_interval=5,
                 load_dir=checkpoint_dir,

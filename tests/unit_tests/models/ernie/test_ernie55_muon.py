@@ -343,14 +343,15 @@ def _find_muon(optimizer):
 
 
 @pytest.mark.skipif(not emerging_optimizers.HAVE_EMERGING_OPTIMIZERS, reason="needs the emerging-optimizers package")
-def test_megatron_core_optimizer_setup_splits_the_reference_blocks(pg_collection, monkeypatch):
+@pytest.mark.parametrize("split_qkv", [True, False], ids=["split", "whole"])
+def test_megatron_core_optimizer_setup_splits_the_reference_blocks(pg_collection, monkeypatch, split_qkv):
     """Megatron-Core's real optimizer setup, with the recipes' flags, tags exactly our weights and splits them.
 
     ``_get_megatron_emerging_optimizer`` runs its own tagging loop (``optimizer/__init__.py``), which the
     layer-wise distributed optimizer shares; the non-layer-wise wrapper keeps this CPU test free of DDP
-    buffers. Then one ``TensorParallelMuon.step`` from zero momentum (no weight decay) moves every Muon
-    weight by ``-lr`` times its orthogonalized effective gradient: block by block for our weights (with
-    each block's own scale), as a whole matrix for every other weight.
+    buffers. Then two ``TensorParallelMuon.step`` calls (no weight decay) move every Muon
+    weight by ``-lr`` times its orthogonalized effective gradient: block by block for our weights
+    when splitting is enabled (with each block's own scale), as a whole matrix otherwise.
 
     CPU stand-ins replace only what needs a GPU and plays no part in the split: ``FP32Optimizer``'s
     loss-scale tensor (allocated on CUDA) and the fused Adam of the scalar groups (Megatron-Core's own
@@ -383,7 +384,7 @@ def test_megatron_core_optimizer_setup_splits_the_reference_blocks(pg_collection
         weight_decay=0.0,
         bf16=False,
         use_distributed_optimizer=False,
-        muon_split_qkv=True,
+        muon_split_qkv=split_qkv,
         muon_split_qkv_per_head=False,
         muon_split_mla_qkv=False,
         muon_tp_mode="blockwise",
@@ -412,27 +413,29 @@ def test_megatron_core_optimizer_setup_splits_the_reference_blocks(pg_collection
     muon_params = [param for group in muon.param_groups for param in group["params"]]
     assert {names[param] for param in muon_params} >= set(expected)
     generator = torch.Generator().manual_seed(5)
-    before = {}
-    for param in muon_params:
-        param.grad = torch.randn(param.shape, generator=generator, dtype=param.dtype)
-        before[param] = param.detach().clone()
-    muon.step()
-
+    expected_buffers = {param: torch.zeros_like(param) for param in muon_params}
     momentum = muon.param_groups[0]["momentum"]
     lr = muon.param_groups[0]["lr"]
-    for param in muon_params:
-        name = names[param]
-        buffer = torch.zeros_like(param.grad).lerp_(param.grad, 1 - momentum)
-        effective = param.grad.lerp(buffer, momentum) if muon.nesterov else buffer
-        if name in expected:
-            update = torch.cat(
-                [
-                    muon.scaled_orthogonalize_fn(block, tp_group=None)
-                    for block in torch.split(effective, expected[name], dim=0)
-                ],
-                dim=0,
-            )
-        else:
-            update = muon.scaled_orthogonalize_fn(effective, tp_group=None)
-        torch.testing.assert_close(param.detach(), before[param] - lr * update, rtol=1e-5, atol=1e-6, msg=name)
-        param.grad = None
+    for _ in range(2):
+        before = {}
+        for param in muon_params:
+            param.grad = torch.randn(param.shape, generator=generator, dtype=param.dtype)
+            before[param] = param.detach().clone()
+        muon.step()
+
+        for param in muon_params:
+            name = names[param]
+            buffer = expected_buffers[param].lerp_(param.grad, 1 - momentum)
+            effective = param.grad.lerp(buffer, momentum) if muon.nesterov else buffer
+            if split_qkv and name in expected:
+                update = torch.cat(
+                    [
+                        muon.scaled_orthogonalize_fn(block, tp_group=None)
+                        for block in torch.split(effective, expected[name], dim=0)
+                    ],
+                    dim=0,
+                )
+            else:
+                update = muon.scaled_orthogonalize_fn(effective, tp_group=None)
+            torch.testing.assert_close(param.detach(), before[param] - lr * update, rtol=1e-5, atol=1e-6, msg=name)
+            param.grad = None

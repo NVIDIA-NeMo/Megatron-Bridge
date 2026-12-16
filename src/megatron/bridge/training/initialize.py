@@ -331,8 +331,10 @@ def destroy_global_state() -> None:
     model parallel groups, and the rerun state machine.
     """
     from megatron.core.rerun_state_machine import destroy_rerun_state_machine
+    from megatron.core.transformer.moe.moe_logging import destroy_moe_metrics_tracker
 
     reset_dsa_metric_tracker()
+    destroy_moe_metrics_tracker()
     destroy_num_microbatches_calculator()
     parallel_state.destroy_global_memory_buffer()
     parallel_state.destroy_model_parallel()

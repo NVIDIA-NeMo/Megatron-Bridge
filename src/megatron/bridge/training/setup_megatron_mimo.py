@@ -30,7 +30,7 @@ from megatron.bridge.training.megatron_mimo_parallel_utils import (
 )
 from megatron.bridge.training.state import GlobalState
 from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists, is_hf_checkpoint_dir
-from megatron.bridge.training.utils.optimizer_utils import uses_layer_wise_optimizer
+from megatron.bridge.training.utils.optimizer_utils import uses_layer_wise_optimizer, uses_padded_layer_wise_layout
 
 
 if TYPE_CHECKING:
@@ -192,7 +192,7 @@ def setup_megatron_mimo(
 
     megatron_mimo_provider = cfg.model
     if use_layer_wise_param_layout is None:
-        use_layer_wise_param_layout = getattr(cfg.optimizer, "use_layer_wise_param_layout", False)
+        use_layer_wise_param_layout = uses_padded_layer_wise_layout(cfg.optimizer)
     model, megatron_mimo_infra = build_megatron_mimo_model(
         megatron_mimo_provider,
         ddp_config=cfg.ddp,

@@ -117,14 +117,21 @@ def test_topology_change_checks_source_and_target_optimizer_state(
 
     build_state = Mock(side_effect=ReachedStateConstruction)
     monkeypatch.setattr(checkpointing, "generate_state_dict", build_state)
-    rejected = (
+    legacy_rejected = resume_mode == "optimizer" and runtime_distopt and not saved_distopt
+    rejected = legacy_rejected or (
         resume_mode == "optimizer"
         and (runtime_distopt or saved_distopt or declared_distopt != "neither")
         and sharding_type == "dp_reshardable"
     )
     with pytest.raises(
         RuntimeError if rejected else ReachedStateConstruction,
-        match=r"dp_reshardable.*checkpoint\.dist_ckpt_optim_fully_reshardable=True" if rejected else None,
+        match=(
+            "legacy layer-wise optimizer format"
+            if legacy_rejected
+            else r"dp_reshardable.*checkpoint\.dist_ckpt_optim_fully_reshardable=True"
+        )
+        if rejected
+        else None,
     ):
         checkpointing._load_checkpoint_from_path(
             "checkpoint", SimpleNamespace(cfg=cfg), [SimpleNamespace()], optimizer, None, pg_collection=Mock()
