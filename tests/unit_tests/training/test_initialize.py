@@ -744,6 +744,7 @@ def test_initialize_megatron_skips_dataset_helpers_when_dataset_is_none(has_data
     cfg.dataset = Mock() if has_dataset else None
 
     with (
+        patch("megatron.bridge.training.initialize.get_rank_safe", return_value=0),
         patch("megatron.bridge.training.initialize.init_num_microbatches_calculator"),
         patch("megatron.bridge.training.initialize.init_rerun_state"),
         patch("megatron.bridge.training.initialize.torch_dist_init", return_value=None),
