@@ -19,14 +19,29 @@ import warnings
 from datetime import timedelta
 from typing import Callable, Optional
 
-import nvidia_resiliency_ext.inprocess as inprocess
 import torch
 
 from megatron.bridge.training.config import InProcessRestartConfig
 from megatron.bridge.training.state import GlobalState
 
 
+try:
+    import nvidia_resiliency_ext.inprocess as inprocess
+except ModuleNotFoundError as error:
+    if error.name != "nvidia_resiliency_ext.inprocess":
+        raise
+    inprocess = None
+
+
 logger: logging.Logger = logging.getLogger(__name__)
+
+
+def _require_inprocess() -> None:
+    if inprocess is None:
+        raise RuntimeError(
+            "In-process restart requires nvidia_resiliency_ext.inprocess, which was removed in "
+            "nvidia-resiliency-ext 0.7.1. Disable in-process restart or use a supported restart implementation."
+        )
 
 
 def inprocess_restart(train_fn: Callable, config: InProcessRestartConfig, global_state: GlobalState) -> Callable:
@@ -41,6 +56,8 @@ def inprocess_restart(train_fn: Callable, config: InProcessRestartConfig, global
     Returns:
         The wrapped training function.
     """
+
+    _require_inprocess()
 
     if "TORCH_CPP_LOG_LEVEL" not in os.environ or os.environ["TORCH_CPP_LOG_LEVEL"] not in (
         "error",
@@ -214,6 +231,8 @@ def maybe_wrap_for_inprocess_restart(
 
     if not config.enabled:
         return train_fn, None
+
+    _require_inprocess()
 
     # Create the coordination TCPStore first
     store = torch.distributed.TCPStore(

@@ -89,7 +89,7 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
     validate_ernie55_config,
     validate_ernie55_hca_config,
 )
-from tests.unit_tests.models.ernie.ernie55_test_utils import cpu_current_device
+from tests.unit_tests.models.ernie.ernie55_test_utils import cpu_current_device, patch_cpu_rotary
 
 
 logger = logging.getLogger(__name__)
@@ -235,6 +235,7 @@ def pg_collection(tmp_path_factory):
             # RoPE tables and the compressor APE are allocated on torch.cuda.current_device(); these tests
             # run on CPU even when a GPU is present (torch's own callers still see the GPU).
             patch.setattr(torch.cuda, "current_device", cpu_current_device)
+            patch_cpu_rotary(patch)
             # DSv4 accepts only TELinear for the q down-projection; without TE that name is None.
             patch.setattr(dsv4, "TELinear", _DuplicatedLinear)
             # The weightless query RMS norm is torch.compile'd; run the same expression eagerly.
@@ -907,6 +908,7 @@ class TestRope:
         """
         # Both embeddings move their frequencies to torch.cuda.current_device() on first use.
         monkeypatch.setattr(torch.cuda, "current_device", cpu_current_device)
+        patch_cpu_rotary(monkeypatch)
         dim, base, positions = 64, 160000.0, 8192
         plain = RotaryEmbedding(dim, rotary_percent=1.0, rotary_base=base, use_cpu_initialization=True)
         table = plain(positions).view(positions, dim)
@@ -1304,6 +1306,24 @@ def _spec_equal(a: object, b: object) -> bool:
 
 
 class TestStackSpec:
+    def test_grouped_output_projection_keeps_the_matrix_parameter(self) -> None:
+        from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+
+        from megatron.bridge.models.ernie.modeling_ernie55.stack_spec import _copy_spec_tree, _ernie55_hca_layer_spec
+
+        upstream = _copy_spec_tree(hybrid_stack_spec.submodules.csa_qk_layernorm_layer, {})
+        if not hasattr(upstream.submodules.self_attention.submodules, "linear_o_group_proj"):
+            pytest.skip("Megatron-Core has only the legacy grouped output projection")
+
+        # Simulate a newer TE selection even when the test environment does not provide BatchedLinear.
+        class BatchedProjection:
+            pass
+
+        upstream.submodules.self_attention.submodules.linear_o_group_proj = BatchedProjection
+        adapted = _ernie55_hca_layer_spec(upstream)
+        assert adapted.submodules.self_attention.submodules.linear_o_group_proj is None
+        assert upstream.submodules.self_attention.submodules.linear_o_group_proj is BatchedProjection
+
     def test_h_slots_get_the_ernie_h_layer(self):
         from megatron.core.extensions.transformer_engine import TELinear, TENorm
         from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -1324,6 +1344,8 @@ class TestStackSpec:
             assert attention.module is Ernie55HCASelfAttention, slot
             assert isinstance(attention.submodules, Ernie55HCASelfAttentionSubmodules), slot
             assert attention.submodules.linear_output_gate is TELinear
+            if hasattr(attention.submodules, "linear_o_group_proj"):
+                assert attention.submodules.linear_o_group_proj is None
             # Every RMSNorm is TENorm, or the reference arithmetic under ernie_reference_rmsnorm.
             assert _spec_equal(attention.submodules.q_layernorm, ernie55_rmsnorm(TENorm))
             assert _spec_equal(attention.submodules.kv_layernorm, ernie55_rmsnorm(TENorm))

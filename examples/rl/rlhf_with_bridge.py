@@ -308,6 +308,7 @@ def main() -> None:
         overlap_param_gather_with_optimizer_step=False,
         use_torch_fsdp2=cfg.dist.use_torch_fsdp2,
         data_parallel_random_init=cfg.rng.data_parallel_random_init,
+        pre_wrap_hook=cfg.model.pre_wrap_hook,
         pg_collection=pg_collection,
     )
     model = model_list[0]

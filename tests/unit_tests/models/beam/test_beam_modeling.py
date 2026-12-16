@@ -83,7 +83,8 @@ class TestConfigValidation:
     def test_fields_default_off(self):
         config = _config(**ATTN)
         for name in modeling_beam.BEAM_FEATURE_FIELDS:
-            assert getattr(config, name) is False, name
+            expected = "bf16" if name == "expert_weight_format" else False
+            assert getattr(config, name) == expected, name
 
     def test_fields_declared_on_the_transformer_config(self):
         assert set(modeling_beam.BEAM_FEATURE_FIELDS) <= set(BeamTransformerConfig.__dataclass_fields__)

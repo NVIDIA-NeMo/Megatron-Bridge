@@ -37,6 +37,7 @@ from megatron.bridge.peft.utils import (
     GroupedExpertLinearAdapter,
     ParallelLinearAdapter,
     SharedOuterGroupedExpertAdapter,
+    adapter_params_dtype,
     align_expert_dim_for_tp,
     get_adapter_attributes_from_linear,
     get_effective_lora_dim,
@@ -247,7 +248,7 @@ class LoRA(PEFT, ModuleMatcher):
                 adapter_kwargs.update(
                     num_local_experts=module.num_gemms,
                     params_device=first_param.device,
-                    params_dtype=first_param.dtype,
+                    params_dtype=adapter_params_dtype(module),
                 )
             else:
                 adapter_kwargs.update(

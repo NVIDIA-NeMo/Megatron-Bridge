@@ -5,8 +5,9 @@ title: nemotron_3_ultra_550b_a55b
 summary: >
   Nemotron 3 Ultra 550B-A55B has exported 256-GPU BF16 library pretraining
   recipes for H100 and GB200, plus public packed full-SFT and packed PEFT
-  recipes. The checkpoint-initialized GB200 pretraining recipe is verified in
-  the card's current base container; an exact H100 pretraining rerun remains
+  recipes. The checkpoint-initialized GB200 pretraining recipe is re-verified
+  on NCCL EP in a NeMo nightly base container at its own bridge_commit; an
+  exact H100 pretraining rerun remains
   unverified. The separately scoped
   pretrain_performance.GB200 and pretrain_performance.GB300 are verified with
   their canonical 256-GPU MXFP8 recipes. Its pinned 24-GPU BF16
@@ -210,9 +211,9 @@ items:
     GB200:
       status: verified
       precision: bf16
-      bridge_commit: 77da7734fa446f6cd348eb046ce3f11076d0bb61  # pragma: allowlist secret
+      bridge_commit: 6d9fdede29f6baad1a37b3502d35deac2770b5ee  # pragma: allowlist secret
       enabled_features:
-        moe_dispatcher: hybridep
+        moe_dispatcher: ncclep
       command: >
         ./scripts/training/train.sh --nodes 64 --gpus-per-node 4
         --recipe nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config
@@ -240,26 +241,25 @@ items:
         logger.tensorboard_dir=null logger.wandb_project=nemotron-ultra-verification
         logger.wandb_exp_name=gb200-bf16-ep16-20step
         logger.wandb_save_dir=work/model-verification/nemotron-3-ultra-550b-a55b/wandb
-      last_verified: 2026-09-03
+      last_verified: 2026-12-04
       metrics:
-        initial_loss: 12.256560
-        final_loss: 8.224941
-        last_10_steps_step_time_ms_avg: 10125.530
-        last_10_steps_model_tflops_per_gpu_avg: 291.790
-        last_10_steps_tokens_per_second_per_gpu_avg: 809.044
-        peak_allocated_memory_gib: 178.170
-        peak_reserved_memory_gib: 181.380
+        initial_loss: 12.256150
+        final_loss: 8.139578
+        last_10_steps_step_time_ms_avg: 8653.590
+        last_10_steps_model_tflops_per_gpu_avg: 341.630
+        last_10_steps_tokens_per_second_per_gpu_avg: 946.659
+        peak_allocated_memory_gib: 177.300
+        peak_reserved_memory_gib: 178.570
       expected_result: >
-        In the card's current base container, the public checkpoint-initialized
-        BF16 library recipe completed all 20 bounded RedPajama2 head_01
+        In a NeMo nightly base container (2026-12-03), the public
+        checkpoint-initialized BF16 library recipe completed all 20 bounded RedPajama2 head_01
         optimizer steps at TP4/PP4/CP1/EP16/ETP1, GBS/MBS 256/1, and sequence
         length 8192. Natural expert routing, non-FSDP distributed optimizer,
-        HybridEP, targeted expert-activation offload, selective
+        NCCL EP, targeted expert-activation offload, selective
         attention/layernorm recompute, numerical checks, and the library
         optimizer and constant-LR schedule remained active. Every keyed step
         had finite loss, throughput, and gradient norm with zero skipped and
-        zero NaN iterations, and durable Weights & Biases telemetry was
-        produced.
+        zero NaN iterations.
 
   sft:
     H100:

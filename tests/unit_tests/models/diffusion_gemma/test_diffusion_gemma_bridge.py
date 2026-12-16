@@ -301,3 +301,7 @@ def test_provider_rejects_audio_and_applies_all_freeze_flags(monkeypatch):
         }
     ]
     assert len(created) == 2
+
+
+def test_provider_softcaps_final_logits_in_fp32_like_hf():
+    assert DiffusionGemmaModelProvider.__dataclass_fields__["final_logit_softcapping_in_fp32"].default is True

@@ -296,7 +296,8 @@ if grep -qE 'mcore_(commit|ref)|MCORE_COMMIT|uv sync --all-extras --all-groups' 
   echo "Test template must use the already-validated MCore in the built image" >&2
   exit 1
 fi
-grep -Fq 'VOLUME_ARGS="--volume ${{ inputs.test-data-path }}:/home/TestData --env HF_HUB_OFFLINE=1"' "$composite_action"
+grep -Fq 'TEST_DATA_PATH: ${{ inputs.test-data-path }}' "$composite_action"
+grep -Fq 'VOLUME_ARGS="--volume $(printf '\''%q'\'' "$TEST_DATA_PATH"):/home/TestData --env HF_HUB_OFFLINE=1"' "$composite_action"
 grep -q 'MOUNT_FS: ${{ inputs.is_unit_test == '\''false'\'' }}' "$composite_action"
 grep -q 'HF_HOME=/home/TestData/HF_HOME' "$composite_action"
 grep -q 'NEMO_HOME=/home/TestData/nemo_home' "$composite_action"

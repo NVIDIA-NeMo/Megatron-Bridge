@@ -72,7 +72,7 @@ def test_recipe_constructs_model_owned_flickr8k_provider(monkeypatch: pytest.Mon
             return FakeAutoBridge()
 
         def get_model_config(self):
-            return SimpleNamespace()
+            return SimpleNamespace(vocab_size=256)
 
     monkeypatch.setattr(recipe_module, "AutoBridge", FakeAutoBridge)
     monkeypatch.setattr(recipe_module, "apply_flex_dispatcher_backend", lambda *_, **__: None)
@@ -82,6 +82,7 @@ def test_recipe_constructs_model_owned_flickr8k_provider(monkeypatch: pytest.Mon
     assert isinstance(config.dataset, Step37Flickr8kSFTDataProvider)
     assert config.dataset.tokenizer_path == "stepfun-ai/Step-3.7-Flash"
     assert config.dataset.seq_length == config.model.seq_length == 2048
+    assert config.tokenizer.vocab_size == config.model.vocab_size == 256
 
 
 def test_forward_step_imports_model_owned_preprocessor():

@@ -221,6 +221,13 @@ class _OfflineAutoBridge:
             provider.num_layers = 2 * logical_layers
             provider.mtp_hybrid_override_pattern = "WE"
             provider.moe_num_hash_layers = 3
+            # Architecture and defaults the DeepSeek-V4 bridge provides and the perf recipes read
+            # without setting: expert count, router top-k, SwiGLU clamp, and the native expert path.
+            provider.num_moe_experts = 384 if "deepseek-v4-pro" in model_id else 256
+            provider.moe_router_topk = 6
+            provider.activation_func_clamp_value = 10.0
+            provider.moe_megakernel_backend = None
+            provider.moe_megakernel_backend_config = None
             provider.csa_compress_ratios = [
                 {"C": 4, "H": 128}.get(symbol, 0) for symbol in provider.hybrid_layer_pattern
             ] + [0, 0]

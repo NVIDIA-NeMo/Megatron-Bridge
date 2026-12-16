@@ -139,6 +139,31 @@ class ReleaseGuards(unittest.TestCase):
             self.assertNotIn("password", step.get("with", {}))
             self.assertNotIn("checkout", step["uses"])
 
+    def test_release_jobs_get_template_minimum_grants_and_named_secrets(self) -> None:
+        """Grant the called templates' minimums and pass the secrets they read by name, never inherited."""
+        self.assertEqual(WORKFLOW["permissions"], {})
+        self.assertEqual(JOBS["bump"]["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertEqual(
+            JOBS["finalize"]["permissions"], {"contents": "read", "pull-requests": "read", "id-token": "write"}
+        )
+        self.assertEqual(JOBS["bump"]["secrets"], {"OIDC_EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}"})
+        finalize_secrets = (
+            "OIDC_EXCHANGE_URL",
+            "SLACK_WEBHOOK",
+            "AWS_ASSUME_ROLE_ARN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AKAMAI_HOST",
+            "AKAMAI_CLIENT_TOKEN",
+            "AKAMAI_CLIENT_SECRET",
+            "AKAMAI_ACCESS_TOKEN",
+            "S3_BUCKET_NAME",
+        )
+        self.assertEqual(JOBS["finalize"]["secrets"], {name: "${{ secrets.%s }}" % name for name in finalize_secrets})
+        for name, job in JOBS.items():
+            with self.subTest(job=name):
+                self.assertNotEqual(job.get("secrets"), "inherit")
+
 
 if __name__ == "__main__":
     unittest.main()
