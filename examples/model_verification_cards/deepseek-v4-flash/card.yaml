@@ -15,7 +15,8 @@ summary: >
   model setup.
 
   DeepSeek-V4-Flash verification covers GPU import at the item-pinned Bridge revision.
-  The GB200 pretraining entry uses NeMo 26.12.rc4. On 64 GPUs, the MXFP8
+  The card’s default container is NeMo 26.08. The GB200 pretraining and
+  checkpoint-resume entries use NeMo 26.12.rc4. On 64 GPUs, the MXFP8
   library recipe used the tokenizer from the pinned HF model revision. It
   completed 100 steps on indexed WikiText-103 with selective
   recompute over mla_up_proj and moe, and saved checkpoints at steps 50 and 100.
