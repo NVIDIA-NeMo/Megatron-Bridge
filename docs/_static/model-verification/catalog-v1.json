@@ -895,32 +895,32 @@
           "workflow": "inference"
         },
         {
-          "bridge_commit": "dff6445009ebd054028a883ea6d84f9a16ad6b9c",
+          "bridge_commit": "dc3fe4608f5b97fa12980485e30169e429d1b841",
           "command_topologies": [
             {
               "gpus_per_node": "4",
               "nodes": "16",
-              "recipe": "deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_library_config",
+              "recipe": "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config",
               "total_gpus": 64
             }
           ],
           "commands": [
-            "./scripts/training/train.sh --nodes 16 --gpus-per-node 4 --recipe deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_library_config --mode pretrain --dataset megatron-indexed --max_steps 100 --pretrained_checkpoint work/model-verification/dsv4-flash/import-gpu/iter_0000000 'dataset.blend=[[\"work/data/the-pile/my-gpt3_08_text_document\"],null]' dataset.path_to_cache=work/cache/the-pile dataset.num_workers=0 dataset.random_seed=1234 rng.seed=1234 scheduler.lr_warmup_iters=10 scheduler.lr_decay_iters=100 validation.eval_interval=0 validation.eval_iters=0 ddp.check_for_nan_in_grad=true ddp.check_for_large_grads=true rerun_state_machine.check_for_nan_in_loss=true checkpoint.exit_on_missing_checkpoint=false checkpoint.finetune=false checkpoint.load=null checkpoint.load_optim=false checkpoint.load_rng=false checkpoint.save_optim=true checkpoint.save_rng=true checkpoint.async_save=false --save_dir work/model-verification/dsv4-flash/pretrain-ref --save_interval 50 logger.log_interval=1 logger.log_throughput=true logger.tensorboard_dir=null dist.distributed_timeout_minutes=120"
+            "./scripts/training/train.sh --nodes 16 --gpus-per-node 4 --recipe deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config --mode pretrain --dataset megatron-indexed --max_steps 100 --pretrained_checkpoint work/model-verification/dsv4-flash/import-gpu/iter_0000000 'dataset.blend=[[\"work/data/wikitext103/wikitext103_dsv4_text_document\"],null]' dataset.path_to_cache=work/cache/wikitext103 dataset.num_workers=0 dataset.random_seed=1234 rng.seed=1234 scheduler.lr_warmup_iters=10 scheduler.lr_decay_iters=100 validation.eval_interval=0 validation.eval_iters=0 ddp.check_for_nan_in_grad=true ddp.check_for_large_grads=true rerun_state_machine.check_for_nan_in_loss=true checkpoint.exit_on_missing_checkpoint=false checkpoint.finetune=false checkpoint.load=null checkpoint.load_optim=false checkpoint.load_rng=false checkpoint.save_optim=true checkpoint.save_rng=true checkpoint.async_save=false --save_dir work/model-verification/dsv4-flash/pretrain-rc4 --save_interval 50 logger.log_interval=1 logger.log_throughput=true logger.tensorboard_dir=null dist.distributed_timeout_minutes=120 tokenizer.tokenizer_model=work/model-verification/dsv4-flash/tokenizer 'model.recompute_modules=[mla_up_proj,moe]'"
           ],
           "dimensions": {},
           "enabled_features": {
             "moe_dispatcher": "hybridep"
           },
           "entry_id": "deepseek-v4-flash-pretrain-gb200",
-          "expected_result": "On 64 GB200 (16 nodes x 4 GPUs), TP1/PP4/VPP4/EP16/CP1 uses dense DP16, expert DP1, and GBS/MBS 256/1. The command loads the imported model weights while starting optimizer and RNG state fresh. It uses HybridEP natural routing, grouped GEMM, TE fused cross entropy, selective recompute over mhc and mla_up_proj, and MXFP8 parameter gather and gradient-buffer reuse without activation offload. Expert capacity, paged stash, CUDA graphs, and forced load balancing remain disabled. The run completed 100 finite LM/MTP-loss steps with no skipped or NaN iterations and wrote complete grouped-MXFP8 checkpoints containing model, optimizer, scheduler, data-order, and RNG state at steps 50 and 100. The item-specific Bridge revision pins the compatible Megatron-LM dev revision used by this workload without changing the card's default environment for other verification items.\nOn NeMo 26.12.rc4 (Bridge dc3fe4608f5b97fa12980485e30169e429d1b841), deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config ran out of GPU memory at step 2 with its original [mhc, mla_up_proj] setting. Changing only model.recompute_modules=[mla_up_proj,moe] let the 64-GB200 run on indexed WikiText-103 complete 100 steps with zero skipped or NaN iterations. LM loss went from 1.964934 to 1.699066. The run saved checkpoints at steps 50 and 100, and the lowest sampled free GPU memory across all 64 GPUs was 24,262 MiB. The command, metrics, and checkpoint-resume comparison pinned to August 2026 use The Pile. The RC4 result covers uninterrupted pretraining.\nTo reproduce the RC4 run, place the indexed WikiText-103 .bin and .idx files at the dataset prefix below. Use tokenizer files from the same deepseek-ai/DeepSeek-V4-Flash revision as the GPU import in the tokenizer directory below. Run from the Bridge checkout with NeMo 26.12.rc4.\n./scripts/training/train.sh --nodes 16 --gpus-per-node 4 --recipe deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config --mode pretrain --dataset megatron-indexed --max_steps 100 --pretrained_checkpoint work/model-verification/dsv4-flash/import-gpu/iter_0000000 'dataset.blend=[[\"work/data/wikitext103/wikitext103_dsv4_text_document\"],null]' dataset.path_to_cache=work/cache/wikitext103 dataset.num_workers=0 dataset.random_seed=1234 rng.seed=1234 scheduler.lr_warmup_iters=10 scheduler.lr_decay_iters=100 validation.eval_interval=0 validation.eval_iters=0 ddp.check_for_nan_in_grad=true ddp.check_for_large_grads=true rerun_state_machine.check_for_nan_in_loss=true checkpoint.exit_on_missing_checkpoint=false checkpoint.finetune=false checkpoint.load=null checkpoint.load_optim=false checkpoint.load_rng=false checkpoint.save_optim=true checkpoint.save_rng=true checkpoint.async_save=false --save_dir work/model-verification/dsv4-flash/pretrain-rc4 --save_interval 50 logger.log_interval=1 logger.log_throughput=true logger.tensorboard_dir=null dist.distributed_timeout_minutes=120 tokenizer.tokenizer_model=work/model-verification/dsv4-flash/tokenizer 'model.recompute_modules=[mla_up_proj,moe]'\n",
+          "expected_result": "On NeMo 26.12.rc4, the original [mhc, mla_up_proj] setting ran out of memory at step 2. Changing only the recompute modules to [mla_up_proj, moe] allowed all 100 steps to complete on 64 GB200 GPUs with zero skipped or NaN iterations. LM loss went from 1.964934 to 1.699066. The run saved checkpoints at steps 50 and 100. The lowest sampled free GPU memory was 24,262 MiB.\n",
           "hardware": "GB200",
-          "last_verified": "2026-08-27",
+          "last_verified": "2026-12-11",
           "metrics": {
-            "final_loss": 3.280722,
-            "initial_loss": 7.250204,
-            "last_10_steps_model_tflops_per_gpu_avg": 189.69,
-            "last_10_steps_step_time_ms_avg": 7856.37,
-            "last_10_steps_tokens_per_second_per_gpu_avg": 2085.441495
+            "final_loss": 1.699066,
+            "initial_loss": 1.964934,
+            "last_10_steps_model_tflops_per_gpu_avg": 229.69,
+            "last_10_steps_step_time_ms_avg": 6501.24,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 2520.13462
           },
           "precision": "fp8_mx",
           "source_pointer": "items.pretrain.GB200",
@@ -1088,34 +1088,34 @@
           "workflow": "peft"
         },
         {
-          "bridge_commit": "dff6445009ebd054028a883ea6d84f9a16ad6b9c",
+          "bridge_commit": "07c5cc30d0510d437bfbbe7b12d9d98387295d89",
           "command_topologies": [
             {
               "gpus_per_node": "4",
               "nodes": "16",
-              "recipe": "deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_library_config",
+              "recipe": "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config",
               "total_gpus": 64
             }
           ],
           "commands": [
-            "./scripts/training/train.sh --nodes 16 --gpus-per-node 4 --recipe deepseek_v4_flash_pretrain_128gpu_gb200_fp8mx_library_config --mode pretrain --dataset megatron-indexed --max_steps 100 'dataset.blend=[[\"work/data/the-pile/my-gpt3_08_text_document\"],null]' dataset.path_to_cache=work/cache/the-pile dataset.num_workers=0 dataset.random_seed=1234 rng.seed=1234 scheduler.lr_warmup_iters=10 scheduler.lr_decay_iters=100 validation.eval_interval=0 validation.eval_iters=0 ddp.check_for_nan_in_grad=true ddp.check_for_large_grads=true rerun_state_machine.check_for_nan_in_loss=true checkpoint.exit_on_missing_checkpoint=false checkpoint.finetune=false checkpoint.load_optim=true checkpoint.load_rng=true checkpoint.save_optim=true checkpoint.save_rng=true checkpoint.async_save=false --load_dir work/model-verification/dsv4-flash/pretrain-ref --save_dir work/model-verification/dsv4-flash/pretrain-resumed --save_interval 50 checkpoint.ckpt_step=50 logger.log_interval=1 logger.log_throughput=true logger.tensorboard_dir=null dist.distributed_timeout_minutes=120"
+            "./scripts/training/train.sh --nodes 16 --gpus-per-node 4 --recipe deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config --mode pretrain --dataset megatron-indexed --max_steps 100 'dataset.blend=[[\"work/data/wikitext103/wikitext103_dsv4_text_document\"],null]' dataset.path_to_cache=work/cache/wikitext103 dataset.num_workers=0 dataset.random_seed=1234 rng.seed=1234 scheduler.lr_warmup_iters=10 scheduler.lr_decay_iters=100 validation.eval_interval=0 validation.eval_iters=0 ddp.check_for_nan_in_grad=true ddp.check_for_large_grads=true rerun_state_machine.check_for_nan_in_loss=true checkpoint.exit_on_missing_checkpoint=false checkpoint.finetune=false checkpoint.load_optim=true checkpoint.load_rng=true checkpoint.save_optim=true checkpoint.save_rng=true checkpoint.async_save=false --load_dir work/model-verification/dsv4-flash/pretrain-rc4 --save_dir work/model-verification/dsv4-flash/pretrain-rc4-resumed --save_interval 50 checkpoint.ckpt_step=50 logger.log_interval=1 logger.log_throughput=true logger.tensorboard_dir=null dist.distributed_timeout_minutes=120 tokenizer.tokenizer_model=work/model-verification/dsv4-flash/tokenizer 'model.recompute_modules=[mla_up_proj,moe]'"
           ],
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "deepseek-v4-flash-checkpoint-resume-gb200",
-          "expected_result": "The direct 64-GPU TP1/PP4/VPP4/EP16 continuation restores model, optimizer, scheduler, data-order, and RNG state from the complete step-50 reference checkpoint, starts at step 51, and finishes at step 100 in a distinct output root. All 50 resumed steps are finite with no skipped or NaN iterations, all five metrics are recorded, the post-setup configuration persists, and a complete full-state step-100 checkpoint is saved. Step-51 resumed/reference LM loss is 4.028752/4.028773, an absolute difference of 0.000021. Step-100 resumed/reference LM loss is 3.261145/3.280722, an absolute difference of 0.019577. Both sentinels pass the declared 1% relative and 1e-6 absolute gate.\n",
+          "expected_result": "Use the same NeMo 26.12.rc4 environment and Bridge revision as the pretraining run. Restore its step-50 checkpoint and compare LM loss at steps 51 and 100 against the uninterrupted WikiText-103 run. An instrumented RC4 continuation passed those two loss checks. Verification of this direct command remains open. The August 2026 verification on Bridge dff6445009 passed both checks using The Pile.\n",
           "hardware": "GB200",
-          "last_verified": "2026-08-27",
+          "last_verified": null,
           "metrics": {
-            "final_loss": 3.261145,
-            "initial_loss": 4.028752,
-            "last_10_steps_model_tflops_per_gpu_avg": 186.64,
-            "last_10_steps_step_time_ms_avg": 7995.85,
-            "last_10_steps_tokens_per_second_per_gpu_avg": 2049.062951
+            "final_loss": null,
+            "initial_loss": null,
+            "last_10_steps_model_tflops_per_gpu_avg": null,
+            "last_10_steps_step_time_ms_avg": null,
+            "last_10_steps_tokens_per_second_per_gpu_avg": null
           },
           "precision": "fp8_mx",
           "source_pointer": "items.checkpoint_resume.GB200",
-          "status": "verified",
+          "status": "unverified",
           "variant": null,
           "workflow": "checkpoint_resume"
         },
@@ -1190,7 +1190,7 @@
       "min_transformers_version": "5.12.0",
       "slug": "deepseek-v4-flash",
       "source_card": "examples/model_verification_cards/deepseek-v4-flash/card.yaml",
-      "summary": "Performance scope: pretrain_performance.GB200 and pretrain_performance.GB300 use their tuned canonical 128-GPU MXFP8 recipes. Timing and throughput metrics from functional training items are sanity checks rather than optimized performance results.\nHistorical verified Megatron-backed workflows below use their item-pinned Bridge revisions and the Megatron-Core dev branch. The migrated native-main long-context command is unverified and requires native DSv4 packed-CP support from Megatron-Core PR #7469. Follow examples/models/deepseek_v4/README.md for model setup.\nDeepSeek-V4-Flash verification covers GPU import at the item-pinned Bridge revision. The August 2026 pretraining and checkpoint-resume results use The Pile. The 64-GPU GB200 MXFP8 library pretraining run used PP4/VPP4/EP16 with imported model weights, natural routing, grouped GEMM, TE fused cross entropy, and selective recompute without activation offload. It completed 100 finite steps with full-state checkpoints at steps 50 and 100. A direct step-50 continuation restored optimizer, scheduler, data-order, and RNG state, completed steps 51-100, and passed both loss-sentinel comparisons. On NeMo 26.12.rc4, changing selective recompute to [mla_up_proj, moe] let the 64-GPU GB200 library recipe complete 100 steps on WikiText-103. See the GB200 pretraining entry for the OOM comparison. A capacity-1.5 performance screen averaged 206.56 TFLOP/s/GPU over steps 2-8, but dropped 66.16% of expert assignments and 64.23% of routing probability mass; that result is benchmark-only and is excluded from the natural-routing library recipe and verification metrics. CPU conversion remains unverified because the available nodes lacked sufficient RAM. Standard Megatron KV-cache inference is unsupported for DSV4 hybrid attention; inference uses the HF-native path after export.\nThe GB200 packed SFT recipe uses grouped GEMM, static packed-sequence shapes, selective whole-MoE recompute, and attention activation offload while preserving the base SFT objective. Its final objective-preserving configuration completed 100 finite steps and a fresh-process checkpoint reload. GPU export of both the imported model and the step-100 SFT checkpoint produced exact BF16 inventories and passed independent strict GPU-only HF reloads. The public post-SFT workflow also produced identical bounded greedy completions from two independent reloads. A historical 100-step CP2 run used the older dev API; it does not verify the migrated native-main long-context command below.\nThe GB200 packed PEFT recipe applies rank-32 LoRA to the DeepSeek MLA projections and to separate routed/shared expert FC1/FC2 projections. Its execution path uses scoped Transformer Engine CUDA graphs and tuned HybridEP dispatch. It completed 100 finite steps, saved an adapter-only checkpoint, and reloaded that checkpoint in a fresh process for finite step 101.\n",
+      "summary": "Performance scope: pretrain_performance.GB200 and pretrain_performance.GB300 use their tuned canonical 128-GPU MXFP8 recipes. Timing and throughput metrics from functional training items are sanity checks rather than optimized performance results.\nHistorical verified Megatron-backed workflows below use their item-pinned Bridge revisions and the Megatron-Core dev branch. The migrated native-main long-context command is unverified and requires native DSv4 packed-CP support from Megatron-Core PR #7469. Follow examples/models/deepseek_v4/README.md for model setup.\nDeepSeek-V4-Flash verification covers GPU import at the item-pinned Bridge revision. The GB200 pretraining entry uses NeMo 26.12.rc4. On 64 GPUs, the MXFP8 library recipe used the tokenizer from the pinned HF model revision. It completed 100 steps on indexed WikiText-103 with selective recompute over mla_up_proj and moe, and saved checkpoints at steps 50 and 100. The August 2026 checkpoint-resume verification used The Pile and its own uninterrupted reference on Bridge dff6445009. A capacity-1.5 performance screen averaged 206.56 TFLOP/s/GPU over steps 2-8, but dropped 66.16% of expert assignments and 64.23% of routing probability mass; that result is benchmark-only and is excluded from the natural-routing library recipe and verification metrics. CPU conversion remains unverified because the available nodes lacked sufficient RAM. Standard Megatron KV-cache inference is unsupported for DSV4 hybrid attention; inference uses the HF-native path after export.\nThe GB200 packed SFT recipe uses grouped GEMM, static packed-sequence shapes, selective whole-MoE recompute, and attention activation offload while preserving the base SFT objective. Its final objective-preserving configuration completed 100 finite steps and a fresh-process checkpoint reload. GPU export of both the imported model and the step-100 SFT checkpoint produced exact BF16 inventories and passed independent strict GPU-only HF reloads. The public post-SFT workflow also produced identical bounded greedy completions from two independent reloads. A historical 100-step CP2 run used the older dev API; it does not verify the migrated native-main long-context command below.\nThe GB200 packed PEFT recipe applies rank-32 LoRA to the DeepSeek MLA projections and to separate routed/shared expert FC1/FC2 projections. Its execution path uses scoped Transformer Engine CUDA graphs and tuned HybridEP dispatch. It completed 100 finite steps, saved an adapter-only checkpoint, and reloaded that checkpoint in a fresh process for finite step 101.\n",
       "title": "deepseek_v4_flash"
     },
     {
