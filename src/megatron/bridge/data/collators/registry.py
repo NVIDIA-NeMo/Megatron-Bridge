@@ -16,7 +16,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib import import_module
 from typing import Any
 
@@ -26,6 +26,7 @@ class _ModelCollateSpec:
     module_name: str
     symbol_name: str
     always_use_model_collate: bool = False
+    tokenize_symbol: str | None = None
 
 
 _MODEL_COLLATE_SPECS = {
@@ -73,8 +74,50 @@ _MODEL_COLLATE_SPECS = {
         "megatron.bridge.models.deepseek.data.collate_fn",
         "deepseek_v4_collate_fn",
         always_use_model_collate=True,
+        tokenize_symbol="tokenize_deepseek_v4_example",
     ),
 }
+
+
+_DEEPSEEK_V4_TOKENIZER_SIZE = 129280
+_DEEPSEEK_V4_ASSISTANT_TOKEN = "<｜Assistant｜>"
+_DEEPSEEK_V4_ASSISTANT_TOKEN_ID = 128804
+
+
+def has_deepseek_v4_fingerprint(tokenizer: Any) -> bool:
+    """Identify the published vocabulary and assistant control token."""
+    convert_tokens_to_ids = getattr(tokenizer, "convert_tokens_to_ids", None)
+    try:
+        return len(tokenizer) == _DEEPSEEK_V4_TOKENIZER_SIZE and (
+            callable(convert_tokens_to_ids)
+            and convert_tokens_to_ids(_DEEPSEEK_V4_ASSISTANT_TOKEN) == _DEEPSEEK_V4_ASSISTANT_TOKEN_ID
+        )
+    except TypeError:
+        return False
+
+
+def validate_model_chat_tokenizer(name: str | None, *, thinking_mode: str | None) -> None:
+    """Validate declarative chat selection without importing model implementations."""
+    if name is None:
+        if thinking_mode is not None:
+            raise ValueError("thinking_mode requires an explicit tokenizer_impl.")
+        return
+    if not isinstance(name, str) or name not in _MODEL_COLLATE_SPECS:
+        raise ValueError(f"Unknown model chat tokenizer: {name!r}.")
+    if _MODEL_COLLATE_SPECS[name].tokenize_symbol is None:
+        raise ValueError(f"No model chat tokenizer is registered for {name!r}.")
+    if thinking_mode not in ("chat", "thinking"):
+        raise ValueError("Model chat tokenization requires thinking_mode='chat' or 'thinking'.")
+
+
+def resolve_model_chat_tokenizer(name: str, *, thinking_mode: str | None) -> Callable[..., Any]:
+    """Resolve a model-owned tokenizer with an explicit, validated reasoning policy."""
+    validate_model_chat_tokenizer(name, thinking_mode=thinking_mode)
+    spec = _MODEL_COLLATE_SPECS[name]
+    tokenize_symbol = spec.tokenize_symbol
+    assert tokenize_symbol is not None  # Validated before resolving the module.
+    tokenize = getattr(import_module(spec.module_name), tokenize_symbol)
+    return partial(tokenize, thinking_mode=thinking_mode, validate_tokenizer=True)
 
 
 def always_use_model_collate(processor_type: str) -> bool:

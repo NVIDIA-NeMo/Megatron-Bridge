@@ -31,6 +31,60 @@ from megatron.bridge.training.config import ConfigContainer
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"thinking_mode": "thinking"},
+        {"tokenizer_impl": "unknown", "thinking_mode": "thinking"},
+        {"tokenizer_impl": lambda: None, "thinking_mode": "thinking"},
+        {"tokenizer_impl": "deepseek-v4"},
+        {"tokenizer_impl": "deepseek-v4", "thinking_mode": True},
+    ],
+)
+def test_model_chat_selection_rejects_invalid_declarative_controls(options):
+    with pytest.raises(ValueError):
+        ChatSFTPreprocessingConfig(**options).validate()
+
+
+def test_model_chat_selection_roundtrip_and_cache_identity(tmp_path):
+    config = _hf_config(tmp_path)
+    baseline_kwargs = normalize_gpt_sft_dataset_kwargs(config)
+    assert "chat_tokenizer_impl" not in baseline_kwargs
+    original = builder_mod._packing_fingerprint(config, baseline_kwargs)
+    config.preprocessing.tokenizer_impl = "deepseek-v4"
+    config.preprocessing.thinking_mode = "thinking"
+    kwargs = normalize_gpt_sft_dataset_kwargs(config)
+    thinking = builder_mod._packing_fingerprint(config, kwargs)
+    assert kwargs["chat_tokenizer_impl"] == "deepseek-v4"
+    assert kwargs["chat_thinking_mode"] == "thinking"
+    restored = instantiate(ConfigContainer._convert_value_to_dict(config))
+    assert restored.preprocessing == config.preprocessing
+    config.preprocessing.thinking_mode = "chat"
+    chat = builder_mod._packing_fingerprint(config, normalize_gpt_sft_dataset_kwargs(config))
+    assert len({original, thinking, chat}) == 3
+
+
+def test_model_chat_selection_is_forwarded_only_to_unpacked_chat_dataset(monkeypatch, tmp_path):
+    path = tmp_path / "training.jsonl"
+    path.write_text("{}\n")
+    captured = {}
+    monkeypatch.setattr(builder_mod, "GPTSFTChatDataset", lambda **kwargs: captured.update(kwargs) or captured)
+    config = _hf_config(tmp_path)
+    config.preprocessing.tokenizer_impl = "deepseek-v4"
+    config.preprocessing.thinking_mode = "thinking"
+    build_gpt_sft_split(
+        path,
+        tokenizer=object(),
+        seq_length=128,
+        memmap_workers=1,
+        seed=5678,
+        packed_sequence_size=-1,
+        dataset_kwargs=normalize_gpt_sft_dataset_kwargs(config),
+    )
+    assert captured["tokenizer_impl"] == "deepseek-v4"
+    assert captured["thinking_mode"] == "thinking"
+
+
 def _hf_config(tmp_path, **source_overrides):
     source_kwargs = {
         "path_or_dataset": "mock/squad",

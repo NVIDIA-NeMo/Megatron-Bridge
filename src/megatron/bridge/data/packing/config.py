@@ -38,6 +38,9 @@ class PackedSequenceSpecs:
     """Pad cumulative sequence boundaries for full-iteration, whole-layer, or attention-scoped CUDA graphs."""
     pad_seq_to_mult: int | None = 1
 
+    filter_zero_supervision: bool = False
+    """When preparing packs, drop whole rows whose shifted answer-loss mask is empty."""
+
     def __post_init__(self) -> None:
         """Validate alignment settings and any explicitly supplied artifacts."""
         if self.packed_train_data_path is not None:

@@ -27,7 +27,12 @@ import numpy as np
 from megatron.core.msc_utils import MultiStorageClientFeature
 from tqdm import tqdm
 
-from megatron.bridge.data.packing.algorithms import create_hist, create_packing_strategy, fill_packing_strategy
+from megatron.bridge.data.packing.algorithms import (
+    create_hist,
+    create_packing_strategy,
+    fill_packing_strategy,
+    packing_metadata_from_assignments,
+)
 from megatron.bridge.training.tokenizers.tokenizer import MegatronTokenizer
 
 
@@ -277,6 +282,7 @@ def prepare_gpt_sft_packed_data(
     num_tokenizer_workers: int = -1,
     *,
     dataset_builder: Callable[..., Any],
+    filter_zero_supervision: bool = False,
 ):
     """
     Prepares a packed sequence dataset from a given input file and saves it to an output file.
@@ -302,6 +308,8 @@ def prepare_gpt_sft_packed_data(
     Returns:
         None: Saves the packed sequence data to the specified output path.
     """
+    if filter_zero_supervision and (dataset_kwargs or {}).get("answer_only_loss", True) is not True:
+        raise ValueError("filter_zero_supervision requires answer_only_loss=True.")
     logger.info(f"Preparing packed sequence from {input_path}")
     dataset = tokenize_dataset(
         input_path,
@@ -322,6 +330,25 @@ def prepare_gpt_sft_packed_data(
         output_data = fill_packing_strategy(assignments, sequences, packed_sequence_size, tokenizer.eos_id)
     finally:
         np.random.set_state(random_state)
+
+    if filter_zero_supervision:
+        # The packed collator drops the final stored slot of each segment.
+        retained_indices = []
+        for index, row in enumerate(output_data):
+            starts = row["seq_start_id"]
+            ends = starts[1:] + [len(row["input_ids"])]
+            if any(any(row["loss_mask"][start : end - 1]) for start, end in zip(starts, ends)):
+                retained_indices.append(index)
+        if not retained_indices:
+            raise ValueError("Zero-supervision filtering would leave an empty packed split.")
+        if len(retained_indices) < len(output_data):
+            logger.info(
+                "Excluding %d packed rows without supervised tokens.", len(output_data) - len(retained_indices)
+            )
+            output_data = [output_data[i] for i in retained_indices]
+            packing_metadata = packing_metadata_from_assignments(
+                [assignments[i] for i in retained_indices], packed_sequence_size
+            )
 
     # save output data
     output_path_str = str(output_path)

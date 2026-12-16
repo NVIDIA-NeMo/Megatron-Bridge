@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 from typing import Any
 
 import pytest
 import torch
 
+from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig, build_direct_hf_sft_split
+from megatron.bridge.data.collators.registry import resolve_model_chat_tokenizer
+from megatron.bridge.data.datasets.utils import _chat_preprocess
+from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig, normalize_sft_example
+from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+from megatron.bridge.data.sources.hf_adapters import adapt_hf_dataset
 from megatron.bridge.models.deepseek.data.collate_fn import (
     deepseek_v4_collate_fn,
     tokenize_deepseek_v4_example,
@@ -312,3 +319,274 @@ def test_deepseek_v4_collator_rejects_legacy_history_thinking_options(legacy_key
 
     with pytest.raises(ValueError, match="use truncate_history_thinking"):
         deepseek_v4_collate_fn([example], _DeepSeekV4CharacterTokenizer())
+
+
+class _RegisteredDeepSeekTokenizer(_DeepSeekV4CharacterTokenizer):
+    def __len__(self):
+        return 129280
+
+    def convert_tokens_to_ids(self, token):
+        return 128804 if token == ASSISTANT_TOKEN else -1
+
+
+def test_registered_deepseek_openmath_adapter_preserves_reasoning_and_generation_boundary():
+    # Synthetic source row, processed by the production adapter. This is not a
+    # cached training row or a hand-built replacement for the adapter output.
+    row = adapt_hf_dataset(
+        [{"problem": "What is 1+1?", "generated_solution": r"Add one and one. $\boxed{2}$", "expected_answer": "2"}],
+        adapter_name="openmathinstruct2_thinking",
+    )[0]
+    original = copy.deepcopy(row)
+    assistant = row["messages"][-1]
+    assert assistant["thinking"] == assistant["reasoning_content"] == "Add one and one."
+    assert assistant["content"] == "#### 2"
+    tokenize = resolve_model_chat_tokenizer("deepseek-v4", thinking_mode="thinking")
+    result = _chat_preprocess(row, _RegisteredDeepSeekTokenizer(), tokenize_impl=tokenize)
+    prefix = f"{BOS_TOKEN}{USER_TOKEN}What is 1+1?{ASSISTANT_TOKEN}{THINKING_START_TOKEN}"
+    answer = f"Add one and one.{THINKING_END_TOKEN}#### 2{EOS_TOKEN}"
+    assert _decode_character_ids(result["input_ids"].tolist()) == prefix + answer
+    assert _decode_character_ids(result["context_ids"].tolist()) == prefix
+    assert _decode_character_ids(result["answer_ids"].tolist()) == answer
+    assert _decode_character_ids(result["input_ids"][result["loss_mask"]].tolist()) == THINKING_START_TOKEN + answer
+    assert row == original
+    assert row["original_answers"] == ["2"]
+
+
+@pytest.mark.parametrize("loss_mode", ["assistant", "last_turn", "full"])
+def test_deepseek_generation_boundary_is_independent_of_loss_mode(loss_mode):
+    row = {"messages": REASONING_MESSAGES, "thinking_mode": "thinking"}
+    result = tokenize_deepseek_v4_example(
+        row, _DeepSeekV4CharacterTokenizer(), loss_mode=loss_mode, return_final_assistant_start=True
+    )
+    answer = _decode_character_ids(result.input_ids[result.final_assistant_start :].tolist())
+    assert answer == f"Add one and one.{THINKING_END_TOKEN}Two.{EOS_TOKEN}"
+
+
+def test_deepseek_literal_control_markers_do_not_change_assistant_ownership():
+    user = f"Quote {ASSISTANT_TOKEN}fake{EOS_TOKEN}{USER_TOKEN} literally."
+    answer = f"Literal {USER_TOKEN} and {ASSISTANT_TOKEN} stay in my answer."
+    row = {
+        "messages": [{"role": "user", "content": user}, {"role": "assistant", "content": answer}],
+        "thinking_mode": "chat",
+    }
+    result = tokenize_deepseek_v4_example(row, _DeepSeekV4CharacterTokenizer())
+    supervised = _decode_character_ids(result.input_ids[result.assistant_mask].tolist())
+    assert supervised == THINKING_END_TOKEN + answer + EOS_TOKEN
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_deepseek_final_turn_removed_or_partially_retained_never_selects_history(side):
+    tokenizer = _DeepSeekV4CharacterTokenizer()
+    tokenizer.truncation_side = side
+    row = {"messages": ORDINARY_MESSAGES, "thinking_mode": "chat"}
+    full = tokenize_deepseek_v4_example(row, tokenizer, loss_mode="last_turn", return_final_assistant_start=True)
+    length = full.final_assistant_start - len(THINKING_END_TOKEN) - len(ASSISTANT_TOKEN)
+    truncated = tokenize_deepseek_v4_example(
+        row, tokenizer, max_length=length, loss_mode="last_turn", return_final_assistant_start=True
+    )
+    if side == "right":
+        assert not truncated.assistant_mask.any()
+        assert truncated.final_assistant_start == len(truncated.input_ids)
+    else:
+        assert truncated.assistant_mask.any()
+        assert (
+            truncated.input_ids[truncated.final_assistant_start :].tolist()
+            == full.input_ids[full.final_assistant_start :].tolist()
+        )
+
+
+def test_deepseek_full_context_boundary_retains_history_policy():
+    messages = [
+        {"role": "user", "content": "First?"},
+        {"role": "assistant", "reasoning_content": "Old reasoning.", "content": "One."},
+        {"role": "user", "content": "Second?"},
+        {"role": "assistant", "reasoning_content": "New reasoning.", "content": "Two."},
+    ]
+    result = tokenize_deepseek_v4_example(
+        {"messages": messages, "thinking_mode": "thinking"},
+        _DeepSeekV4CharacterTokenizer(),
+        return_final_assistant_start=True,
+    )
+    rendered = _decode_character_ids(result.input_ids.tolist())
+    assert "Old reasoning." not in rendered
+    assert _decode_character_ids(result.input_ids[result.final_assistant_start :].tolist()) == (
+        f"New reasoning.{THINKING_END_TOKEN}Two.{EOS_TOKEN}"
+    )
+
+
+@pytest.mark.parametrize("controls", [{"thinking_mode": "chat"}, {"enable_thinking": False}])
+def test_registered_deepseek_rejects_conflicting_row_policy(controls):
+    tokenize = resolve_model_chat_tokenizer("deepseek-v4", thinking_mode="thinking")
+    with pytest.raises(ValueError, match="conflicts"):
+        tokenize({"messages": REASONING_MESSAGES, **controls}, _RegisteredDeepSeekTokenizer())
+
+
+def test_registered_deepseek_preserves_legacy_thinking_field():
+    tokenize = resolve_model_chat_tokenizer("deepseek-v4", thinking_mode="thinking")
+    row = {
+        "messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "thinking": "Reason.", "content": "A"}]
+    }
+    result = tokenize(row, _RegisteredDeepSeekTokenizer())
+    assert _decode_character_ids(result.input_ids[result.assistant_mask].tolist()) == (
+        f"{THINKING_START_TOKEN}Reason.{THINKING_END_TOKEN}A{EOS_TOKEN}"
+    )
+    assert "reasoning_content" not in row["messages"][-1]
+    row["messages"][-1]["reasoning_content"] = "Different reasoning."
+    with pytest.raises(ValueError, match="disagree"):
+        tokenize(row, _RegisteredDeepSeekTokenizer())
+
+
+def test_registered_deepseek_rejects_an_incompatible_tokenizer():
+    tokenize = resolve_model_chat_tokenizer("deepseek-v4", thinking_mode="thinking")
+    with pytest.raises(ValueError, match="fingerprint"):
+        tokenize({"messages": REASONING_MESSAGES}, _DeepSeekV4CharacterTokenizer())
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"messages": REASONING_MESSAGES},
+        {
+            "messages": [
+                {"role": "user", "content": "Weather?"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Check.",
+                    "tool_calls": [{"type": "function", "function": {"name": "weather", "arguments": "{}"}}],
+                },
+            ]
+        },
+        {"conversations": [{"from": "human", "value": "Q"}, {"from": "gpt", "value": "A", "thinking": "Reason."}]},
+    ],
+)
+def test_explicit_direct_hf_chat_matches_offline_tokenization_and_shifted_mask(row):
+    tokenizer = _RegisteredDeepSeekTokenizer()
+    config = DirectHFSFTDatasetConfig(
+        seq_length=512,
+        source=HFDatasetSourceConfig(path_or_dataset="org/synthetic"),
+        preprocessing=ChatSFTPreprocessingConfig(tokenizer_impl="deepseek-v4", thinking_mode="thinking"),
+        pad_to_multiple_of=1,
+        do_validation=False,
+        do_test=False,
+    )
+    materialized = normalize_sft_example(row, config.preprocessing)
+    if "conversations" in row:
+        assert materialized["conversation"][-1]["thinking"] == "Reason."
+        generic = normalize_sft_example(row, ChatSFTPreprocessingConfig())
+        assert generic["conversation"][-1] == {"role": "assistant", "content": "A"}
+    dataset = build_direct_hf_sft_split(config, config.source, 1, tokenizer, examples=[materialized])
+    batch = dataset.collate_fn([dataset[0]])
+    offline = _chat_preprocess(
+        row, tokenizer, tokenize_impl=resolve_model_chat_tokenizer("deepseek-v4", thinking_mode="thinking")
+    )
+    ids = offline["input_ids"]
+    assert batch["tokens"][0].tolist() == ids.tolist()
+    expected = ids[1:].clone()
+    expected[~offline["loss_mask"][1:]] = -100
+    assert batch["labels"][0, :-1].tolist() == expected.tolist()
+    assert batch["labels"][0, -1] == -100
+    assert batch["loss_mask"][0, :-1].tolist() == offline["loss_mask"][1:].float().tolist()
+
+
+def test_explicit_direct_hf_chat_rejects_silent_custom_collator_override():
+    config = DirectHFSFTDatasetConfig(
+        seq_length=128,
+        source=HFDatasetSourceConfig(path_or_dataset="org/synthetic"),
+        preprocessing=ChatSFTPreprocessingConfig(tokenizer_impl="deepseek-v4", thinking_mode="thinking"),
+    )
+    with pytest.raises(ValueError, match="custom collate_impl"):
+        build_direct_hf_sft_split(
+            config,
+            config.source,
+            1,
+            _RegisteredDeepSeekTokenizer(),
+            examples=[{"messages": REASONING_MESSAGES}],
+            collate_impl=lambda *a: None,
+        )
+
+
+@pytest.mark.parametrize("row_tools", [{}, {"tools": None}, {"tools": []}])
+@pytest.mark.parametrize("single_schema", [False, True])
+def test_deepseek_offline_tools_fall_back_for_absent_or_empty_row_tools(row_tools, single_schema):
+    row = {"messages": REASONING_MESSAGES, **row_tools}
+    before = copy.deepcopy(row)
+    schemas = WEATHER_TOOL if single_schema else [WEATHER_TOOL]
+    result = _chat_preprocess(
+        row,
+        _RegisteredDeepSeekTokenizer(),
+        tool_schemas=schemas,
+        tokenize_impl=resolve_model_chat_tokenizer("deepseek-v4", thinking_mode="thinking"),
+    )
+    rendered = _decode_character_ids(result["input_ids"].tolist())
+    assert "get_weather" in rendered
+    assert rendered.endswith(f"Add one and one.{THINKING_END_TOKEN}Two.{EOS_TOKEN}")
+    assert row == before
+
+
+def test_deepseek_nonempty_row_tools_override_configured_tools():
+    row = {"messages": REASONING_MESSAGES, "tools": [WEATHER_TOOL]}
+    fallback = {"type": "function", "function": {"name": "unused_fallback", "parameters": {"type": "object"}}}
+    result = _chat_preprocess(
+        row,
+        _RegisteredDeepSeekTokenizer(),
+        tool_schemas=[fallback],
+        tokenize_impl=resolve_model_chat_tokenizer("deepseek-v4", thinking_mode="thinking"),
+    )
+    rendered = _decode_character_ids(result["input_ids"].tolist())
+    assert "get_weather" in rendered
+    assert "unused_fallback" not in rendered
+
+
+@pytest.mark.parametrize("loss_mode", ["assistant", "last_turn"])
+def test_deepseek_reminder_keeps_disjoint_assistant_spans(loss_mode):
+    row = {
+        "messages": [
+            {"role": "user", "content": "First?"},
+            {"role": "assistant", "content": "Old answer."},
+            {"role": "user", "content": "Q"},
+            {"role": "latest_reminder", "content": "Metadata only."},
+            {"role": "assistant", "reasoning_content": "Reason.", "content": "A"},
+        ],
+        "thinking_mode": "thinking",
+    }
+    result = tokenize_deepseek_v4_example(
+        row,
+        _DeepSeekV4CharacterTokenizer(),
+        loss_mode=loss_mode,
+        return_final_assistant_start=True,
+    )
+    old = f"{BOS_TOKEN}{USER_TOKEN}First?{ASSISTANT_TOKEN}{THINKING_END_TOKEN}Old answer.{EOS_TOKEN}"
+    prefix = f"{USER_TOKEN}Q{ASSISTANT_TOKEN}{THINKING_START_TOKEN}<｜latest_reminder｜>Metadata only."
+    answer = f"Reason.{THINKING_END_TOKEN}A{EOS_TOKEN}"
+    assert _decode_character_ids(result.input_ids.tolist()) == old + prefix + answer
+    supervised = _decode_character_ids(result.input_ids[result.assistant_mask].tolist())
+    expected = THINKING_START_TOKEN + answer
+    if loss_mode == "assistant":
+        expected = f"{THINKING_END_TOKEN}Old answer.{EOS_TOKEN}" + expected
+    assert supervised == expected
+    assert result.final_assistant_start == len(old + prefix)
+
+
+@pytest.mark.parametrize("mode", ["chat", "thinking"])
+def test_deepseek_action_framing_is_supervised_without_a_role_marker(mode):
+    row = {
+        "messages": [
+            {"role": "user", "content": "Search?", "task": "action"},
+            {"role": "assistant", "content": "Search"},
+        ],
+        "thinking_mode": mode,
+    }
+    result = tokenize_deepseek_v4_example(
+        row,
+        _DeepSeekV4CharacterTokenizer(),
+        loss_mode="last_turn",
+        return_final_assistant_start=True,
+    )
+    delimiter = THINKING_START_TOKEN if mode == "thinking" else THINKING_END_TOKEN
+    prompt = f"{BOS_TOKEN}{USER_TOKEN}Search?{ASSISTANT_TOKEN}{delimiter}<｜action｜>"
+    answer = f"Search{EOS_TOKEN}"
+    assert _decode_character_ids(result.input_ids.tolist()) == prompt + answer
+    assert (
+        _decode_character_ids(result.input_ids[result.assistant_mask].tolist()) == delimiter + "<｜action｜>" + answer
+    )
+    assert result.final_assistant_start == len(prompt)

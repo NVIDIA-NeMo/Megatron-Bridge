@@ -21,21 +21,19 @@ from typing import Any, Literal
 
 import torch
 
+from megatron.bridge.data.collators.registry import has_deepseek_v4_fingerprint
 from megatron.bridge.data.collators.sft import text_chat_collate_fn
 from megatron.bridge.data.conversation_processing import (
     AssistantMaskBoundaryConfig,
     TokenizedConversation,
     apply_chat_loss_mode,
-    assistant_mask_boundary_config_from_markers,
     build_assistant_loss_mask,
     get_processor_tokenizer,
+    is_text_only_chat_example,
     normalize_chat_conversation,
 )
 from megatron.bridge.models.deepseek.data.encoding_v4 import (
-    ASSISTANT_TOKEN,
-    EOS_TOKEN,
-    USER_TOKEN,
-    encode_deepseek_v4_messages,
+    encode_deepseek_v4_messages_with_spans,
 )
 
 
@@ -57,28 +55,6 @@ def _deepseek_v4_options(
         raise ValueError("DeepSeek-V4 truncate_history_thinking must be a boolean.")
     reasoning_effort = example.get("reasoning_effort")
     return thinking_mode, truncate_history_thinking, reasoning_effort
-
-
-def _normalize_deepseek_v4_conversation(
-    example_or_conversation: Mapping[str, Any] | Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Add the omitted content field used by OpenAI tool-call-only turns."""
-    if isinstance(example_or_conversation, Mapping):
-        normalized_source = dict(example_or_conversation)
-        for key in ("messages", "conversation", "conversations"):
-            if normalized_source.get(key) is not None:
-                messages = list(normalized_source[key])
-                normalized_source[key] = messages
-                break
-        else:
-            return normalize_chat_conversation(normalized_source)
-    else:
-        messages = list(example_or_conversation)
-        normalized_source = messages
-    for index, message in enumerate(messages):
-        if isinstance(message, Mapping) and message.get("role") == "assistant" and "content" not in message:
-            messages[index] = {**message, "content": None}
-    return normalize_chat_conversation(normalized_source)
 
 
 def _attach_tools(
@@ -107,12 +83,32 @@ def tokenize_deepseek_v4_example(
     boundary_config: AssistantMaskBoundaryConfig | None = None,
     warn_on_all_masked: bool = True,
     loss_mode: Literal["assistant", "last_turn", "full"] = "assistant",
+    thinking_mode: Literal["chat", "thinking"] | None = None,
+    validate_tokenizer: bool = False,
+    return_final_assistant_start: bool = False,
+    tool_schemas: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     **_: Any,
 ) -> TokenizedConversation:
     """Render and tokenize one DeepSeek-V4 chat row with the official encoder."""
-    source = example_or_conversation if isinstance(example_or_conversation, Mapping) else {}
-    conversation = _normalize_deepseek_v4_conversation(example_or_conversation)
-    tools = source.get("tools")
+    source = dict(example_or_conversation) if isinstance(example_or_conversation, Mapping) else {}
+    if thinking_mode is not None:
+        if thinking_mode not in {"chat", "thinking"}:
+            raise ValueError("DeepSeek-V4 thinking_mode must be 'chat' or 'thinking'.")
+        if source.get("thinking_mode") is not None or source.get("enable_thinking") is not None:
+            row_mode, _truncate_history_thinking, _reasoning_effort = _deepseek_v4_options(source)
+            if row_mode != thinking_mode:
+                raise ValueError("DeepSeek-V4 row thinking mode conflicts with configured thinking_mode.")
+        source["thinking_mode"] = thinking_mode
+    if source.get("thinking_mode") is not None and source.get("enable_thinking") is not None:
+        enabled = source["enable_thinking"]
+        if not isinstance(enabled, bool) or ("thinking" if enabled else "chat") != source["thinking_mode"]:
+            raise ValueError("DeepSeek-V4 thinking_mode and enable_thinking disagree.")
+    conversation = normalize_chat_conversation(example_or_conversation, preserve_model_fields=True)
+    if validate_tokenizer and not is_text_only_chat_example(source, conversation=conversation):
+        raise ValueError("DeepSeek-V4 chat tokenization supports text-only examples.")
+    tools = source.get("tools") or tool_schemas
+    if isinstance(tools, Mapping):
+        tools = [tools]
     if tools is not None and (
         not isinstance(tools, Sequence)
         or isinstance(tools, (str, bytes))
@@ -121,7 +117,14 @@ def tokenize_deepseek_v4_example(
         raise TypeError("DeepSeek-V4 tools must be a sequence of OpenAI-format tool dictionaries.")
     conversation = _attach_tools(conversation, tools)
     thinking_mode, truncate_history_thinking, reasoning_effort = _deepseek_v4_options(source)
-    rendered = encode_deepseek_v4_messages(
+    if thinking_mode == "thinking":
+        for message in conversation:
+            if message.get("role") == "assistant" and message.get("thinking"):
+                if message.get("reasoning_content") is None:
+                    message["reasoning_content"] = message["thinking"]
+                elif message["reasoning_content"] != message["thinking"]:
+                    raise ValueError("DeepSeek-V4 thinking and reasoning_content disagree.")
+    rendered, assistant_spans, final_character_start, last_assistant_start = encode_deepseek_v4_messages_with_spans(
         conversation,
         thinking_mode=thinking_mode,
         truncate_history_thinking=truncate_history_thinking,
@@ -129,18 +132,30 @@ def tokenize_deepseek_v4_example(
     )
 
     tokenizer = get_processor_tokenizer(processor)
+    if validate_tokenizer and not has_deepseek_v4_fingerprint(tokenizer):
+        raise ValueError("deepseek-v4 tokenization requires the DeepSeek-V4 tokenizer fingerprint.")
     input_ids = tokenizer.encode(rendered, add_special_tokens=False)
     input_tensor = torch.tensor(input_ids, dtype=torch.long)
 
+    def token_boundary(character_offset: int) -> int:
+        if character_offset == len(rendered):
+            return len(input_ids)
+        # Tokenization may merge across a text boundary. Include that boundary
+        # token in the response, matching the shared chat prefix-alignment rule.
+        prefix_ids = tokenizer.encode(rendered[:character_offset], add_special_tokens=False)
+        for index, (prefix_id, full_id) in enumerate(zip(prefix_ids, input_ids)):
+            if prefix_id != full_id:
+                return index
+        return min(len(prefix_ids), len(input_ids))
+
+    final_assistant_start = token_boundary(final_character_start) if return_final_assistant_start else None
+    last_turn_start = (
+        token_boundary(last_assistant_start) if loss_mode == "last_turn" and last_assistant_start is not None else None
+    )
+
     if loss_mode == "full":
         assistant_mask = torch.ones_like(input_tensor, dtype=torch.bool)
-    else:
-        boundary_config = boundary_config or assistant_mask_boundary_config_from_markers(
-            processor,
-            assistant_start=ASSISTANT_TOKEN,
-            assistant_end=EOS_TOKEN,
-            role_start_markers={"user": USER_TOKEN},
-        )
+    elif boundary_config is not None:
         assistant_mask = build_assistant_loss_mask(
             {"conversation": conversation},
             input_tensor,
@@ -149,24 +164,34 @@ def tokenize_deepseek_v4_example(
             boundary_config=boundary_config,
             warn_on_all_masked=warn_on_all_masked,
         ).to(dtype=torch.bool)
+    else:
+        assistant_mask = torch.zeros_like(input_tensor, dtype=torch.bool)
+        for start, end in assistant_spans:
+            assistant_mask[token_boundary(start) : token_boundary(end)] = True
     assistant_mask = apply_chat_loss_mode(
         assistant_mask,
         input_tensor,
         loss_mode=loss_mode,
         skipped_tokens=skipped_tokens,
+        last_turn_start=last_turn_start,
     )
     if max_length is not None and input_tensor.numel() > max_length:
         if getattr(tokenizer, "truncation_side", "right") == "left":
             start = input_tensor.numel() - max_length
             input_tensor = input_tensor[start:]
             assistant_mask = assistant_mask[start:]
+            if final_assistant_start is not None:
+                final_assistant_start = max(final_assistant_start - start, 0)
         else:
             input_tensor = input_tensor[:max_length]
             assistant_mask = assistant_mask[:max_length]
+            if final_assistant_start is not None:
+                final_assistant_start = min(final_assistant_start, max_length)
     return TokenizedConversation(
         input_ids=input_tensor,
         assistant_mask=assistant_mask,
         conversation=conversation,
+        final_assistant_start=final_assistant_start,
     )
 
 

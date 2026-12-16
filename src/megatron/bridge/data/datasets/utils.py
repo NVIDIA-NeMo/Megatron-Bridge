@@ -24,7 +24,7 @@ import signal
 import time
 from functools import lru_cache, partial
 from queue import Empty
-from typing import Any, Callable, Literal, Optional, Pattern, Type
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Pattern, Protocol, Type
 
 import numpy as np
 import torch
@@ -34,6 +34,10 @@ from torch.utils.data import Dataset
 
 from megatron.bridge.utils.common_utils import get_local_rank_preinit
 from megatron.bridge.utils.safe_pickle import safe_pickle_load
+
+
+if TYPE_CHECKING:
+    from megatron.bridge.data.conversation_processing import TokenizedConversation
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -940,11 +944,27 @@ def _chat_template_input_ids(tokenized_chat: Any) -> list[int]:
     return [int(token_id) for token_id in input_ids]
 
 
+class _ChatTokenizeCallback(Protocol):
+    def __call__(
+        self,
+        source: dict[str, Any],
+        tokenizer: MegatronTokenizer,
+        /,
+        *,
+        tool_schemas: dict[str, Any] | list[dict[str, Any]] | None,
+        skipped_tokens: torch.Tensor | None,
+        loss_mode: Literal["assistant", "last_turn", "full"],
+        return_final_assistant_start: bool,
+    ) -> "TokenizedConversation": ...
+
+
 def _chat_preprocess(
     source: dict,
     tokenizer: MegatronTokenizer,
     tool_schemas: dict[str, Any] | list[dict[str, Any]] | None = None,
     loss_mode: Literal["assistant", "last_turn", "full"] = "assistant",
+    *,
+    tokenize_impl: _ChatTokenizeCallback | None = None,
 ) -> dict:
     """
     Preprocess messages to apply chat template and tokenize. Returns a dictionary of tokens.
@@ -966,6 +986,7 @@ def _chat_preprocess(
         tool_schemas - Optional tool_schemas to supply to apply_chat_template, these will be superseded
            by tools supplied with the message
         loss_mode - Assistant-only, final-assistant-turn, or full-sequence loss
+        tokenize_impl - Optional resolved model-owned chat tokenizer
 
     Output:
         {
@@ -986,7 +1007,8 @@ def _chat_preprocess(
     from megatron.bridge.data.token_utils import extract_skipped_token_ids
 
     try:
-        tokenized = tokenize_chat_example(
+        tokenize = tokenize_impl or tokenize_chat_example
+        tokenized = tokenize(
             source,
             tokenizer,
             tool_schemas=tool_schemas,

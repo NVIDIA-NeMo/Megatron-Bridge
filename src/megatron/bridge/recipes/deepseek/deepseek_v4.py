@@ -140,6 +140,10 @@ def deepseek_v4_flash_sft_openmath_thinking_packed_config() -> ConfigContainer:
         enable_offline_packing=True,
         pad_seq_to_mult=2 * cfg.model.context_parallel_size,
     )
+    cfg.dataset.preprocessing.tokenizer_impl = "deepseek-v4"
+    cfg.dataset.preprocessing.thinking_mode = "thinking"
+    # Preserve positive packed rows and their order after truncation and packing.
+    cfg.dataset.offline_packing_specs.filter_zero_supervision = True
     return cfg
 
 

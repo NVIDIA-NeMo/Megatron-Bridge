@@ -32,6 +32,7 @@ _SCRIPT_PATH = _REPO_ROOT / "scripts" / "training" / "prepare_gpt_sft_packed_dat
 
 @dataclass
 class _PackedSequenceSpecs:
+    filter_zero_supervision: bool = False
     packed_sequence_size: int = 2048
     pad_seq_to_mult: int = 8
     num_tokenizer_workers: int = -1
@@ -205,6 +206,7 @@ def test_prepare_gpt_sft_packed_data_forwards_supported_overrides_and_explicit_p
     assert kwargs["input_path"] == train_input
     assert kwargs["output_path"] == train_output
     assert kwargs["output_metadata_path"] == metadata_output
+    assert kwargs["filter_zero_supervision"] is False
     assert kwargs["packed_sequence_size"] == 2048
     assert kwargs["max_seq_length"] == 4096
     assert kwargs["num_tokenizer_workers"] == expected_workers

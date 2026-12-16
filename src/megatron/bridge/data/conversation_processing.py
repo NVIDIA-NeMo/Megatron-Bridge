@@ -574,13 +574,16 @@ def _normalize_assistant_tool_call_arguments(turn: dict[str, Any]) -> None:
 
 def normalize_chat_conversation(
     example_or_conversation: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    *,
+    preserve_model_fields: bool = False,
 ) -> list[dict[str, Any]]:
     """Normalize supported text-chat schemas to OpenAI-style messages.
 
     Rows may use ``messages``, singular ``conversation``, or legacy plural
     ``conversations`` with ``from``/``value`` keys. Null message content is
     converted to an empty string before chat-template rendering, in either
-    supported schema.
+    supported schema. Model-owned preprocessing can retain auxiliary turn fields
+    and handle assistant turns whose payload is stored outside of content.
     """
     if isinstance(example_or_conversation, Mapping):
         source = example_or_conversation
@@ -604,6 +607,8 @@ def normalize_chat_conversation(
         if not isinstance(raw_turn, Mapping):
             raise ValueError("Chat conversation turns must be dictionaries.")
         turn = dict(raw_turn)
+        if preserve_model_fields and turn.get("role") == "assistant":
+            turn.setdefault("content", "")
         if "role" in turn and "content" in turn:
             if turn["content"] is None:
                 turn["content"] = ""
@@ -613,12 +618,16 @@ def normalize_chat_conversation(
         if "from" in turn and "value" in turn:
             role = str(turn["from"]).lower()
             value = turn["value"]
-            normalized.append(
-                {
-                    "role": _LEGACY_CHAT_ROLE_ALIASES.get(role, role),
-                    "content": "" if value is None else value,
-                }
+            message = (
+                {key: item for key, item in turn.items() if key not in ("from", "value")}
+                if preserve_model_fields
+                else {}
             )
+            message["role"] = _LEGACY_CHAT_ROLE_ALIASES.get(role, role)
+            message["content"] = "" if value is None else value
+            if preserve_model_fields:
+                _normalize_assistant_tool_call_arguments(message)
+            normalized.append(message)
             continue
         raise ValueError("Chat turns must contain role/content or legacy from/value fields.")
 
@@ -627,7 +636,9 @@ def normalize_chat_conversation(
     return normalized
 
 
-def is_text_only_chat_example(example: Mapping[str, Any]) -> bool:
+def is_text_only_chat_example(
+    example: Mapping[str, Any], *, conversation: Sequence[Mapping[str, Any]] | None = None
+) -> bool:
     """Return whether a supported chat row contains no media content parts."""
     top_level_media_keys = (
         "image",
@@ -644,10 +655,11 @@ def is_text_only_chat_example(example: Mapping[str, Any]) -> bool:
     )
     if any(example.get(key) is not None for key in top_level_media_keys):
         return False
-    try:
-        conversation = normalize_chat_conversation(example)
-    except ValueError:
-        return False
+    if conversation is None:
+        try:
+            conversation = normalize_chat_conversation(example)
+        except ValueError:
+            return False
     for turn in conversation:
         content = turn.get("content")
         if content is None:

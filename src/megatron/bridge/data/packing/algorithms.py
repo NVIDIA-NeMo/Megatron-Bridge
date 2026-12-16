@@ -273,10 +273,15 @@ def create_packing_strategy(
 
     packing_fn = globals()[packing_algorithm]
     assignments: list[list[int]] = packing_fn(all_seq_lens, pack_size)
-    packed_seq_lens = [sum(x) for x in assignments]
-    packing_factor = len(all_seq_lens) / len(packed_seq_lens)
+    return assignments, packing_metadata_from_assignments(assignments, pack_size)
 
-    max_seqlen = max(all_seq_lens)
+
+def packing_metadata_from_assignments(assignments: list[list[int]], pack_size: int) -> dict:
+    """Summarize the runtime lengths of the segments in each retained packed row."""
+    packed_seq_lens = [sum(lengths) for lengths in assignments]
+    packing_factor = sum(map(len, assignments)) / len(assignments)
+
+    max_seqlen = max(map(max, assignments))
     max_samples_per_bin = max([len(b) for b in assignments])
     min_packed_seqlen = min(packed_seq_lens)
     packing_efficiency = sum(packed_seq_lens) / len(packed_seq_lens) / pack_size * 100
@@ -296,7 +301,7 @@ def create_packing_strategy(
     logger.info(
         f">>>>> For pack size {pack_size}, average number of sequences per pack is n = {packing_factor:.3f} <<<<<"
     )
-    return assignments, packing_metadata
+    return packing_metadata
 
 
 def fill_packing_strategy(

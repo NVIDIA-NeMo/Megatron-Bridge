@@ -50,14 +50,23 @@ class ChatSFTPreprocessingConfig:
         loss_mode: Tokens that contribute to the loss. ``assistant`` trains all
             assistant turns, ``last_turn`` trains only the final assistant span,
             and ``full`` trains the complete rendered conversation.
+        tokenizer_impl: Registered model-owned chat tokenizer, or ``None`` for
+            the existing backend selection.
+        thinking_mode: Explicit reasoning policy for a model-owned tokenizer.
+            Rows may repeat this policy but must not contradict it.
     """
 
     loss_mode: Literal["assistant", "last_turn", "full"] = "assistant"
+    tokenizer_impl: str | None = None
+    thinking_mode: Literal["chat", "thinking"] | None = None
 
     def validate(self) -> None:
         """Validate chat preprocessing settings."""
         if self.loss_mode not in {"assistant", "last_turn", "full"}:
             raise ValueError("Chat SFT loss_mode must be assistant, last_turn, or full.")
+        from megatron.bridge.data.collators.registry import validate_model_chat_tokenizer
+
+        validate_model_chat_tokenizer(self.tokenizer_impl, thinking_mode=self.thinking_mode)
 
 
 @dataclass(kw_only=True)
@@ -222,7 +231,7 @@ def normalize_sft_example(
                 ],
                 **metadata,
             }
-        conversation = normalize_chat_conversation(row)
+        conversation = normalize_chat_conversation(row, preserve_model_fields=preprocessing.tokenizer_impl is not None)
         metadata = {
             key: value
             for key, value in row.items()

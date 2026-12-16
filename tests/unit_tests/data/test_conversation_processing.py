@@ -1543,6 +1543,7 @@ def test_ultrachat_style_row_has_matching_gpt_sft_and_direct_hf_collation():
     gpt_dataset.use_hf_tokenizer_chat_template = True
     gpt_dataset.loss_mode = "assistant"
     gpt_dataset.tool_schemas = None
+    gpt_dataset.tokenize_impl = None
     gpt_dataset.tokenizer = megatron_tokenizer
     gpt_dataset.output_original_text = False
     gpt_dataset.max_seq_length = 16

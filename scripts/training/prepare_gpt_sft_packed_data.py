@@ -145,6 +145,7 @@ def main() -> None:
             pad_seq_to_mult=offline_packing_specs.pad_seq_to_mult,
             num_tokenizer_workers=offline_packing_specs.num_tokenizer_workers,
             dataset_builder=build_gpt_sft_split,
+            filter_zero_supervision=offline_packing_specs.filter_zero_supervision,
         )
 
         if args.val_input_path and args.packed_val_data_path:
@@ -160,6 +161,7 @@ def main() -> None:
                 pad_seq_to_mult=offline_packing_specs.pad_seq_to_mult,
                 num_tokenizer_workers=offline_packing_specs.num_tokenizer_workers,
                 dataset_builder=build_gpt_sft_split,
+                filter_zero_supervision=offline_packing_specs.filter_zero_supervision,
             )
         elif args.val_input_path or args.packed_val_data_path:
             sys.exit("Error: --val-input-path and --packed-val-data-path must be provided together.")

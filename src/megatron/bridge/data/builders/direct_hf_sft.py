@@ -26,6 +26,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from transformers import AutoProcessor, AutoTokenizer
 
 from megatron.bridge.data.base import DataloaderConfig, DatasetBuildContext, validate_declarative_mapping
+from megatron.bridge.data.collators.registry import has_deepseek_v4_fingerprint
 from megatron.bridge.data.collators.sft import text_chat_collate_fn, text_prompt_completion_collate_fn
 from megatron.bridge.data.conversation_processing import get_processor_tokenizer, is_text_only_chat_example
 from megatron.bridge.data.datasets.direct_sft import DirectSFTDataset
@@ -55,9 +56,6 @@ from megatron.bridge.training.tokenizers.tokenizer import MegatronTokenizer
 logger = logging.getLogger(__name__)
 
 CollateFunction = Callable[..., dict[str, torch.Tensor]]
-_DEEPSEEK_V4_TOKENIZER_SIZE = 129280
-_DEEPSEEK_V4_ASSISTANT_TOKEN = "<｜Assistant｜>"
-_DEEPSEEK_V4_ASSISTANT_TOKEN_ID = 128804
 
 
 @dataclass(kw_only=True)
@@ -330,10 +328,24 @@ def select_direct_hf_sft_collate(
     collate_impl: CollateFunction | None = None,
 ) -> CollateFunction | None:
     """Select a shared text collator for the explicit preprocessing variant."""
-    if collate_impl is not None:
+    if collate_impl is not None and not (
+        isinstance(preprocessing, ChatSFTPreprocessingConfig) and preprocessing.tokenizer_impl is not None
+    ):
         return collate_impl
     preprocessing = preprocessing or ChatSFTPreprocessingConfig()
     validate_sft_preprocessing_config(preprocessing)
+    if isinstance(preprocessing, ChatSFTPreprocessingConfig) and preprocessing.tokenizer_impl is not None:
+        from megatron.bridge.data.collators.registry import resolve_model_chat_tokenizer
+
+        if collate_impl is not None:
+            raise ValueError("Explicit tokenizer_impl cannot be combined with a custom collate_impl.")
+        return partial(
+            text_chat_collate_fn,
+            loss_mode=preprocessing.loss_mode,
+            tokenize_impl=resolve_model_chat_tokenizer(
+                preprocessing.tokenizer_impl, thinking_mode=preprocessing.thinking_mode
+            ),
+        )
     if isinstance(preprocessing, ChatSFTPreprocessingConfig):
         if all(is_text_only_chat_example(example) for example in examples):
             return partial(text_chat_collate_fn, loss_mode=preprocessing.loss_mode)
@@ -348,18 +360,10 @@ def select_direct_hf_sft_collate(
 def _model_collate_key(processor: Any) -> str:
     tokenizer = get_processor_tokenizer(processor)
     name_or_path = getattr(tokenizer, "name_or_path", "")
-    convert_tokens_to_ids = getattr(tokenizer, "convert_tokens_to_ids", None)
-    try:
-        has_deepseek_v4_fingerprint = len(tokenizer) == _DEEPSEEK_V4_TOKENIZER_SIZE and (
-            callable(convert_tokens_to_ids)
-            and convert_tokens_to_ids(_DEEPSEEK_V4_ASSISTANT_TOKEN) == _DEEPSEEK_V4_ASSISTANT_TOKEN_ID
-        )
-    except TypeError:
-        has_deepseek_v4_fingerprint = False
     if (
         isinstance(name_or_path, str)
         and "deepseek-v4" in name_or_path.lower().replace("_", "-")
-        and has_deepseek_v4_fingerprint
+        and has_deepseek_v4_fingerprint(tokenizer)
     ):
         return "deepseek-v4"
     return type(processor).__name__
@@ -391,7 +395,12 @@ def build_direct_hf_sft_split(
     if examples is None:
         examples = _load_split_examples(config, source)
     collate_key = _model_collate_key(processor)
-    if collate_impl is None and always_use_model_collate(collate_key):
+    if (
+        isinstance(config.preprocessing, ChatSFTPreprocessingConfig)
+        and config.preprocessing.tokenizer_impl is not None
+    ):
+        selected_collate = select_direct_hf_sft_collate(examples, config.preprocessing, collate_impl)
+    elif collate_impl is None and always_use_model_collate(collate_key):
         if not isinstance(config.preprocessing, ChatSFTPreprocessingConfig):
             raise ValueError(
                 f"Processor type '{type(processor).__name__}' requires chat preprocessing through its "

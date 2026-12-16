@@ -72,6 +72,8 @@ _SEMANTIC_DATASET_KWARGS = {
     "answer_only_loss",
     "chat",
     "chat_loss_mode",
+    "chat_tokenizer_impl",
+    "chat_thinking_mode",
     "label_key",
     "prompt_completion_config",
     "prompt_template",
@@ -188,6 +190,15 @@ def _gpt_sft_blend_identity(config: "GPTSFTDatasetConfig") -> dict[str, Any] | N
     return identity
 
 
+def _preprocessing_identity(preprocessing: SFTPreprocessingConfig) -> dict[str, Any]:
+    identity = asdict(preprocessing)
+    if isinstance(preprocessing, ChatSFTPreprocessingConfig) and preprocessing.tokenizer_impl is None:
+        # Keep existing default chat materializations and packs addressable.
+        identity.pop("tokenizer_impl")
+        identity.pop("thinking_mode")
+    return identity
+
+
 def _packing_fingerprint(config: "GPTSFTDatasetConfig", dataset_kwargs: dict[str, Any] | None) -> str:
     """Fingerprint every setting that can change builder-managed packed rows."""
     preprocessing = resolve_gpt_sft_preprocessing(config)
@@ -196,10 +207,12 @@ def _packing_fingerprint(config: "GPTSFTDatasetConfig", dataset_kwargs: dict[str
         "seed": config.seed,
         "preprocessing_explicit": config.preprocessing is not None,
         "preprocessing_type": type(preprocessing).__name__,
-        "preprocessing": asdict(preprocessing),
+        "preprocessing": _preprocessing_identity(preprocessing),
         "dataset_kwargs": dataset_kwargs,
         "data_blends": _gpt_sft_blend_identity(config),
     }
+    if config.offline_packing_specs is not None and config.offline_packing_specs.filter_zero_supervision:
+        packing_identity["zero_supervision_policy"] = "effective-answer-mask-v1"
     if (
         config.offline_packing_specs is not None
         and config.offline_packing_specs.max_single_sequence_length is not None
@@ -359,6 +372,12 @@ class GPTSFTDatasetConfig(DataloaderConfig):
             raise ValueError("enable_offline_packing must be True when offline_packing_specs is set.")
         if self.offline_packing_specs is not None and self.offline_packing_specs.packed_sequence_size <= 0:
             raise ValueError("offline_packing_specs.packed_sequence_size must be greater than 0.")
+        if (
+            self.offline_packing_specs is not None
+            and self.offline_packing_specs.filter_zero_supervision
+            and (self.dataset_kwargs or {}).get("answer_only_loss", True) is not True
+        ):
+            raise ValueError("filter_zero_supervision requires answer_only_loss=True.")
         if self.hf_rewrite and self.offline_packing_specs is not None:
             explicit_packed_paths = (
                 self.offline_packing_specs.packed_train_data_path,
@@ -459,7 +478,7 @@ def resolve_gpt_sft_dataset_root(config: GPTSFTDatasetConfig) -> str | Path:
         "validation_seed": config.seed if config.hf_validation_proportion is not None else None,
         "do_validation": config.do_validation,
         "do_test": config.do_test,
-        "preprocessing": asdict(preprocessing),
+        "preprocessing": _preprocessing_identity(preprocessing),
         "preprocessing_type": type(preprocessing).__name__,
     }
     encoded_identity = json.dumps(
@@ -493,6 +512,11 @@ def normalize_gpt_sft_dataset_kwargs(config: GPTSFTDatasetConfig) -> dict[str, A
             "use_hf_tokenizer_chat_template": True,
             "chat_loss_mode": preprocessing.loss_mode,
         }
+        if preprocessing.tokenizer_impl is not None:
+            preprocessing_kwargs.update(
+                chat_tokenizer_impl=preprocessing.tokenizer_impl,
+                chat_thinking_mode=preprocessing.thinking_mode,
+            )
     else:
         preprocessing_kwargs = {
             "chat": False,
@@ -727,6 +751,8 @@ def build_gpt_sft_split(
     chat = options.pop("chat", False)
     use_hf_tokenizer_chat_template = options.pop("use_hf_tokenizer_chat_template", True)
     chat_loss_mode = options.pop("chat_loss_mode", "assistant")
+    chat_tokenizer_impl = options.pop("chat_tokenizer_impl", None)
+    chat_thinking_mode = options.pop("chat_thinking_mode", None)
     tool_schemas = options.pop("tool_schemas", None)
     dataset_init_kwargs = {
         "file_path": path_str,
@@ -786,6 +812,8 @@ def build_gpt_sft_split(
             **dataset_init_kwargs,
             use_hf_tokenizer_chat_template=use_hf_tokenizer_chat_template,
             loss_mode=chat_loss_mode,
+            tokenizer_impl=chat_tokenizer_impl,
+            thinking_mode=chat_thinking_mode,
             tool_schemas=tool_schemas,
             enable_in_batch_packing=enable_in_batch_packing,
             in_batch_packing_pad_to_multiple_of=in_batch_packing_pad_to_multiple_of,
@@ -949,6 +977,7 @@ class GPTSFTDatasetBuilder:
             return
 
         print_rank_0(f"Preparing packed {split_name} data at {packed_path}")
+        assert self.offline_packing_specs is not None
         prepare_gpt_sft_packed_data(
             input_path=input_path,
             output_path=packed_path,
@@ -961,6 +990,7 @@ class GPTSFTDatasetBuilder:
             pad_seq_to_mult=self._pad_seq_to_mult,
             num_tokenizer_workers=self._num_tokenizer_workers,
             dataset_builder=build_gpt_sft_split,
+            filter_zero_supervision=self.offline_packing_specs.filter_zero_supervision,
         )
 
     def _packed_path_exists(self, path: Union[str, Path]) -> bool:

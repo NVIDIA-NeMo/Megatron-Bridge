@@ -221,6 +221,9 @@ def test_flash_packed_sft_recipe_uses_gb200_training_contract() -> None:
     assert cfg.model.calculate_per_token_loss is True
     assert "mhc" not in cfg.model.recompute_modules
     assert cfg.model.fine_grained_activation_offloading is True
+    assert cfg.dataset.preprocessing.tokenizer_impl == "deepseek-v4"
+    assert cfg.dataset.preprocessing.thinking_mode == "thinking"
+    assert cfg.dataset.offline_packing_specs.filter_zero_supervision
     assert cfg.model.offload_modules == ["core_attn", "attn_proj"]
     assert cfg.model.fine_grained_offloading_max_inflight_offloads == 2
     assert cfg.env_vars["NVTE_CPU_OFFLOAD_V1"] == 1

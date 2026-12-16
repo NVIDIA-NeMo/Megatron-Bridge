@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -325,3 +326,34 @@ def test_materialize_dataset_items_preserves_dict_items():
     # Items may be reordered in parallel mode; check by lookup
     ids = {tuple(r["input_ids"].tolist()) for r in result_parallel}
     assert ids == {(0, 1), (1, 2), (2, 3), (3, 4)}
+
+
+@pytest.mark.parametrize("filter_enabled", [False, True])
+def test_zero_supervision_filter_preserves_packed_targets(monkeypatch, tmp_path, filter_enabled):
+    rows = [
+        {"input_ids": [1, 2, 3, 4, 5], "loss_mask": [True, False, False, False, False]},
+        {"input_ids": [6, 7, 8], "loss_mask": [False, False, True]},
+        {"input_ids": [9, 10, 11], "loss_mask": [False, True, True]},
+    ]
+    monkeypatch.setattr("megatron.bridge.data.packing.offline.tokenize_dataset", lambda *args, **kwargs: rows)
+    path = tmp_path / "packed.npy"
+    metadata = tmp_path / "meta.json"
+    prepare_gpt_sft_packed_data(
+        tmp_path / "rows.jsonl",
+        path,
+        metadata,
+        4,
+        SimpleNamespace(eos_id=0),
+        4,
+        dataset_builder=lambda: None,
+        filter_zero_supervision=filter_enabled,
+    )
+    packed = np.load(path, allow_pickle=True).tolist()
+    assert len(packed) == (1 if filter_enabled else 2)
+    kept = next(row for row in packed if any(row["loss_mask"]))
+    assert kept["seq_start_id"] == [0, 3]
+    assert sum(kept["loss_mask"]) == 3
+    assert not kept["loss_mask"][2] and not kept["loss_mask"][5]
+    (summary,) = json.loads(metadata.read_text())
+    assert summary["dataset_max_seqlen"] == (2 if filter_enabled else 4)
+    assert summary["max_samples_per_bin"] == 2

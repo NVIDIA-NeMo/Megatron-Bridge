@@ -945,6 +945,8 @@ class GPTSFTChatDataset(GPTSFTDataset):
         use_hf_tokenizer_chat_template: bool = True,
         loss_mode: Literal["assistant", "last_turn", "full"] = "assistant",
         tool_schemas: str | dict | None = None,
+        tokenizer_impl: str | None = None,
+        thinking_mode: Literal["chat", "thinking"] | None = None,
         **kwargs,
     ):
         """
@@ -972,6 +974,8 @@ class GPTSFTChatDataset(GPTSFTDataset):
                 True; set to False only for the legacy special-token formatter.
             loss_mode: Assistant-only, final-assistant-turn, or full-sequence loss.
             tool_schemas: Tool schemas for function calling (JSON string or dict)
+            tokenizer_impl: Optional registered model-owned chat tokenizer.
+            thinking_mode: Explicit reasoning policy for that tokenizer.
             **kwargs: Additional arguments passed to parent GPTSFTDataset
         """
         self.use_hf_tokenizer_chat_template = use_hf_tokenizer_chat_template
@@ -979,6 +983,19 @@ class GPTSFTChatDataset(GPTSFTDataset):
         if self.loss_mode not in {"assistant", "last_turn", "full"}:
             raise ValueError("Chat SFT loss_mode must be assistant, last_turn, or full.")
         self.tool_schemas = tool_schemas
+        from megatron.bridge.data.collators.registry import (
+            resolve_model_chat_tokenizer,
+            validate_model_chat_tokenizer,
+        )
+
+        validate_model_chat_tokenizer(tokenizer_impl, thinking_mode=thinking_mode)
+        if tokenizer_impl is not None and not use_hf_tokenizer_chat_template:
+            raise ValueError("Model chat tokenization cannot use the legacy special-token formatter.")
+        self.tokenize_impl = (
+            resolve_model_chat_tokenizer(tokenizer_impl, thinking_mode=thinking_mode)
+            if tokenizer_impl is not None
+            else None
+        )
 
         # Parse tool_schemas if it's a JSON string
         if isinstance(self.tool_schemas, str):
@@ -987,8 +1004,8 @@ class GPTSFTChatDataset(GPTSFTDataset):
         # Initialize parent class
         super().__init__(file_path, tokenizer, **kwargs)
 
-        # Validate tokenizer if using HF chat template
-        if self.use_hf_tokenizer_chat_template:
+        # Only the generic HF path calls apply_chat_template.
+        if self.use_hf_tokenizer_chat_template and self.tokenize_impl is None:
             if not hasattr(self.tokenizer, "_tokenizer") or not hasattr(
                 self.tokenizer._tokenizer, "apply_chat_template"
             ):
@@ -1044,6 +1061,7 @@ class GPTSFTChatDataset(GPTSFTDataset):
                 self.tokenizer,
                 self.tool_schemas,
                 loss_mode=self.loss_mode,
+                tokenize_impl=self.tokenize_impl,
             )
 
         # store metadata in dataset, in case user may have keys required in the prediction json files
