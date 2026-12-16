@@ -337,8 +337,8 @@ class Ernie55SplitFeatureRouter(TopKRouter):
             packed_seq_params: Unused; ERNIE routing does not depend on sequence boundaries.
 
         Returns:
-            ``(probs, routing_map)``: fp32 probabilities ``[tokens, num_experts]`` with ``k`` non-zero
-            entries per row, and the matching boolean map.
+            NCCL EP receives expert IDs and the fp32 weights in the layout required by Megatron-Core.
+            Other dispatchers receive full-width fp32 weights and a boolean routing map.
         """
         del input_ids, packed_seq_params
         scores = logits.reshape(-1, self.config.num_moe_experts).float()
@@ -351,12 +351,22 @@ class Ernie55SplitFeatureRouter(TopKRouter):
         if self.config.ernie_norm_topk_prob and self.topk > 1:
             probs = probs / (probs.sum(dim=-1, keepdim=True) + _TOPK_NORM_EPS)
         probs = probs * self.routed_scaling_factor_param[top_indices]
-        routing_probs = torch.zeros_like(scores).scatter(-1, top_indices, probs)
-        routing_map = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, top_indices, True)
+        if (
+            self.config.moe_token_dispatcher_type == "flex"
+            and self.config.moe_flex_dispatcher_backend == "ncclep"
+            and self.config.moe_megakernel_backend is None
+        ):
+            # Preserve the selected IDs even when a learned expert scale makes a selected weight nonpositive.
+            routing_map = top_indices
+        else:
+            routing_map = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, top_indices, True)
         if not self.frozen_expert_bias:
             # Megatron-Core counts only while autograd is enabled (once per token under full recompute).
             self._apply_expert_bias(routing_map, padding_mask=padding_mask)
-        return routing_probs, routing_map
+        compact_route_probs = getattr(self, "_compact_route_probs", None)
+        if compact_route_probs is not None and compact_route_probs(routing_map.dtype != torch.bool):
+            return probs, routing_map
+        return torch.zeros_like(scores).scatter(-1, top_indices, probs), routing_map
 
 
 class Ernie55LatentProjection(MegatronModule):

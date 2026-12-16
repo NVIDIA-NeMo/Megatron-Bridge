@@ -300,7 +300,9 @@ def _ernie55_settings(hf_config: PretrainedConfig) -> dict[str, Any]:
         moe_latent_size=int(latent_size) if latent_size else None,
         moe_use_norm_before_up_proj=bool(getattr(hf_config, "latent_moe_use_norm", False)) if latent_size else False,
         moe_grouped_gemm=True,
-        moe_token_dispatcher_type="alltoall",
+        moe_token_dispatcher_type="flex",
+        moe_flex_dispatcher_backend="ncclep",
+        moe_permute_fusion=True,
     )
 
 

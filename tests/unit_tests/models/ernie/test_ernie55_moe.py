@@ -53,7 +53,7 @@ from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParall
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe import moe_layer as mcore_moe_layer
-from megatron.core.transformer.moe import moe_logging
+from megatron.core.transformer.moe import moe_logging, moe_utils
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.router import TopKRouter
@@ -544,6 +544,25 @@ def test_z_loss_is_taken_on_the_scores(pg_collection):
         grads[coeff] = (router.weight.grad.clone(), router.weight_1.grad.clone())
     for without, with_zero in zip(grads[None], grads[0.0]):
         torch.testing.assert_close(with_zero, without, rtol=0, atol=0)
+
+
+def test_ncclep_preserves_selected_experts_with_nonpositive_weights(pg_collection):
+    config = _config(moe_token_dispatcher_type="flex", moe_flex_dispatcher_backend="ncclep", moe_router_topk=2)
+    router = _router(config, pg_collection)
+    with torch.no_grad():
+        router.expert_bias.zero_()
+        router.routed_scaling_factor_param.fill_(-1)
+        router.routed_scaling_factor_param[-1] = 0
+    scores = torch.arange(config.num_moe_experts, dtype=torch.float32).unsqueeze(0)
+    probs, indices = router.routing(scores)
+    assert torch.equal(indices, scores.topk(2).indices)
+    if "ncclep" in getattr(moe_utils, "COMPACT_ROUTE_PROBS_FLEX_BACKENDS", ()):
+        assert probs.shape == indices.shape
+        weights = probs
+    else:
+        assert probs.shape == scores.shape
+        weights = probs.gather(1, indices)
+    assert weights[0, 0] == 0 and weights[0, 1] < 0
 
 
 def test_z_loss_excludes_padding(pg_collection):
