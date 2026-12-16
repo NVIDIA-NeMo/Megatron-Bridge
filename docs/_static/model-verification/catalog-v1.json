@@ -1088,7 +1088,7 @@
           "workflow": "peft"
         },
         {
-          "bridge_commit": "07c5cc30d0510d437bfbbe7b12d9d98387295d89",
+          "bridge_commit": "dc3fe4608f5b97fa12980485e30169e429d1b841",
           "command_topologies": [
             {
               "gpus_per_node": "4",
@@ -1103,19 +1103,19 @@
           "dimensions": {},
           "enabled_features": {},
           "entry_id": "deepseek-v4-flash-checkpoint-resume-gb200",
-          "expected_result": "Use the same NeMo 26.12.rc4 environment and Bridge revision as the pretraining run. Restore its step-50 checkpoint and compare LM loss at steps 51 and 100 against the uninterrupted WikiText-103 run. An instrumented RC4 continuation passed those two loss checks. Verification of this direct command remains open. The August 2026 verification on Bridge dff6445009 passed both checks using The Pile.\n",
+          "expected_result": "The verified NeMo 26.12.rc4 run used a local change in Bridge train.py that wrapped the eligible optimizers\u2019 _copy_main_params_to_param_buffer() loop in torch.no_grad(). It restored the step-50 checkpoint, completed steps 51\u2013100 with zero skipped or NaN iterations, and saved step 100. Resumed and uninterrupted LM losses were 1.819112 and 1.819059 at step 51, and 1.699730 and 1.699066 at step 100. Both differences passed the card\u2019s 1% relative and 1e-6 absolute tolerance.\n",
           "hardware": "GB200",
-          "last_verified": null,
+          "last_verified": "2026-12-11",
           "metrics": {
-            "final_loss": null,
-            "initial_loss": null,
-            "last_10_steps_model_tflops_per_gpu_avg": null,
-            "last_10_steps_step_time_ms_avg": null,
-            "last_10_steps_tokens_per_second_per_gpu_avg": null
+            "final_loss": 1.69973,
+            "initial_loss": 1.819112,
+            "last_10_steps_model_tflops_per_gpu_avg": 222.51,
+            "last_10_steps_step_time_ms_avg": 6695.48,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 2447.023962
           },
           "precision": "fp8_mx",
           "source_pointer": "items.checkpoint_resume.GB200",
-          "status": "unverified",
+          "status": "verified",
           "variant": null,
           "workflow": "checkpoint_resume"
         },
@@ -1190,7 +1190,7 @@
       "min_transformers_version": "5.12.0",
       "slug": "deepseek-v4-flash",
       "source_card": "examples/model_verification_cards/deepseek-v4-flash/card.yaml",
-      "summary": "Performance scope: pretrain_performance.GB200 and pretrain_performance.GB300 use their tuned canonical 128-GPU MXFP8 recipes. Timing and throughput metrics from functional training items are sanity checks rather than optimized performance results.\nHistorical verified Megatron-backed workflows below use their item-pinned Bridge revisions and the Megatron-Core dev branch. The migrated native-main long-context command is unverified and requires native DSv4 packed-CP support from Megatron-Core PR #7469. Follow examples/models/deepseek_v4/README.md for model setup.\nDeepSeek-V4-Flash verification covers GPU import at the item-pinned Bridge revision. The GB200 pretraining entry uses NeMo 26.12.rc4. On 64 GPUs, the MXFP8 library recipe used the tokenizer from the pinned HF model revision. It completed 100 steps on indexed WikiText-103 with selective recompute over mla_up_proj and moe, and saved checkpoints at steps 50 and 100. The August 2026 checkpoint-resume verification used The Pile and its own uninterrupted reference on Bridge dff6445009. A capacity-1.5 performance screen averaged 206.56 TFLOP/s/GPU over steps 2-8, but dropped 66.16% of expert assignments and 64.23% of routing probability mass; that result is benchmark-only and is excluded from the natural-routing library recipe and verification metrics. CPU conversion remains unverified because the available nodes lacked sufficient RAM. Standard Megatron KV-cache inference is unsupported for DSV4 hybrid attention; inference uses the HF-native path after export.\nThe GB200 packed SFT recipe uses grouped GEMM, static packed-sequence shapes, selective whole-MoE recompute, and attention activation offload while preserving the base SFT objective. Its final objective-preserving configuration completed 100 finite steps and a fresh-process checkpoint reload. GPU export of both the imported model and the step-100 SFT checkpoint produced exact BF16 inventories and passed independent strict GPU-only HF reloads. The public post-SFT workflow also produced identical bounded greedy completions from two independent reloads. A historical 100-step CP2 run used the older dev API; it does not verify the migrated native-main long-context command below.\nThe GB200 packed PEFT recipe applies rank-32 LoRA to the DeepSeek MLA projections and to separate routed/shared expert FC1/FC2 projections. Its execution path uses scoped Transformer Engine CUDA graphs and tuned HybridEP dispatch. It completed 100 finite steps, saved an adapter-only checkpoint, and reloaded that checkpoint in a fresh process for finite step 101.\n",
+      "summary": "Performance scope: pretrain_performance.GB200 and pretrain_performance.GB300 use their tuned canonical 128-GPU MXFP8 recipes. Timing and throughput metrics from functional training items are sanity checks rather than optimized performance results.\nHistorical verified Megatron-backed workflows below use their item-pinned Bridge revisions and the Megatron-Core dev branch. The migrated native-main long-context command is unverified and requires native DSv4 packed-CP support from Megatron-Core PR #7469. Follow examples/models/deepseek_v4/README.md for model setup.\nDeepSeek-V4-Flash verification covers GPU import at the item-pinned Bridge revision. The GB200 pretraining entry uses NeMo 26.12.rc4. On 64 GPUs, the MXFP8 library recipe used the tokenizer from the pinned HF model revision. It completed 100 steps on indexed WikiText-103 with selective recompute over mla_up_proj and moe, and saved checkpoints at steps 50 and 100. An RC4 continuation with the optimizer parameter-copy guard described in the checkpoint-resume entry restored step 50 and passed both LM-loss comparisons. A capacity-1.5 performance screen averaged 206.56 TFLOP/s/GPU over steps 2-8, but dropped 66.16% of expert assignments and 64.23% of routing probability mass; that result is benchmark-only and is excluded from the natural-routing library recipe and verification metrics. CPU conversion remains unverified because the available nodes lacked sufficient RAM. Standard Megatron KV-cache inference is unsupported for DSV4 hybrid attention; inference uses the HF-native path after export.\nThe GB200 packed SFT recipe uses grouped GEMM, static packed-sequence shapes, selective whole-MoE recompute, and attention activation offload while preserving the base SFT objective. Its final objective-preserving configuration completed 100 finite steps and a fresh-process checkpoint reload. GPU export of both the imported model and the step-100 SFT checkpoint produced exact BF16 inventories and passed independent strict GPU-only HF reloads. The public post-SFT workflow also produced identical bounded greedy completions from two independent reloads. A historical 100-step CP2 run used the older dev API; it does not verify the migrated native-main long-context command below.\nThe GB200 packed PEFT recipe applies rank-32 LoRA to the DeepSeek MLA projections and to separate routed/shared expert FC1/FC2 projections. Its execution path uses scoped Transformer Engine CUDA graphs and tuned HybridEP dispatch. It completed 100 finite steps, saved an adapter-only checkpoint, and reloaded that checkpoint in a fresh process for finite step 101.\n",
       "title": "deepseek_v4_flash"
     },
     {

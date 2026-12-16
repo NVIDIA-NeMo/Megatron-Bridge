@@ -35,6 +35,7 @@ TRAINING_THROUGHPUT_INPUTS = {
     ("deepseek-v3", "pretrain_performance", "GB300"): (4096, 4096, 256),
     ("deepseek-v3", "pretrain_performance_hsdp", "GB300"): (4096, 1024, 256),
     ("deepseek-v4-flash", "pretrain", "GB200"): (4096, 256, 64),
+    ("deepseek-v4-flash", "checkpoint_resume", "GB200"): (4096, 256, 64),
     ("deepseek-v4-flash", "sft", "GB200"): (1024, 128, 32),
     ("deepseek-v4-flash", "peft", "GB200"): (1024, 128, 32),
     ("deepseek-v4-flash", "pretrain_performance", "GB200"): (4096, 2048, 128),
