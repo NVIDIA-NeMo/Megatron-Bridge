@@ -68,6 +68,7 @@ _VRNVL72_CUDNN_LAYERNORM_RECIPES = {
     "gpt_oss_20b_pretrain_8gpu_vrnvl72_nvfp4_config",
     "gpt_oss_20b_pretrain_64gpu_vrnvl72_nvfp4_config",
     "kimi_k2_pretrain_256gpu_vrnvl72_fp8mx_config",
+    "kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config",
     "llama3_70b_pretrain_64gpu_vrnvl72_bf16_config",
     "nemotron_3_nano_pretrain_8gpu_vrnvl72_bf16_config",
     "nemotron_3_nano_pretrain_8gpu_vrnvl72_fp8mx_config",
@@ -357,6 +358,11 @@ def test_explicit_environment_invariants_across_all_flat_recipes():
         (
             "kimi/gb300/kimi_k3.py",
             "kimi_k3_pretrain_256gpu_gb300_fp8mx_config",
+            {"TORCH_DIST_USE_NCCL2": 0},
+        ),
+        (
+            "kimi/vrnvl72/kimi_k3.py",
+            "kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config",
             {"TORCH_DIST_USE_NCCL2": 0},
         ),
         (

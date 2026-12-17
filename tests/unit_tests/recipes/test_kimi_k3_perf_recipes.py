@@ -30,6 +30,7 @@ from megatron.bridge.perf_recipes.kimi.gb300.kimi_k3 import (
     kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config,
     kimi_k3_pretrain_256gpu_gb300_fp8mx_config,
 )
+from megatron.bridge.perf_recipes.kimi.vrnvl72.kimi_k3 import kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.utils.activation_map import callable_to_str, str_to_callable
 
@@ -42,10 +43,14 @@ pytestmark = [
     ),
 ]
 
+_ALL_FACTORIES = [
+    kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config,
+    kimi_k3_pretrain_256gpu_gb300_fp8mx_config,
+    kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config,
+]
 
-@pytest.mark.parametrize(
-    "factory", [kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config, kimi_k3_pretrain_256gpu_gb300_fp8mx_config]
-)
+
+@pytest.mark.parametrize("factory", _ALL_FACTORIES)
 def test_model_serialization_preserves_situ_and_backend(factory: Callable[[], ConfigContainer]) -> None:
     model = factory().model
     serialized = model.as_dict()
@@ -97,9 +102,7 @@ def test_proxy_retains_width_but_has_one_stage_and_no_mtp() -> None:
     assert cfg.model.moe_router_force_load_balancing
 
 
-@pytest.mark.parametrize(
-    "factory", [kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config, kimi_k3_pretrain_256gpu_gb300_fp8mx_config]
-)
+@pytest.mark.parametrize("factory", _ALL_FACTORIES)
 def test_native_hybrid_flops_forwards_actual_token_statistics(
     monkeypatch: pytest.MonkeyPatch, factory: Callable[[], ConfigContainer]
 ) -> None:
@@ -131,6 +134,7 @@ def test_native_hybrid_flops_forwards_actual_token_statistics(
     [
         ("kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config", 64),
         ("kimi_k3_pretrain_256gpu_gb300_fp8mx_config", 256),
+        ("kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config", 64),
     ],
 )
 def test_public_recipe_loader_selects_mxfp8(monkeypatch: pytest.MonkeyPatch, name: str, num_gpus: int) -> None:
@@ -173,6 +177,19 @@ def test_full_geometry_and_pipeline_batch() -> None:
     assert model.moe_megakernel_backend == "mok"
     assert cfg.mixed_precision.fp8_recipe == "mxfp8"
     assert cfg.env_vars["TORCH_DIST_USE_NCCL2"] == 0
+
+
+def test_vrnvl72_proxy_differs_from_gb300_only_in_process_environment() -> None:
+    vrnvl72 = kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config()
+    gb300 = kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config()
+    assert vrnvl72.env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] == 32
+    assert vrnvl72.env_vars["TORCH_DIST_USE_NCCL2"] == 0
+    assert vrnvl72.env_vars["NVTE_NORM_FWD_USE_CUDNN"] == vrnvl72.env_vars["NVTE_NORM_BWD_USE_CUDNN"] == 1
+    assert {name: value for name, value in vrnvl72.env_vars.items() if name != "CUDA_DEVICE_MAX_CONNECTIONS"} == {
+        name: value for name, value in gb300.env_vars.items() if name != "CUDA_DEVICE_MAX_CONNECTIONS"
+    }
+    vrnvl72.env_vars = gb300.env_vars
+    assert vrnvl72.to_dict() == gb300.to_dict()
 
 
 @pytest.mark.parametrize("pp_blocks", [(93,), (24, 24, 24, 21)])

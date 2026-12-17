@@ -32,3 +32,4 @@ from megatron.bridge.perf_recipes.kimi.vrnvl72.kimi_k2 import (
     kimi_k2_pretrain_256gpu_vrnvl72_bf16_config,
     kimi_k2_pretrain_256gpu_vrnvl72_fp8mx_config,
 )
+from megatron.bridge.perf_recipes.kimi.vrnvl72.kimi_k3 import kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config

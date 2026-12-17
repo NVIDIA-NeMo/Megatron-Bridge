@@ -50,12 +50,19 @@ routing make these performance benchmarks rather than convergence recipes.
 | --- | --- | --- | --- | --- |
 | `kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config` | 64 GB300 | 24 full-width blocks | PP1 | Disabled |
 | `kimi_k3_pretrain_256gpu_gb300_fp8mx_config` | 256 GB300 | 93 blocks | PP4 | 1 layer |
+| `kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config` | 64 VR NVL72 | 24 full-width blocks | PP1 | Disabled |
 
 The proxy originated in Ze Yang's [#7066](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7066).
 Its ordinary PP1 schedule does not establish full-model memory fit or throughput.
 The full recipe splits the trunk into 24/24/24/21 blocks across four pipeline
 stages and places MTP on the last stage. Keep each EP64 group within one NVLink
-domain, using 16 nodes with four GB300 GPUs each.
+domain, using 16 nodes with four GPUs each.
+
+The VR NVL72 proxy reuses the GB300 proxy's model, parallel layout and
+optimizer and differs only in the process environment, which raises
+`CUDA_DEVICE_MAX_CONNECTIONS` to 32. It needs Rubin builds of Transformer
+Engine, MoK and FLA, and the same Emerging-Optimizers release as the GB300
+recipes.
 
 After `./scripts/switch_mcore.sh dev` and provisioning the optional dependencies,
 launch the full benchmark through the standard training entry point:
