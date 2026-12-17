@@ -473,6 +473,12 @@ class TrainingConfig(MTrainTrainingConfig):
     skip_train: bool | None = None
     """If set, bypass the training loop, optionally do evaluation for validation/test, and exit. Deprecated in favor of ValidationConfig."""
 
+    skip_final_validation: bool = False
+    """If True, skip the single validation pass that `pretrain` runs after the training loop finishes.
+
+    Periodic validation inside the training loop (controlled by `validation.eval_interval`) is unaffected.
+    """
+
     def finalize(self) -> None:
         """Validate training mode specification and calculate train_iters from train_samples if needed."""
         has_train_iters = self.train_iters is not None

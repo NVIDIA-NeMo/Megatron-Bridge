@@ -98,6 +98,8 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.ddp.use_distributed_optimizer = True
     cfg.ddp.grad_reduce_in_fp32 = False
     cfg.ddp.check_for_nan_in_grad = False
+    cfg.model.cuda_graph_use_single_mempool = False
+    cfg.train.skip_final_validation = True
     cfg.model.hidden_size = 8192
     cfg.model.ffn_hidden_size = 28672
     cfg.model.num_layers = 80
@@ -237,6 +239,8 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.model.batch_p2p_comm = False
     cfg.model.fused_single_qkv_rope = True
     cfg.model.cuda_graph_warmup_steps = 1
+    cfg.model.cuda_graph_use_single_mempool = False
+    cfg.train.skip_final_validation = True
     cfg.model.vocab_size = 128256
     cfg.train.check_optimizer_step_success = False
     cfg.train.decrease_batch_size_if_needed = False

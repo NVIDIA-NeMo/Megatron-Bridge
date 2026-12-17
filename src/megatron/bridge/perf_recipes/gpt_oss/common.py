@@ -135,6 +135,8 @@ def _apply_gpt_oss_20b_common_configs(cfg: ConfigContainer) -> None:
     cfg.model.calculate_per_token_loss = False
     cfg.model.cpu_offloading_num_layers = 95
     cfg.model.cuda_graph_warmup_steps = 2
+    cfg.model.cuda_graph_use_single_mempool = False
+    cfg.train.skip_final_validation = True
     cfg.model.fused_single_qkv_rope = True
     cfg.model.moe_aux_loss_coeff = 0.0
     cfg.model.moe_flex_dispatcher_backend = "hybridep"
