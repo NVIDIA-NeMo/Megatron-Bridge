@@ -752,3 +752,33 @@ def test_initialize_megatron_pins_triton_autotune_only_in_deterministic_mode(det
     else:
         tuning.install.assert_not_called()
     torch_dist_init.assert_called_once()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("has_dataset", [False, True])
+def test_initialize_megatron_skips_dataset_helpers_when_dataset_is_none(has_dataset: bool) -> None:
+    """Dataset helper compilation is skipped for dataset-free configs (e.g. RL) and preserved when configured."""
+    cfg = Mock()
+    cfg.model.deterministic_mode = False
+    cfg.inprocess_restart = None
+    cfg.profiling = None
+    cfg.dataset = Mock() if has_dataset else None
+
+    with (
+        patch("megatron.bridge.training.initialize.get_rank_safe", return_value=0),
+        patch("megatron.bridge.training.initialize.init_num_microbatches_calculator"),
+        patch("megatron.bridge.training.initialize.init_rerun_state"),
+        patch("megatron.bridge.training.initialize.torch_dist_init", return_value=None),
+        patch("megatron.bridge.training.initialize.torch.distributed.is_initialized", return_value=True),
+        patch("megatron.bridge.training.initialize.get_local_rank_preinit", return_value=0),
+        patch("megatron.bridge.training.initialize.compile_helpers") as compile_helpers,
+        patch("megatron.bridge.training.initialize.torch.distributed.barrier") as barrier,
+    ):
+        initialize_megatron(cfg, allow_no_cuda=True)
+
+    if has_dataset:
+        compile_helpers.assert_called_once_with()
+        barrier.assert_called_once_with()
+    else:
+        compile_helpers.assert_not_called()
+        barrier.assert_not_called()
