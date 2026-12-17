@@ -311,7 +311,7 @@ def test_flash_high_scale_recipe_preserves_real_training_contract() -> None:
     assert layout[-1][-2:] == ["mtp", "loss"]
     assert [len(stage) for stage in cfg.model.hybrid_layer_pattern.split("|")] == [6] * 11 + [4] * 5
     assert cfg.model.num_layers == 86
-    assert cfg.model.recompute_modules == ["mhc", "mla_up_proj"]
+    assert cfg.model.recompute_modules == ["mla_up_proj", "moe"]
     assert cfg.model.fine_grained_activation_offloading is False
     assert cfg.model.offload_modules is None
     assert cfg.model.fine_grained_offloading_max_inflight_offloads is None
