@@ -384,6 +384,8 @@ def test_gpt_oss_20b_perf_recipes_use_mlperf_model_variant(
     assert model.add_qkv_bias is False
     assert model.softmax_type == "vanilla"
     assert model.qk_layernorm is True
+    # Fused single-QKV RoPE asserts in Megatron-Core when QK layernorm is enabled.
+    assert model.fused_single_qkv_rope is False
     assert model.window_size == (128, 0)
     assert model.activation_func is F.silu
     assert model.activation_func_clamp_value is None

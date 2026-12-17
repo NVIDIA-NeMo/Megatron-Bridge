@@ -98,6 +98,9 @@ def _apply_gpt_oss_20b_mlperf_model_configs(cfg: ConfigContainer) -> None:
     model.softmax_type = "vanilla"
     model.qk_layernorm = True
     model.window_size = (128, 0)
+    # Megatron-Core only takes the fused single-QKV RoPE path when q/k layernorm are Identity
+    # (attention.py asserts otherwise), so it must be off whenever QK layernorm is on.
+    model.fused_single_qkv_rope = False
 
     # Activation: plain SwiGLU (no clamp, no GLU offset).
     model.activation_func = F.silu
