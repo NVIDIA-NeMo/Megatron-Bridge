@@ -27,6 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import pytest
+import torch.nn.functional as F
 from scripts.common.benchmark_parallelism import data_parallel_size, topology_from_config
 
 from megatron.bridge.perf_recipes.gpt_oss import (
@@ -370,6 +371,28 @@ def test_gpt_oss_20b_perf_recipes_apply_common_defaults(
 
     gpu_count = _gpu_count_from_recipe_name(recipe_factory.__name__)
     assert data_parallel_size(num_gpus=gpu_count, topology=topology_from_config(cfg.model)) >= 1
+
+
+@pytest.mark.parametrize("recipe_factory", _GPT_OSS_20B_RECIPES, ids=lambda factory: factory.__name__)
+def test_gpt_oss_20b_perf_recipes_use_mlperf_model_variant(
+    recipe_factory: Callable[[], ConfigContainer],
+) -> None:
+    """Every 20B perf recipe mirrors the bias-free MLPerf model, not the released GPT-OSS architecture."""
+    model = recipe_factory().model
+
+    assert model.add_bias_linear is False
+    assert model.add_qkv_bias is False
+    assert model.softmax_type == "vanilla"
+    assert model.qk_layernorm is True
+    assert model.window_size == (128, 0)
+    assert model.activation_func is F.silu
+    assert model.activation_func_clamp_value is None
+    assert model.glu_linear_offset == 0.0
+    assert model.position_embedding_type == "rope"
+    assert model.yarn_rotary_scaling_factor is None
+    assert model.init_method_std == pytest.approx(0.008)
+    assert model.embedding_init_method_std == pytest.approx(0.008)
+    assert model.layernorm_epsilon == pytest.approx(1e-06)
 
 
 @pytest.mark.parametrize(

@@ -68,6 +68,9 @@ def gpt_oss_20b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     cfg.optimizer.lr = 0.0006
     cfg.optimizer.min_lr = 6e-05
     cfg.scheduler.lr_warmup_iters = 128
+    # Match the MLPerf GPT-OSS 20B harness GC cadence. With the shared benchmark default of 100,
+    # long runs show a ~400 ms stall at every 100th step.
+    cfg.train.manual_gc_interval = 500
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
