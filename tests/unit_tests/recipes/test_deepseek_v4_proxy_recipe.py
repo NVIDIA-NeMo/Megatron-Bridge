@@ -184,11 +184,11 @@ def test_proxy_keeps_the_library_training_contract_in_bf16(monkeypatch: pytest.M
         "moe_router_fusion",
         "cross_entropy_fusion_impl",
         "recompute_granularity",
-        "recompute_modules",
         "fine_grained_activation_offloading",
         "cuda_graph_impl",
     ):
         assert getattr(cfg.model, field) == getattr(library.model, field), field
+    assert cfg.model.recompute_modules == ["mhc", "mla_up_proj"]
     assert cuda_graph_module_names(cfg.model) == []
     assert cfg.ddp.use_distributed_optimizer is True
     assert cfg.ddp.check_for_nan_in_grad is True
