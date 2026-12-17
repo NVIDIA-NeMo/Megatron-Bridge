@@ -101,6 +101,9 @@ def _apply_gpt_oss_20b_mlperf_model_configs(cfg: ConfigContainer) -> None:
     # Megatron-Core only takes the fused single-QKV RoPE path when q/k layernorm are Identity
     # (attention.py asserts otherwise), so it must be off whenever QK layernorm is on.
     model.fused_single_qkv_rope = False
+    # With the single-QKV path unavailable, Q and K are split and RoPE would otherwise run as a chain of
+    # unfused elementwise kernels over [seq, batch, heads, dim]. Use TE's fused RoPE kernel instead.
+    model.apply_rope_fusion = True
 
     # Activation: plain SwiGLU (no clamp, no GLU offset).
     model.activation_func = F.silu
