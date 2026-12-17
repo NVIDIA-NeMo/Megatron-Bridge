@@ -140,6 +140,7 @@ def deepseek_v4_flash_sft_openmath_thinking_packed_config() -> ConfigContainer:
         enable_offline_packing=True,
         pad_seq_to_mult=2 * cfg.model.context_parallel_size,
     )
+    cfg.tokenizer.tokenizer_prompt_format = "deepseek-v4-thinking"
     return cfg
 
 

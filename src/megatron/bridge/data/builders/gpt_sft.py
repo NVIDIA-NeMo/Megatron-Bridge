@@ -188,7 +188,7 @@ def _gpt_sft_blend_identity(config: "GPTSFTDatasetConfig") -> dict[str, Any] | N
     return identity
 
 
-def _packing_fingerprint(config: "GPTSFTDatasetConfig", dataset_kwargs: dict[str, Any] | None) -> str:
+def _packing_fingerprint(config: "GPTSFTDatasetConfig", dataset_kwargs: dict[str, Any] | None, tokenizer: Any) -> str:
     """Fingerprint every setting that can change builder-managed packed rows."""
     preprocessing = resolve_gpt_sft_preprocessing(config)
     packing_identity = {
@@ -200,6 +200,9 @@ def _packing_fingerprint(config: "GPTSFTDatasetConfig", dataset_kwargs: dict[str
         "dataset_kwargs": dataset_kwargs,
         "data_blends": _gpt_sft_blend_identity(config),
     }
+    template_id = getattr(tokenizer, "packing_template_id", None)
+    if isinstance(template_id, str):
+        packing_identity["packing_template_id"] = template_id
     if (
         config.offline_packing_specs is not None
         and config.offline_packing_specs.max_single_sequence_length is not None
@@ -864,7 +867,7 @@ class GPTSFTDatasetBuilder:
             -1 if config.offline_packing_specs is None else config.offline_packing_specs.num_tokenizer_workers
         )
         self._rewrite_packed_data = config.hf_dataset is not None and config.hf_rewrite
-        self._packing_fingerprint = _packing_fingerprint(config, config.dataset_kwargs)
+        self._packing_fingerprint = _packing_fingerprint(config, config.dataset_kwargs, tokenizer)
 
         self.do_validation = config.do_validation
         self.do_test = config.do_test
