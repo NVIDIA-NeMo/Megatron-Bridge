@@ -76,6 +76,48 @@ def _gpt_oss_20b_nvfp4_precision():
     return precision_config
 
 
+def _apply_gpt_oss_20b_mlperf_model_configs(cfg: ConfigContainer) -> None:
+    """Apply the MLPerf GPT-OSS 20B model variant to a perf recipe.
+
+    The HF-derived GPT-OSS provider carries the released architecture (linear/QKV biases, learnable
+    attention sinks, clamped quick-GELU GLU with offset, YaRN, no QK norm). The MLPerf GPT-OSS 20B
+    benchmark trains a different, bias-free model with the same sizes: vanilla softmax, QK layernorm,
+    SwiGLU without clamp or offset, RoPE, and smaller init/epsilon values. Perf recipes mirror that
+    variant so benchmark step times are comparable with MLPerf logs. This changes the model, so results
+    from these recipes are not comparable with runs of the released GPT-OSS architecture.
+    """
+    model = cfg.model
+
+    # Biases: the MLPerf variant has none on attention or MoE linears.
+    model.add_bias_linear = False
+    model.add_qkv_bias = False
+
+    # Attention: vanilla softmax (no learnable sinks), QK layernorm, and a 128-wide sliding window.
+    model.softmax_type = "vanilla"
+    model.qk_layernorm = True
+    model.window_size = (128, 0)
+
+    # Activation: plain SwiGLU (no clamp, no GLU offset).
+    model.activation_func = F.silu
+    model.activation_func_clamp_value = None
+    model.glu_linear_offset = 0.0
+
+    # Position embeddings: plain RoPE; YaRN parameters are unused.
+    model.position_embedding_type = "rope"
+    model.yarn_rotary_scaling_factor = None
+    model.yarn_original_max_position_embeddings = None
+    model.yarn_beta_fast = None
+    model.yarn_beta_slow = None
+    model.yarn_correction_range_round_to_int = None
+    model.yarn_mscale = None
+    model.yarn_mscale_all_dim = None
+
+    # Initialization and normalization.
+    model.init_method_std = 0.008
+    model.embedding_init_method_std = 0.008
+    model.layernorm_epsilon = 1e-06
+
+
 def _apply_gpt_oss_20b_common_configs(cfg: ConfigContainer) -> None:
     """Apply legacy GPT-OSS 20B perf defaults."""
     cfg.mixed_precision.grad_reduce_in_fp32 = False
