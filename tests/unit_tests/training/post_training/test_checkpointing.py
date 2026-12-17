@@ -16,18 +16,23 @@
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.strategies.common import COMMON_STATE_FNAME
 
+from megatron.bridge.training.post_training import checkpointing as pt_checkpointing
 from megatron.bridge.training.post_training.checkpointing import (
     _get_modelopt_checkpoint_path,
     _validate_modelopt_checkpointing,
+    forget_modelopt_checkpoint_layout,
     has_modelopt_state,
     load_modelopt_state,
+    restore_modelopt_state,
+    restore_sharded_modelopt_state,
+    save_sharded_modelopt_state,
 )
 from megatron.bridge.training.state import TrainState
 
@@ -51,6 +56,20 @@ def _write_modelopt_common_state(modelopt_state_dir: Path, states, modelopt_vers
     common_state_file = modelopt_state_dir / COMMON_STATE_FNAME
     torch.save(modelopt_state, common_state_file)
     return common_state_file
+
+
+@pytest.fixture
+def hooks(monkeypatch):
+    """ModelOpt's checkpoint hooks, mocked."""
+    hooks = MagicMock()
+    monkeypatch.setattr(pt_checkpointing, "_modelopt_hooks", lambda: hooks)
+    return hooks
+
+
+@pytest.fixture
+def no_hooks(monkeypatch):
+    """A ModelOpt version without checkpoint hooks."""
+    monkeypatch.setattr(pt_checkpointing, "_modelopt_hooks", lambda: None)
 
 
 @pytest.fixture
@@ -381,6 +400,7 @@ class TestPostTrainingCheckpointUtilities:
     @patch("megatron.bridge.training.post_training.checkpointing.mto.restore_from_modelopt_state")
     @patch("megatron.bridge.training.post_training.checkpointing.mto.ModeloptStateManager.is_converted")
     @patch("megatron.bridge.training.post_training.checkpointing.unwrap_model")
+    @pytest.mark.usefixtures("no_hooks")
     def test_current_torch_dist_save_detect_restore_contract(
         self,
         mock_unwrap_model,
@@ -578,6 +598,87 @@ class TestPostTrainingCheckpointUtilities:
                 assert result is True
 
 
+class TestModelOptHooks:
+    """ModelOpt's checkpoint hooks, and the fallback for ModelOpt versions without them."""
+
+    def test_modelopt_hooks_matches_installed_modelopt(self):
+        try:
+            from modelopt.torch.opt.plugins import megatron_hooks
+        except ImportError:
+            megatron_hooks = None
+        assert pt_checkpointing._modelopt_hooks() is megatron_hooks
+
+    @patch.object(pt_checkpointing, "propagate_expert_allreduce_to_lsq_params")
+    def test_restore_delegates_to_hooks(self, mock_propagate, hooks):
+        model = [Mock()]
+        with patch.object(pt_checkpointing.mto, "restore_from_modelopt_state") as mock_restore:
+            restore_sharded_modelopt_state(model, Path("/ckpt/iter_0000001"))
+        hooks.restore_sharded.assert_called_once_with(model, "/ckpt/iter_0000001")
+        mock_restore.assert_not_called()
+        mock_propagate.assert_called_once_with(model[0])
+
+    def test_restore_rejects_vpp_before_hooks(self, hooks):
+        with pytest.raises(ValueError, match="virtual pipeline"):
+            restore_sharded_modelopt_state([Mock(), Mock()], "/ckpt")
+        hooks.restore_sharded.assert_not_called()
+
+    def test_save_strips_through_hooks(self, hooks):
+        live = {"modelopt_state_dict": [("quantize", {"metadata": {"quantizer_state": {}}})]}
+        hooks.strip_per_module_state.side_effect = lambda state: state["modelopt_state_dict"][0][1]["metadata"].clear()
+        with (
+            patch.object(pt_checkpointing.mto.ModeloptStateManager, "is_converted", return_value=True),
+            patch.object(pt_checkpointing.mto, "modelopt_state", return_value=live),
+            patch.object(pt_checkpointing.mdist, "is_master", return_value=False),
+            patch.object(pt_checkpointing.dist_checkpointing, "save") as mock_save,
+        ):
+            save_sharded_modelopt_state([Mock()], "/ckpt", ("torch_dist", 1))
+        # The stripped copy is saved; the model's own state keeps its metadata.
+        mock_save.assert_called_once_with(
+            {"modelopt_state_dict": [("quantize", {"metadata": {}})]}, "/ckpt/modelopt_state", ("torch_dist", 1)
+        )
+        assert live["modelopt_state_dict"][0][1]["metadata"] == {"quantizer_state": {}}
+
+    def test_save_skips_unconverted_model(self, hooks):
+        with (
+            patch.object(pt_checkpointing.mto.ModeloptStateManager, "is_converted", return_value=False),
+            patch.object(pt_checkpointing.dist_checkpointing, "save") as mock_save,
+        ):
+            save_sharded_modelopt_state([Mock()], "/ckpt", ("torch_dist", 1))
+        mock_save.assert_not_called()
+        hooks.strip_per_module_state.assert_not_called()
+
+    @pytest.mark.usefixtures("no_hooks")
+    def test_save_falls_back_to_legacy_plugin(self):
+        model = [Mock()]
+        with patch("modelopt.torch.opt.plugins.save_sharded_modelopt_state") as mock_legacy:
+            save_sharded_modelopt_state(model, "/ckpt", ("torch_dist", 1))
+        mock_legacy.assert_called_once_with(model, "/ckpt", ("torch_dist", 1))
+
+    def test_forget_layout(self, hooks, monkeypatch):
+        chunk = torch.nn.Linear(1, 1)
+        model = [chunk, Mock()]
+        forget_modelopt_checkpoint_layout(model)
+        hooks.forget_checkpoint_layout.assert_called_once_with([chunk])  # Skips what is not a module.
+        monkeypatch.setattr(pt_checkpointing, "_modelopt_hooks", lambda: None)
+        forget_modelopt_checkpoint_layout(model)  # No-op without the hooks.
+
+    @pytest.mark.parametrize("num_chunks", [1, 2])
+    def test_restore_non_sharded_state(self, num_chunks):
+        model = [Mock() for _ in range(num_chunks)]
+        restored = [Mock() for _ in range(num_chunks)]
+        keys = ["modelopt_state"] if num_chunks == 1 else [f"modelopt_state_{i}" for i in range(num_chunks)]
+        state_dict = {key: {"chunk": i} for i, key in enumerate(keys)}
+        with (
+            patch.object(pt_checkpointing.mto.ModeloptStateManager, "is_converted", return_value=False),
+            patch.object(pt_checkpointing.mto, "restore_from_modelopt_state", side_effect=restored) as mock_restore,
+            patch.object(pt_checkpointing.mpu, "set_virtual_pipeline_model_parallel_rank"),
+        ):
+            restore_modelopt_state(model, state_dict)
+            restore_modelopt_state(model, {})  # Nothing to restore.
+        assert model == restored
+        assert [call.args[1] for call in mock_restore.call_args_list] == [{"chunk": i} for i in range(num_chunks)]
+
+
 class TestLoadModeloptState:
     """Test load_modelopt_state function."""
 
@@ -586,6 +687,7 @@ class TestLoadModeloptState:
     @patch("megatron.bridge.training.post_training.checkpointing.mto.restore_from_modelopt_state")
     @patch("megatron.bridge.training.post_training.checkpointing.mto.ModeloptStateManager.is_converted")
     @patch("megatron.bridge.training.post_training.checkpointing.unwrap_model")
+    @pytest.mark.usefixtures("no_hooks")
     def test_legacy_common_save_detect_restore_contract(
         self,
         mock_unwrap_model,

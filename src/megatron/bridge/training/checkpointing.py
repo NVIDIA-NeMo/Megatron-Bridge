@@ -26,7 +26,7 @@ from abc import ABC
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum, auto
-from functools import partial
+from functools import partial, wraps
 from logging import getLogger
 from pathlib import Path
 from time import time
@@ -60,6 +60,7 @@ from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.optimizer import DistributedOptimizer, MegatronOptimizer, distrib_optimizer
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
+from megatron.core.post_training.modelopt.checkpointing import save_modelopt_state
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.transformer import MegatronModule
@@ -73,11 +74,6 @@ from megatron.core.utils import (
     unwrap_model,
 )
 from megatron.training.checkpointing import save_tokenizer_assets
-from modelopt.torch.opt.plugins import (
-    restore_modelopt_state,
-    save_modelopt_state,
-    save_sharded_modelopt_state,
-)
 from torch.distributed.tensor import DTensor
 
 from megatron.bridge.models.conversion.glu import (
@@ -104,6 +100,11 @@ from megatron.bridge.training.optim import (
     hybrid_optimizer_state_loading,
     memory_efficient_precision_aware_optimizer_state_checkpointing,
     sync_hybrid_device_optimizer_fp32_master_copies,
+)
+from megatron.bridge.training.post_training.checkpointing import (
+    forget_modelopt_checkpoint_layout,
+    restore_modelopt_state,
+    save_sharded_modelopt_state,
 )
 from megatron.bridge.training.state import GlobalState, TrainState
 from megatron.bridge.training.utils import comet_utils, mlflow_utils, wandb_utils
@@ -2420,6 +2421,20 @@ def _create_fsdp_dtensor_storage_writer(checkpoint_path: str) -> Any:
     return torch.distributed.checkpoint.FileSystemWriter(checkpoint_path)
 
 
+def _forget_modelopt_checkpoint_layout_after(load):
+    """Forget the checkpoint layout ModelOpt's restore read once ``load`` loaded ``model`` or failed."""
+
+    @wraps(load)
+    def load_then_forget(*args, **kwargs):
+        try:
+            return load(*args, **kwargs)
+        finally:
+            forget_modelopt_checkpoint_layout(args[1] if len(args) > 1 else kwargs["model"])
+
+    return load_then_forget
+
+
+@_forget_modelopt_checkpoint_layout_after
 def _load_model_weights_from_checkpoint(
     checkpoint_path: str,
     model: list[MegatronModule],
@@ -2529,6 +2544,7 @@ def _load_model_weights_from_checkpoint(
         torch.distributed.barrier()
 
 
+@_forget_modelopt_checkpoint_layout_after
 def load_checkpoint(
     state: GlobalState,
     model: list[MegatronModule],
