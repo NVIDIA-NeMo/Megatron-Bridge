@@ -15,7 +15,11 @@
 
 from megatron.bridge.perf_recipes._common import _enable_ncclep
 from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
-from megatron.bridge.perf_recipes.qwen_vl.common import ConfigContainer, _select_gdn_kernel_backend
+from megatron.bridge.perf_recipes.qwen_vl.common import (
+    ConfigContainer,
+    _enable_mok_megakernel,
+    _select_gdn_kernel_backend,
+)
 from megatron.bridge.perf_recipes.qwen_vl.gb300.qwen35_vl import (
     _build_qwen35_vl_35b_a3b_gb300_bf16,
     _build_qwen35_vl_35b_a3b_gb300_fp8mx,
@@ -89,26 +93,16 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8cs_config() -> ConfigContainer:
 
 
 def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
-    """Qwen3.5-VL 35B-A3B pretrain: 8× VRNVL72, MXFP8, EP=4, NCCL EP.
+    """Qwen3.5-VL 35B-A3B pretrain: 8× VRNVL72, MXFP8, EP=4, MoE layers on the MoK megakernel.
 
-    Starts from the GB300 MXFP8 base (cuDNN GDN, per-layer CUDA graphs, forced load balancing), not the GB300 MoK
-    recipe, and adds the CuTe DSL fused grouped MLP, EP 4, MBS 4 and the kernel settings of the measured VRNVL72 runs,
-    at GBS 1024.
+    Starts from the GB300 MXFP8 base (cuDNN GDN, per-layer CUDA graphs, forced load balancing), runs the MoE layers on
+    MoK as the GB300 MXFP8 recipe does, and applies EP 4, MBS 4 and the settings of the measured VRNVL72 runs, at
+    GBS 1024.
     """
     cfg = _build_qwen35_vl_35b_a3b_gb300_fp8mx()
 
-    # Route the MoE experts through Transformer Engine's CuTe DSL fused grouped
-    # MLP (ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8), which fuses FC1 + SwiGLU +
-    # FC2 for the MXFP8 recipe on SM100+.
-    #
-    # Both settings below and NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 in the
-    # environment below are required together. Enabling the op fuser
-    # without the 32-wide GLU interleaving does NOT fail: Transformer Engine
-    # silently declines to match the joint fusion and falls back to the cuBLASLt
-    # grouped GEMM, so the recipe would look enabled while running unfused.
-    cfg.model.use_transformer_engine_op_fuser = True
-    cfg.model.moe_mlp_glu_interleave_size = 32
-
+    # NCCL EP stays the configured dispatcher for the native path; MoK builds no token dispatcher, so it is unused
+    # while MoK runs (see _enable_mok_megakernel).
     _enable_ncclep(cfg)
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
@@ -127,14 +121,36 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     # Measured on VRNVL72 with MXFP8: keep the cuDNN GDN kernel that the GB300 base selects.
     _select_gdn_kernel_backend(cfg, "transformer_engine")
 
-    # Run the shared expert through Transformer Engine's grouped GEMM with the same 32-wide GLU
-    # interleaving as the routed experts.
-    cfg.model.use_grouped_gemm_for_shared_expert = True
-    cfg.model.moe_shared_expert_glu_interleave_size = 32
-
-    # Overlap the dispatch backward with the expert weight-gradient GEMMs, as in the measured runs.
-    # Megatron-Core does not allow this overlap together with EP A2A overlap or delay_wgrad_compute.
-    cfg.model.overlap_dispatch_backward_with_experts_wgrad = True
+    # MoK megakernel for the MoE layers, in place of the NCCL EP dispatch and the CuTe DSL grouped MLP, as in the GB300
+    # MXFP8 recipe. Megatron-Core rejects MoK with the op fuser, and MoK reads non-interleaved FC1 weights, builds its
+    # own shared expert and does not overlap the dispatch backward with the expert weight gradients, so none of those
+    # settings is made here.
+    #
+    # Padding mask: the mock samples are padded to 4,096 positions. The dataset passes a padding mask to the MoE
+    # layers, which then route no padding token (see the GB300 MXFP8 recipe).
+    cfg.dataset.return_padding_mask = True
+    #
+    # Each rank routes MBS 4 x 4096 = 16,384 positions to 8 of 256 experts and holds 64 experts (EP 4). The schedule
+    # and buffers are sized for every position (16,384 x 8 = 131,072 rows on average, plus up to 64 x 255 = 16,320
+    # rows of padding per rank), so they also hold with the mask off.
+    _enable_mok_megakernel(
+        cfg,
+        {
+            # Schedule capacity: max(2, ceil(EP x 1.25)) = 5 times the every-position mean. Holding every route of
+            # the EP group on one rank, plus its padding, needs 4.1 times that mean, so no routing can trap, with or
+            # without the mask; the multiplier of the GB300 35B recipe and of the validated EP 4 runs.
+            "schedule_capacity_multiplier": 1.25,
+            # Routed rows buffered per pass: 163,840 holds every position's rows (at most 131,072 + 16,320) in one
+            # pass, so the backward never replays.
+            "macrobatch_size": 163840,
+            # Rows per communication/compute overlap step and the SMs that move tokens in the forward and backward:
+            # the fastest values of a sweep of the MoE layer at this shape on VRNVL72 with the padding masked. They
+            # change speed only, not results.
+            "minibatch_size": 8192,
+            "fwd_num_comm_sms": 56,
+            "bwd_num_comm_sms": 52,
+        },
+    )
 
     # Vision-encoder CUDA graph. The cap is the number of vision patches per microbatch: a longer
     # vision sequence stops the run, and a shorter one is padded to the cap on every replay, so set it
@@ -169,9 +185,9 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
         # cuDNN normalization kernels.
         "NVTE_NORM_BWD_USE_CUDNN": 1,
         "NVTE_NORM_FWD_USE_CUDNN": 1,
-        # Gate for the CuTe DSL fused grouped MLP that the GB300 base enables. Transformer Engine
-        # checks it when it registers the fusion; without it the op fuser runs the unfused path.
-        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
+        # Gate for the single grouped expert weights that _enable_mok_megakernel selects. Transformer Engine checks
+        # it when it builds the grouped linear layers; without it, it keeps per-expert weights, which MoK refuses.
+        "NVTE_GROUPED_LINEAR_SINGLE_PARAM": 1,
     }
     return cfg
 
@@ -312,12 +328,15 @@ def qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8cs_config() -> ConfigContainer
 
 
 def qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
-    """Qwen3.5-VL 397B-A17B pretrain: 64× VRNVL72, MXFP8, EP=32, NCCL EP.
+    """Qwen3.5-VL 397B-A17B pretrain: 64× VRNVL72, MXFP8, EP=32, MoE layers on the MoK megakernel.
 
     Starts from the GB300 MXFP8 base (cuDNN GDN, per-layer CUDA graphs, forced load balancing), not the tuned GB300
-    recipe, and adds the CuTe DSL fused grouped MLP and the settings of the measured VRNVL72 run.
+    recipe, runs the MoE layers on MoK as the GB300 MXFP8 recipe does, and adds the settings of the measured VRNVL72
+    runs.
     """
     cfg = _build_qwen35_vl_397b_a17b_gb300_fp8mx()
+    # NCCL EP stays the configured dispatcher for the native path; MoK builds no token dispatcher, so it is unused
+    # while MoK runs (see _enable_mok_megakernel).
     _enable_ncclep(cfg)
     # Device-side expert token counts: the legacy grouped MLP path syncs tokens_per_expert to the
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
@@ -330,12 +349,33 @@ def qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config() -> ConfigContainer
     # 35B, and the measured 397B run used it.
     _select_gdn_kernel_backend(cfg, "transformer_engine")
 
-    # Route the experts through Transformer Engine's CuTe DSL fused grouped MLP (FC1 + SwiGLU + FC2 for
-    # MXFP8). The GB300 397B base does not enable the op fuser (it is off by default), so it is enabled
-    # here; with it, Megatron-Core also runs the experts on grouped tensors. The op fuser, the 32-wide
-    # GLU interleaving and NVTE_CUTEDSL_FUSED_GROUPED_MLP below are required together.
-    cfg.model.use_transformer_engine_op_fuser = True
-    cfg.model.moe_mlp_glu_interleave_size = 32
+    # MoK megakernel for the MoE layers, in place of the NCCL EP dispatch and the CuTe DSL grouped MLP (see the 35B
+    # MXFP8 recipe above for why the op fuser and GLU interleaving are not set).
+    #
+    # Padding mask: the MoE layers route no padding token; see the 35B MXFP8 recipe above.
+    cfg.dataset.return_padding_mask = True
+    #
+    # Each rank routes MBS 1 x 4096 positions to 10 of 512 experts and holds 16 experts (EP 32). With every position
+    # routed (mask off) a rank would receive 4,096 x 10 = 40,960 rows on average, plus up to 16 x 255 = 4,080 rows of
+    # expert padding; the schedule and buffers hold that too.
+    _enable_mok_megakernel(
+        cfg,
+        {
+            # Schedule capacity: max(2, ceil(EP x 0.125)) = 4 times the every-position mean, as in the GB300 397B
+            # recipe. It holds forced load balancing with or without the mask; real routing without the mask needs
+            # a multiplier above 1.0.
+            "schedule_capacity_multiplier": 0.125,
+            # Routed rows buffered per pass: 49,152 holds every position's 40,960 + 4,080 rows in one pass, as in
+            # the GB300 397B recipe.
+            "macrobatch_size": 49152,
+            # Rows per communication/compute overlap step and the SMs that move tokens in the forward and backward:
+            # the fastest values of a sweep of the MoE layer at this shape on VRNVL72 (EP 32) with the padding masked.
+            # They change speed only, not results.
+            "minibatch_size": 4096,
+            "fwd_num_comm_sms": 56,
+            "bwd_num_comm_sms": 52,
+        },
+    )
 
     # Recompute the GDN output norm, as the measured run did in effect. That run also listed core_attn, but
     # all of its attention layers ran inside CUDA graphs, where Megatron-Core does not recompute. The vision
@@ -368,8 +408,8 @@ def qwen35_vl_397b_a17b_pretrain_64gpu_vrnvl72_fp8mx_config() -> ConfigContainer
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
-        # Gate for the CuTe DSL fused grouped MLP enabled above. Transformer Engine checks it when it
-        # registers the fusion; without it the op fuser runs the unfused path.
-        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
+        # Gate for the single grouped expert weights that _enable_mok_megakernel selects. Transformer Engine checks
+        # it when it builds the grouped linear layers; without it, it keeps per-expert weights, which MoK refuses.
+        "NVTE_GROUPED_LINEAR_SINGLE_PARAM": 1,
     }
     return cfg
