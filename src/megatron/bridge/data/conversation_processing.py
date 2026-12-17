@@ -575,13 +575,16 @@ def _normalize_assistant_tool_call_arguments(turn: dict[str, Any]) -> None:
 
 def normalize_chat_conversation(
     example_or_conversation: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    *,
+    allow_missing_assistant_content: bool = False,
 ) -> list[dict[str, Any]]:
     """Normalize supported text-chat schemas to OpenAI-style messages.
 
     Rows may use ``messages``, singular ``conversation``, or legacy plural
     ``conversations`` with ``from``/``value`` keys. Null message content is
     converted to an empty string before chat-template rendering, in either
-    supported schema.
+    supported schema. Tool-call and reasoning turns may omit assistant text.
+    Native renderers may also accept an empty assistant turn.
     """
     if isinstance(example_or_conversation, Mapping):
         source = example_or_conversation
@@ -605,6 +608,13 @@ def normalize_chat_conversation(
         if not isinstance(raw_turn, Mapping):
             raise ValueError("Chat conversation turns must be dictionaries.")
         turn = dict(raw_turn)
+        if turn.get("role") == "assistant" and (
+            allow_missing_assistant_content
+            or turn.get("tool_calls")
+            or "reasoning_content" in turn
+            or "thinking" in turn
+        ):
+            turn.setdefault("content", "")
         if "role" in turn and "content" in turn:
             if turn["content"] is None:
                 turn["content"] = ""
@@ -818,7 +828,6 @@ def tokenize_chat_example(
         raise ValueError("Chat SFT loss_mode must be assistant, last_turn, or full.")
     if final_assistant_span not in {"content", "turn"}:
         raise ValueError("final_assistant_span must be content or turn.")
-    conversation = normalize_chat_conversation(example_or_conversation)
     template_kwargs = chat_template_kwargs_from_example(example_or_conversation)
     if not template_kwargs.get("tools") and tool_schemas is not None:
         # Preserve both the historical single-schema dict form and the common
@@ -826,6 +835,18 @@ def tokenize_chat_example(
         template_kwargs["tools"] = tool_schemas
 
     tokenizer = get_processor_tokenizer(processor)
+    prepare_example = _get_explicit_attribute(tokenizer, "prepare_chat_example")
+    if prepare_example is None:
+        conversation = normalize_chat_conversation(example_or_conversation)
+    else:
+        conversation, template_kwargs = prepare_example(example_or_conversation, template_kwargs)
+    # An explicit marker mask needs the full turns even when a marker falls outside the requested window.
+    mask_before_truncation = (
+        boundary_config is not None
+        and loss_mode != "full"
+        and max_length is not None
+        and _get_explicit_attribute(tokenizer, "supports_assistant_boundaries") is True
+    )
     tokenized_chat = None
     selected_template_owner = None
     selected_tokenize_kwargs = None
@@ -848,7 +869,7 @@ def tokenize_chat_example(
             tokenize_kwargs["return_assistant_boundaries"] = return_final_assistant_start or loss_mode == "last_turn"
         elif template is not None and GENERATION_REGEX.search(template) is not None:
             tokenize_kwargs["return_assistant_tokens_mask"] = True
-        if max_length is not None:
+        if max_length is not None and not mask_before_truncation:
             tokenize_kwargs.update({"truncation": True, "max_length": max_length})
         tokenized_chat = _apply_tokenized_chat_template(template_owner, conversation, tokenize_kwargs)
         selected_template_owner = template_owner
@@ -976,6 +997,14 @@ def tokenize_chat_example(
         skipped_tokens=skipped_tokens,
         last_turn_start=last_turn_start,
     )
+    if mask_before_truncation:
+        if max_length < 0:
+            raise ValueError("max_length must be nonnegative.")
+        start = max(0, len(input_ids) - max_length) if getattr(tokenizer, "truncation_side", "right") == "left" else 0
+        input_ids = input_ids[start : start + max_length]
+        assistant_mask = assistant_mask[start : start + max_length]
+        if generation_assistant_start is not None:
+            generation_assistant_start = min(max(0, generation_assistant_start - start), len(input_ids))
     _warn_if_all_masked(
         assistant_mask,
         example_or_conversation,

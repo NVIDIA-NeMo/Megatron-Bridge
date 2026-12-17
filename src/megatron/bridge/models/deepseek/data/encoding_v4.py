@@ -408,8 +408,8 @@ def encode_deepseek_v4_messages_with_spans(
     control markers in message content cannot create or end assistant spans.
     The terminal response boundary excludes the model's generation prefix;
     assistant loss spans include its thinking delimiters and terminating EOS.
-    The final value identifies the last logical assistant loss span, including
-    a generation delimiter separated from the answer by a latest reminder.
+    The final value identifies the last logical assistant turn, starting at its
+    role header when present. The selected loss mask controls whether to score it.
     """
     if thinking_mode not in {"chat", "thinking"}:
         raise ValueError("DeepSeek-V4 thinking_mode must be 'chat' or 'thinking'.")
@@ -443,7 +443,8 @@ def encode_deepseek_v4_messages_with_spans(
         if role == "assistant":
             if index == len(normalized) - 1:
                 final_assistant_start = start
-            last_assistant_start = start if pending_prefix is None else pending_prefix[0]
+            # The native prefix follows the assistant header, which an explicit mask may supervise.
+            last_assistant_start = start if pending_prefix is None else pending_prefix[0] - len(ASSISTANT_TOKEN)
             if pending_prefix is not None:
                 spans.append(pending_prefix)
             spans.append((start, len(prompt)))

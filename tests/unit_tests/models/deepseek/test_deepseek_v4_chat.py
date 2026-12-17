@@ -436,3 +436,122 @@ def test_wrapper_respects_explicit_mask_boundaries_and_terminal_turn_after_remin
     messages.insert(1, {"role": "latest_reminder", "content": "Keep private."})
     ids, mask = tokenize_conversation(wrapper, messages, max_seq_length=512)
     assert _decode_character_ids([token for token, enabled in zip(ids, mask) if enabled]) == "OK" + EOS_TOKEN
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("loss_mode", ["assistant", "last_turn"])
+def test_explicit_mask_and_answer_offset_are_sliced_with_ids(side, loss_mode):
+    from megatron.bridge.data.conversation_processing import AssistantMaskBoundaryConfig
+
+    hf = _DeepSeekV4CharacterTokenizer()
+    hf.truncation_side = side
+    wrapper = DeepSeekV4Tokenizer(hf, thinking_mode="chat")
+    boundary = AssistantMaskBoundaryConfig(
+        role_start_tokens={"assistant": hf.encode(ASSISTANT_TOKEN)},
+        role_end_tokens={"assistant": hf.encode(EOS_TOKEN)},
+        include_start_tokens_for_roles=("assistant",),
+        include_end_tokens_for_roles=(),
+    )
+    messages = [
+        {"role": "user", "content": "One?"},
+        {"role": "assistant", "content": "First"},
+        {"role": "user", "content": "Two?"},
+        {"role": "assistant", "content": "Second"},
+    ]
+    options = dict(loss_mode=loss_mode, boundary_config=boundary, return_final_assistant_start=True)
+    full = tokenize_chat_example(messages, wrapper, **options)
+    scored = _decode_character_ids(full.input_ids[full.assistant_mask].tolist())
+    final_turn = ASSISTANT_TOKEN + THINKING_END_TOKEN + "Second"
+    assert scored == (ASSISTANT_TOKEN + THINKING_END_TOKEN + "First" if loss_mode == "assistant" else "") + final_turn
+    # Each window cuts off one of the markers needed to build the original mask.
+    limit = len(full.input_ids) - (len(EOS_TOKEN) + 3) if side == "right" else len(EOS_TOKEN) + 3
+    part = tokenize_chat_example(messages, wrapper, max_length=limit, **options)
+    start = len(full.input_ids) - limit if side == "left" else 0
+    assert torch.equal(part.input_ids, full.input_ids[start : start + limit])
+    assert torch.equal(part.assistant_mask, full.assistant_mask[start : start + limit])
+    assert part.final_assistant_start == max(0, min(limit, full.final_assistant_start - start))
+
+
+def test_packing_and_model_tokenization_share_row_controls_and_tool_only_turns():
+    from megatron.bridge.data.datasets.preference_tokenization import tokenize_conversation
+    from megatron.bridge.data.datasets.utils import _chat_preprocess
+
+    hf = _DeepSeekV4CharacterTokenizer()
+    hf.eos_token_id = None  # The character tokenizer renders EOS as a string of ordinary characters.
+    wrapper = DeepSeekV4Tokenizer(hf, thinking_mode="thinking")
+    messages = [
+        {"role": "user", "content": "Q1"},
+        {"role": "assistant", "content": "A1", "reasoning_content": "KEEP HISTORY"},
+        {"role": "user", "content": "Q2"},
+        {"role": "assistant", "content": "A2", "reasoning_content": "Think"},
+    ]
+    row = {"conversation": messages, "truncate_history_thinking": False, "reasoning_effort": "max"}
+    model = tokenize_deepseek_v4_example(row, wrapper)
+    packed = _chat_preprocess(row, wrapper)
+    assert torch.equal(model.input_ids, packed["input_ids"])
+    assert torch.equal(model.assistant_mask, packed["loss_mask"])
+    text = _decode_character_ids(model.input_ids.tolist())
+    assert "KEEP HISTORY" in text and "Reasoning Effort:" in text
+    with pytest.raises(ValueError, match="conflicts"):
+        _chat_preprocess(dict(row, enable_thinking=False), wrapper)
+
+    call = {"type": "function", "function": {"name": "weather", "arguments": "{}"}}
+    tool_row = {"messages": [messages[0], {"role": "assistant", "tool_calls": [call]}]}
+    model = tokenize_deepseek_v4_example(tool_row, wrapper)
+    assert torch.equal(model.input_ids, _chat_preprocess(tool_row, wrapper)["input_ids"])
+    preference_ids, _ = tokenize_conversation(wrapper, tool_row["messages"], max_seq_length=4096)
+    assert preference_ids == model.input_ids.tolist()
+    assert "content" not in tool_row["messages"][1]
+    reasoning_row = {"messages": [messages[0], {"role": "assistant", "reasoning_content": "Partial", "wo_eos": True}]}
+    expected = tokenize_deepseek_v4_example(reasoning_row, wrapper).input_ids
+    assert "Partial" in _decode_character_ids(expected.tolist())
+    assert torch.equal(_chat_preprocess(reasoning_row, wrapper)["input_ids"], expected)
+
+
+def test_mcore_and_hf_views_keep_their_own_padding_and_tokenize_apis(tmp_path):
+    from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import DataCollatorWithPadding, PreTrainedTokenizerFast
+
+    from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetBuilder, GPTSFTDatasetConfig
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+
+    vocab = {"<pad>": 0, "<unk>": 1, "hello": 2}
+    hf = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>")), pad_token="<pad>", unk_token="<unk>"
+    )
+    hf.save_pretrained(tmp_path)
+    mcore = MegatronTokenizerText(str(tmp_path), {"library": "huggingface"}, additional_special_tokens=[])
+    wrapper = DeepSeekV4Tokenizer(mcore, thinking_mode="chat")
+    native_hf = get_processor_tokenizer(wrapper)
+    assert wrapper.pad == 0 and wrapper.tokenize("hello") == [2]
+    assert native_hf.tokenize("hello") == ["hello"]
+    batch = DataCollatorWithPadding(native_hf)([{"input_ids": [2, 2]}, {"input_ids": [2]}])
+    assert batch["input_ids"].tolist() == [[2, 2], [2, 0]]
+    messages = [{"role": "user", "content": "hello"}]
+    assert wrapper.apply_chat_template(messages, tokenize=False) == native_hf.apply_chat_template(
+        messages, tokenize=False
+    )
+    restored = pickle.loads(pickle.dumps(wrapper))
+    assert get_processor_tokenizer(restored).tokenize("hello") == ["hello"]
+
+    config = GPTSFTDatasetConfig(
+        dataset_root=str(tmp_path),
+        seq_length=64,
+        enable_offline_packing=True,
+        offline_packing_specs=PackedSequenceSpecs(packed_sequence_size=64, tokenizer_model_name="same-name"),
+    )
+    thinking = DeepSeekV4Tokenizer(mcore, thinking_mode="thinking")
+    paths = [GPTSFTDatasetBuilder(config, t).train_path_packed for t in (mcore, wrapper, thinking, restored)]
+    assert len(set(paths[:3])) == 3
+    assert paths[1] == paths[3]
+
+    # An HF-compatible facade may itself expose a lower-level tokenizer engine.
+    # Growing the active vocabulary through the HF view must also affect MCore encoding.
+    mcore._tokenizer.tokenizer.tokenizer = object()
+    accelerated = DeepSeekV4Tokenizer(mcore, thinking_mode="chat")
+    active_hf = get_processor_tokenizer(accelerated)
+    assert active_hf.apply_chat_template(messages) == native_hf.apply_chat_template(messages)
+    assert active_hf.add_tokens(["new-token"]) == 1
+    assert accelerated.tokenize("new-token") == active_hf.encode("new-token", add_special_tokens=False) == [3]

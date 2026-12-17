@@ -18,7 +18,8 @@ from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from transformers import BatchEncoding
+from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
+from transformers import BatchEncoding, PreTrainedTokenizerBase
 
 from megatron.bridge.data.conversation_processing import (
     get_processor_tokenizer,
@@ -38,16 +39,35 @@ class DeepSeekV4Tokenizer:
         if thinking_mode not in ("chat", "thinking"):
             raise ValueError("DeepSeek-V4 requires thinking_mode='chat' or 'thinking'.")
         self._wrapped = tokenizer
-        self._hf = get_processor_tokenizer(tokenizer)
-        self.thinking_mode = thinking_mode
+        if isinstance(tokenizer, MegatronTokenizerText) and tokenizer.library == "huggingface":
+            # Keep the active HF facade so vocabulary changes also update MCore's GigaToken encoder.
+            self._hf = tokenizer._tokenizer.tokenizer
+            # Expose a separate HF view: MCore's pad is an ID and its tokenize() returns IDs.
+            self.tokenizer = DeepSeekV4Tokenizer(self._hf, thinking_mode=thinking_mode)
+        elif isinstance(tokenizer, PreTrainedTokenizerBase):
+            # The GigaToken facade itself exposes a .tokenizer pointing at the lower-level engine.
+            self._hf = tokenizer
+        else:
+            self._hf = get_processor_tokenizer(tokenizer)
+        self._thinking_mode = thinking_mode
+
+    @property
+    def thinking_mode(self) -> Literal["chat", "thinking"]:
+        return self._thinking_mode
+
+    @property
+    def packing_template_id(self) -> str:
+        """Identify the native rendering contract in builder-managed packed data."""
+        return f"deepseek-v4-{self.thinking_mode}-v2"
 
     @classmethod
     def from_megatron(cls, tokenizer: Any, *, thinking_mode: Literal["chat", "thinking"]) -> "DeepSeekV4Tokenizer":
         """Bind the configured template after checking the loaded Hugging Face vocabulary."""
-        hf = get_processor_tokenizer(tokenizer)
+        wrapper = cls(tokenizer, thinking_mode=thinking_mode)
+        hf = wrapper._hf
         if len(hf) != 129280 or hf.convert_tokens_to_ids(ASSISTANT_TOKEN) != 128804:
             raise ValueError("DeepSeek-V4 chat rendering requires the DeepSeek-V4 tokenizer vocabulary.")
-        return cls(tokenizer, thinking_mode=thinking_mode)
+        return wrapper
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__"):
@@ -100,24 +120,25 @@ class DeepSeekV4Tokenizer:
     def added_tokens_decoder(self) -> dict:
         return self._hf.added_tokens_decoder
 
+    def prepare_chat_example(
+        self, example: Mapping | Sequence[Mapping], template_kwargs: dict
+    ) -> tuple[list[dict], dict]:
+        """Resolve top-level DeepSeek controls before either online or offline tokenization."""
+        if isinstance(example, Mapping):
+            if {"drop_thinking", "preserve_thinking"}.intersection(example):
+                raise ValueError("DeepSeek-V4 rows use truncate_history_thinking instead of legacy options.")
+            for key in self.chat_template_fields:
+                if example.get(key) is not None:
+                    if key in template_kwargs and template_kwargs[key] != example[key]:
+                        raise ValueError(f"Conflicting chat template option {key!r}.")
+                    template_kwargs[key] = example[key]
+        return self.prepare_messages(example, template_kwargs.get("tools")), template_kwargs
+
     def prepare_messages(
-        self,
-        messages: Sequence[Mapping],
-        tools: Mapping | Sequence[Mapping] | None = None,
-        *,
-        system: str | None = None,
+        self, messages: Mapping | Sequence[Mapping], tools: Mapping | Sequence[Mapping] | None = None
     ) -> list[dict]:
         """Normalize supported chat rows and attach tool schemas to their owning message."""
-        # DeepSeek accepts OpenAI tool-call-only messages with omitted content.
-        turns = normalize_chat_conversation(
-            {
-                "messages": [
-                    {"content": "", **message} if message.get("role") == "assistant" else message
-                    for message in messages
-                ],
-                "system": system,
-            }
-        )
+        turns = normalize_chat_conversation(messages, allow_missing_assistant_content=True)
         if tools:
             schemas = [tools] if isinstance(tools, Mapping) else list(tools)
             if not all(isinstance(schema, Mapping) for schema in schemas):
