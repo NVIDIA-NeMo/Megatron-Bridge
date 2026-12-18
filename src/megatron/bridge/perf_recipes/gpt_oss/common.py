@@ -107,6 +107,7 @@ def _apply_gpt_oss_20b_common_configs(cfg: ConfigContainer) -> None:
     cfg.model.vocab_size = 128256
     cfg.train.check_optimizer_step_success = False
     cfg.train.skip_sync_grad_norm_across_mp = False
+    cfg.checkpoint.save_interval = 0
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.checkpoint.fully_parallel_load = True
     cfg.checkpoint.load_optim = False

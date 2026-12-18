@@ -253,6 +253,7 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.train.manual_gc_eval = False
     cfg.train.manual_gc_interval = 500
     cfg.train.skip_sync_grad_norm_across_mp = True
+    cfg.checkpoint.save_interval = 0
     cfg.scheduler.end_weight_decay = 0.1
     cfg.scheduler.lr_decay_style = "cosine"
     cfg.scheduler.lr_warmup_init = 0.0
