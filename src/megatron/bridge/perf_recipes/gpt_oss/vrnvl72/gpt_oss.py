@@ -78,9 +78,16 @@ def gpt_oss_20b_pretrain_8gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 32,
         # CUDA graph and allocator behavior for this recipe.
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
-        # NCCL user-buffer and launch settings.
+        # NCCL settings matching the MLPerf GPT-OSS 20B harness. NCCL_CTA_POLICY is left at its default
+        # (the harness does not set it for this system) and NVLS stays at its default of enabled.
         "NCCL_NVLS_ENABLE": 1,
-        "NCCL_CTA_POLICY": 1,
+        "NCCL_COLLNET_ENABLE": 0,
+        # NCCL must stay out of the full-iteration CUDA graph registration path.
+        "NCCL_GRAPH_REGISTER": 0,
+        "NCCL_MIN_NCHANNELS": 4,
+        "NCCL_P2P_NET_CHUNKSIZE": 2097152,
+        "NCCL_SHARP_GROUP_SIZE_THRESH": 2,
+        "NCCL_WORK_FIFO_DEPTH": 1048576,
         # HybridEP topology for the target system.
         "NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN": 1,
         "NUM_OF_TOKENS_PER_CHUNK_COMBINE_API": 128,
