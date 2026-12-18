@@ -331,31 +331,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
         <div><dt>Precision</dt><dd>BF16</dd></div>
         <div><dt>Last verified</dt><dd>—</dd></div>
       </dl>
-      <section class="verification-recorded-metrics">
-        <h5>Recorded metrics</h5>
-        <dl class="verification-metric-list">
-          <div>
-            <dt>Initial loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Final loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>None ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>None TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>None tokens/s/GPU</dd>
-          </div>
-        </dl>
-      </section>
       <section class="verification-command-section">
         <h5>Exact command</h5>
         <p>No runnable command is recorded for this status.</p>
@@ -438,18 +413,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>1.915431</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>40,464.910 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>169.520 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>2,024.470 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -478,31 +441,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
         <div><dt>Precision</dt><dd>BF16</dd></div>
         <div><dt>Last verified</dt><dd>—</dd></div>
       </dl>
-      <section class="verification-recorded-metrics">
-        <h5>Recorded metrics</h5>
-        <dl class="verification-metric-list">
-          <div>
-            <dt>Initial loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Final loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>None ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>None TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>None tokens/s/GPU</dd>
-          </div>
-        </dl>
-      </section>
       <section class="verification-command-section">
         <h5>Exact command</h5>
         <p>No runnable command is recorded for this status.</p>
@@ -523,31 +461,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
         <div><dt>Precision</dt><dd>BF16</dd></div>
         <div><dt>Last verified</dt><dd>—</dd></div>
       </dl>
-      <section class="verification-recorded-metrics">
-        <h5>Recorded metrics</h5>
-        <dl class="verification-metric-list">
-          <div>
-            <dt>Initial loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Final loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>None ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>None TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>None tokens/s/GPU</dd>
-          </div>
-        </dl>
-      </section>
       <section class="verification-command-section">
         <h5>Exact command</h5>
         <p>No runnable command is recorded for this status.</p>
@@ -578,18 +491,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>2.589456</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>5,964.470 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>57.490 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>686.733 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -629,18 +530,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>2.041462</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>2,941.140 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>116.600 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>1,392.657 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
