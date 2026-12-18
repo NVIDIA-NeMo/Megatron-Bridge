@@ -169,7 +169,7 @@ def _pretrain(
         iteration = state.train_state.step
 
         # VALIDATION
-        if state.train_state.do_valid:
+        if state.train_state.do_valid and not config.train.skip_final_validation:
             prefix = f"iteration {iteration} on validation set"
             evaluate_and_print_results(
                 state,

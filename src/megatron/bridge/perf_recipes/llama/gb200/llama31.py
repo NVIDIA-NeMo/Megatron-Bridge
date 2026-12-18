@@ -65,7 +65,7 @@ def llama31_8b_pretrain_8gpu_gb200_nvfp4_config() -> ConfigContainer:
     cfg.scheduler.lr_warmup_iters = 16
     cfg.scheduler.lr_warmup_steps = 256
     cfg.scheduler.wd_incr_steps = 19200000
-    cfg.load_main_params_from_ckpt = False
+    cfg.checkpoint.load_main_params_from_ckpt = False
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
@@ -73,10 +73,15 @@ def llama31_8b_pretrain_8gpu_gb200_nvfp4_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 1,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        "NCCL_NVLS_ENABLE": 1,
+        "NCCL_MIN_NCHANNELS": 4,
+        "NCCL_MIN_CTAS": 16,
+        "NCCL_MAX_CTAS": 32,
+        "NCCL_P2P_NET_CHUNKSIZE": 2097152,
+        "NCCL_SHARP_GROUP_SIZE_THRESH": 2,
+        "NCCL_WORK_FIFO_DEPTH": 1048576,
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
@@ -125,7 +130,7 @@ def llama31_8b_pretrain_72gpu_gb200_nvfp4_config() -> ConfigContainer:
     cfg.scheduler.lr_warmup_iters = 64
     cfg.scheduler.lr_warmup_steps = 4608
     cfg.scheduler.wd_incr_steps = 86400000
-    cfg.load_main_params_from_ckpt = False
+    cfg.checkpoint.load_main_params_from_ckpt = False
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
@@ -133,10 +138,15 @@ def llama31_8b_pretrain_72gpu_gb200_nvfp4_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 1,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        "NCCL_NVLS_ENABLE": 1,
+        "NCCL_MIN_NCHANNELS": 4,
+        "NCCL_MIN_CTAS": 16,
+        "NCCL_MAX_CTAS": 32,
+        "NCCL_P2P_NET_CHUNKSIZE": 2097152,
+        "NCCL_SHARP_GROUP_SIZE_THRESH": 2,
+        "NCCL_WORK_FIFO_DEPTH": 1048576,
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
@@ -184,7 +194,7 @@ def llama31_8b_pretrain_512gpu_gb200_fp8cs_config() -> ConfigContainer:
     cfg.scheduler.lr_warmup_iters = 64
     cfg.scheduler.lr_warmup_steps = 4096
     cfg.scheduler.wd_incr_steps = 76800000
-    cfg.load_main_params_from_ckpt = True
+    cfg.checkpoint.load_main_params_from_ckpt = True
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
         **COMMON_PERF_ENV_VARS,
@@ -192,10 +202,15 @@ def llama31_8b_pretrain_512gpu_gb200_fp8cs_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 1,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings.
         "NCCL_NVLS_ENABLE": 0,
+        "NCCL_MIN_NCHANNELS": 4,
+        "NCCL_MIN_CTAS": 16,
+        "NCCL_MAX_CTAS": 32,
+        "NCCL_P2P_NET_CHUNKSIZE": 2097152,
+        "NCCL_SHARP_GROUP_SIZE_THRESH": 2,
+        "NCCL_WORK_FIFO_DEPTH": 1048576,
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,

@@ -98,6 +98,8 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.ddp.use_distributed_optimizer = True
     cfg.ddp.grad_reduce_in_fp32 = False
     cfg.ddp.check_for_nan_in_grad = False
+    cfg.model.cuda_graph_use_single_mempool = False
+    cfg.train.skip_final_validation = True
     cfg.model.hidden_size = 8192
     cfg.model.ffn_hidden_size = 28672
     cfg.model.num_layers = 80
@@ -129,6 +131,8 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.model.use_te_rng_tracker = True
     cfg.rng.te_rng_tracker = True
     cfg.model.cp_comm_type = "a2a"
+    cfg.model.calculate_per_token_loss = True
+    cfg.ddp.average_in_collective = False
     cfg.model.cpu_offloading = False
     cfg.model.cuda_graph_modules = []
     cfg.model.cuda_graph_warmup_steps = 1
@@ -150,6 +154,8 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.train.manual_gc_eval = False
     cfg.train.manual_gc_interval = 10000
     cfg.train.skip_sync_grad_norm_across_mp = True
+    cfg.logger.log_timers_to_tensorboard = False
+    cfg.logger.tensorboard_log_interval = 1
     cfg.train.check_optimizer_step_success = False
     cfg.train.decrease_batch_size_if_needed = False
     cfg.train.empty_unused_memory_level = 0
@@ -235,6 +241,8 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.model.batch_p2p_comm = False
     cfg.model.fused_single_qkv_rope = True
     cfg.model.cuda_graph_warmup_steps = 1
+    cfg.model.cuda_graph_use_single_mempool = False
+    cfg.train.skip_final_validation = True
     cfg.model.vocab_size = 128256
     cfg.train.check_optimizer_step_success = False
     cfg.train.decrease_batch_size_if_needed = False
@@ -247,6 +255,7 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.train.manual_gc_eval = False
     cfg.train.manual_gc_interval = 500
     cfg.train.skip_sync_grad_norm_across_mp = True
+    cfg.checkpoint.save_interval = 0
     cfg.scheduler.end_weight_decay = 0.1
     cfg.scheduler.lr_decay_style = "cosine"
     cfg.scheduler.lr_warmup_init = 0.0
