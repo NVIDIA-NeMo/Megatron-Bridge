@@ -240,18 +240,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>1.699066</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>6,501.240 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>229.690 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>2,520.135 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -292,18 +280,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dd>0.2834835</dd>
           </div>
           <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>8,575.850 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>42.180 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>477.620 tokens/s/GPU</dd>
-          </div>
-          <div>
             <dt>Peak allocated memory</dt>
             <dd>184.960 GiB</dd>
           </div>
@@ -339,31 +315,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
         <div><dt>Precision</dt><dd>BF16</dd></div>
         <div><dt>Last verified</dt><dd>—</dd></div>
       </dl>
-      <section class="verification-recorded-metrics">
-        <h5>Recorded metrics</h5>
-        <dl class="verification-metric-list">
-          <div>
-            <dt>Initial loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Final loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>None ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>None TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>None tokens/s/GPU</dd>
-          </div>
-        </dl>
-      </section>
       <section class="verification-command-section">
         <h5>Exact command</h5>
         <div class="verification-command">
@@ -400,18 +351,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>0.2914867</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>6,944.330 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>52.000 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>589.834 tokens/s/GPU</dd>
           </div>
           <div>
             <dt>Peak allocated memory</dt>
@@ -511,18 +450,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>3.160061</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>7,840.320 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>759.280 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>8,358.842 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -537,7 +464,7 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>On exactly 128 GB300s, the canonical MXFP8 mock-data recipe completes exactly 50 optimizer steps at TP1/PP1/CP1/EP64/ETP1, GBS/MBS 2048/1, and sequence length 4096. All 50 keyed rows have finite loss with zero skipped or NaN iterations. Loss moves from 12.59616 to 3.160061; the final ten steps average 7840.320 ms, 759.280 TFLOP/s/GPU, and 8358.842 tokens/s/GPU. The resolved configuration persists.
+        <p>On exactly 128 GB300s, the canonical MXFP8 mock-data recipe completes exactly 50 optimizer steps at TP1/PP1/CP1/EP64/ETP1, GBS/MBS 2048/1, and sequence length 4096. All 50 keyed rows have finite loss with zero skipped or NaN iterations. Loss moves from 12.59616 to 3.160061; the final ten steps were measured. The resolved configuration persists.
 </p>
       </section>
     </article>
