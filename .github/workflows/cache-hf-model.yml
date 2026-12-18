@@ -25,6 +25,8 @@ jobs:
   download:
     name: Download Model
     runs-on: self-hosted-nemo
+    permissions:
+      contents: read
     env:
       HF_HUB_OFFLINE: 0
       HF_HOME: /mnt/datadrive/TestData/HF_HOME
@@ -36,6 +38,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
