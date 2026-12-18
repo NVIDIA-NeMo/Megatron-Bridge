@@ -52,12 +52,12 @@ from megatron.bridge.models.inkling.modeling_inkling2.context_parallel import (
     context_parallel_layout,
 )
 from megatron.bridge.models.inkling.modeling_inkling2.ops import (
+    _compiled,
     document_ids,
     document_positions,
     dynamic_short_conv,
     l2_clip,
     length_scaling_tau,
-    raise_recompile_limits,
     static_short_conv,
 )
 
@@ -91,8 +91,7 @@ def _flex_attention():
     if _compiled_flex_attention is None:
         from torch.nn.attention.flex_attention import flex_attention
 
-        raise_recompile_limits()
-        _compiled_flex_attention = torch.compile(flex_attention, dynamic=False)
+        _compiled_flex_attention = _compiled(flex_attention, dynamic=False)
     return _compiled_flex_attention
 
 
