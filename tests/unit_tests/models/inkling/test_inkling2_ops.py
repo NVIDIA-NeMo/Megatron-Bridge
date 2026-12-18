@@ -209,9 +209,8 @@ class TestCompiledOps:
         assert sorted(compiled) == sorted(cases)
         assert all(kwargs["fullgraph"] for kwargs in compiled.values())
         assert all(kwargs["recompile_limit"] == ops._RECOMPILE_LIMIT for kwargs in compiled.values())
-        # The routed token count of the expert activation changes with every batch; sequence shapes do not.
-        assert compiled["_situ_and_mul"]["dynamic"] is None
-        assert all(kwargs["dynamic"] is False for name, kwargs in compiled.items() if name != "_situ_and_mul")
+        # Sequence lengths and routed token counts can change between batches.
+        assert all(kwargs["dynamic"] is None for kwargs in compiled.values())
 
     def test_each_operator_compiles_once(self, compile_calls, restore_dynamo_limits):
         x = torch.randn(4, 1, 8)
