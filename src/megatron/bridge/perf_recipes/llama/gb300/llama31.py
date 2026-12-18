@@ -75,10 +75,15 @@ def llama31_8b_pretrain_8gpu_gb300_nvfp4_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 1,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        "NCCL_NVLS_ENABLE": 1,
+        "NCCL_MIN_NCHANNELS": 4,
+        "NCCL_MIN_CTAS": 16,
+        "NCCL_MAX_CTAS": 32,
+        "NCCL_P2P_NET_CHUNKSIZE": 2097152,
+        "NCCL_SHARP_GROUP_SIZE_THRESH": 2,
+        "NCCL_WORK_FIFO_DEPTH": 1048576,
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
@@ -137,10 +142,15 @@ def llama31_8b_pretrain_72gpu_gb300_nvfp4_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 1,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        "NCCL_NVLS_ENABLE": 1,
+        "NCCL_MIN_NCHANNELS": 4,
+        "NCCL_MIN_CTAS": 16,
+        "NCCL_MAX_CTAS": 32,
+        "NCCL_P2P_NET_CHUNKSIZE": 2097152,
+        "NCCL_SHARP_GROUP_SIZE_THRESH": 2,
+        "NCCL_WORK_FIFO_DEPTH": 1048576,
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
@@ -197,10 +207,15 @@ def llama31_8b_pretrain_512gpu_gb300_fp8cs_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 1,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings.
         "NCCL_NVLS_ENABLE": 0,
+        "NCCL_MIN_NCHANNELS": 4,
+        "NCCL_MIN_CTAS": 16,
+        "NCCL_MAX_CTAS": 32,
+        "NCCL_P2P_NET_CHUNKSIZE": 2097152,
+        "NCCL_SHARP_GROUP_SIZE_THRESH": 2,
+        "NCCL_WORK_FIFO_DEPTH": 1048576,
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
@@ -258,10 +273,15 @@ def llama31_8b_pretrain_192gpu_gb300_fp8cs_config() -> ConfigContainer:
         "CUDA_DEVICE_MAX_CONNECTIONS": 1,
         # CUDA graph and allocator behavior for this recipe.
         "NCCL_GRAPH_REGISTER": 0,
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
         # NCCL user-buffer and launch settings.
         "NCCL_NVLS_ENABLE": 0,
+        "NCCL_MIN_NCHANNELS": 4,
+        "NCCL_MIN_CTAS": 16,
+        "NCCL_MAX_CTAS": 32,
+        "NCCL_P2P_NET_CHUNKSIZE": 2097152,
+        "NCCL_SHARP_GROUP_SIZE_THRESH": 2,
+        "NCCL_WORK_FIFO_DEPTH": 1048576,
         # Transformer Engine overlap settings for this model.
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 16,
         "NVTE_FWD_LAYERNORM_SM_MARGIN": 16,
