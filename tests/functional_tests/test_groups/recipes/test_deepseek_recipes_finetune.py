@@ -126,6 +126,9 @@ class TestDeepSeekV4FinetuneRecipes:
         # this keeps CI fast and offline).
         from megatron.bridge.training.config import MockGPTDatasetConfig
 
+        # Mock samples already contain token IDs. Use the toy model's tokenizer without
+        # selecting a chat renderer that requires the production vocabulary.
+        config.tokenizer.tokenizer_prompt_format = None
         seq_length = 512
         config.dataset = MockGPTDatasetConfig(
             random_seed=5678,
