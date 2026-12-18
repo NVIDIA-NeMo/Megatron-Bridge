@@ -265,6 +265,9 @@ def test_llama2_70b_lora_perf_recipes_apply_common_defaults(
     assert cfg.peft.target_modules == ["linear_qkv", "linear_proj"]
     assert cfg.model.calculate_per_token_loss is True
     assert cfg.ddp.average_in_collective is False
+    assert cfg.train.skip_sync_grad_norm_across_mp is True
+    assert cfg.logger.log_timers_to_tensorboard is False
+    assert cfg.logger.tensorboard_log_interval == 1
 
     gpu_count = _gpu_count_from_recipe_name(recipe_factory.__name__)
     assert data_parallel_size(num_gpus=gpu_count, topology=topology_from_config(cfg.model)) >= 1

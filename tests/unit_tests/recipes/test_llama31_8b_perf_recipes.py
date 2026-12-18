@@ -267,6 +267,9 @@ def test_llama31_8b_perf_recipes_apply_common_defaults(
     assert cfg.dataset.seq_length == 8192
     assert cfg.tokenizer.tokenizer_type == "NullTokenizer"
     assert cfg.tokenizer.use_tokenizer_vocab_size is False
+    assert cfg.train.skip_sync_grad_norm_across_mp is True
+    assert cfg.logger.log_timers_to_tensorboard is False
+    assert cfg.logger.tensorboard_log_interval == 1
 
     gpu_count = _gpu_count_from_recipe_name(recipe_factory.__name__)
     assert data_parallel_size(num_gpus=gpu_count, topology=topology_from_config(cfg.model)) >= 1

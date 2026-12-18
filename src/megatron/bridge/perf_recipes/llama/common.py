@@ -154,6 +154,8 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.train.manual_gc_eval = False
     cfg.train.manual_gc_interval = 10000
     cfg.train.skip_sync_grad_norm_across_mp = True
+    cfg.logger.log_timers_to_tensorboard = False
+    cfg.logger.tensorboard_log_interval = 1
     cfg.train.check_optimizer_step_success = False
     cfg.train.decrease_batch_size_if_needed = False
     cfg.train.empty_unused_memory_level = 0
