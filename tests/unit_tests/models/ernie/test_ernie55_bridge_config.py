@@ -572,6 +572,9 @@ class TestBridgeRegistration:
         assert isinstance(model_config, Ernie55ModelConfig)
         assert model_config.hybrid_layer_pattern == PROXY_PATTERN
         assert model_config.get_builder_cls().__name__ == "Ernie55ModelBuilder"
+        assert model_config.transformer.moe_token_dispatcher_type == "flex"
+        assert model_config.transformer.moe_flex_dispatcher_backend == "ncclep"
+        assert model_config.transformer.moe_permute_fusion
 
     def test_there_is_no_provider_path(self):
         with pytest.raises(NotImplementedError, match="builder-backed"):
