@@ -30,7 +30,10 @@ from megatron.bridge.perf_recipes.kimi.gb300.kimi_k3 import (
     kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config,
     kimi_k3_pretrain_256gpu_gb300_fp8mx_config,
 )
-from megatron.bridge.perf_recipes.kimi.vrnvl72.kimi_k3 import kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config
+from megatron.bridge.perf_recipes.kimi.vrnvl72.kimi_k3 import (
+    kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config,
+    kimi_k3_pretrain_256gpu_vrnvl72_fp8mx_config,
+)
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.utils.activation_map import callable_to_str, str_to_callable
 
@@ -47,6 +50,7 @@ _ALL_FACTORIES = [
     kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config,
     kimi_k3_pretrain_256gpu_gb300_fp8mx_config,
     kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config,
+    kimi_k3_pretrain_256gpu_vrnvl72_fp8mx_config,
 ]
 
 
@@ -135,6 +139,7 @@ def test_native_hybrid_flops_forwards_actual_token_statistics(
         ("kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config", 64),
         ("kimi_k3_pretrain_256gpu_gb300_fp8mx_config", 256),
         ("kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config", 64),
+        ("kimi_k3_pretrain_256gpu_vrnvl72_fp8mx_config", 256),
     ],
 )
 def test_public_recipe_loader_selects_mxfp8(monkeypatch: pytest.MonkeyPatch, name: str, num_gpus: int) -> None:
@@ -179,14 +184,32 @@ def test_full_geometry_and_pipeline_batch() -> None:
     assert cfg.env_vars["TORCH_DIST_USE_NCCL2"] == 0
 
 
-def test_vrnvl72_proxy_differs_from_gb300_only_in_process_environment() -> None:
-    vrnvl72 = kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config()
-    gb300 = kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config()
+@pytest.mark.parametrize(
+    ("vrnvl72_factory", "gb300_factory", "vrnvl72_only_env"),
+    [
+        (kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config, kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config, {}),
+        (
+            kimi_k3_pretrain_256gpu_vrnvl72_fp8mx_config,
+            kimi_k3_pretrain_256gpu_gb300_fp8mx_config,
+            {"FLA_TILELANG": 0},
+        ),
+    ],
+)
+def test_vrnvl72_differs_from_gb300_only_in_process_environment(
+    vrnvl72_factory: Callable[[], ConfigContainer],
+    gb300_factory: Callable[[], ConfigContainer],
+    vrnvl72_only_env: dict[str, int],
+) -> None:
+    vrnvl72 = vrnvl72_factory()
+    gb300 = gb300_factory()
     assert vrnvl72.env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] == 32
     assert vrnvl72.env_vars["TORCH_DIST_USE_NCCL2"] == 0
     assert vrnvl72.env_vars["NVTE_NORM_FWD_USE_CUDNN"] == vrnvl72.env_vars["NVTE_NORM_BWD_USE_CUDNN"] == 1
-    assert {name: value for name, value in vrnvl72.env_vars.items() if name != "CUDA_DEVICE_MAX_CONNECTIONS"} == {
-        name: value for name, value in gb300.env_vars.items() if name != "CUDA_DEVICE_MAX_CONNECTIONS"
+    assert vrnvl72.env_vars.items() >= vrnvl72_only_env.items()
+    assert vrnvl72_only_env.keys().isdisjoint(gb300.env_vars)
+    ignored = {"CUDA_DEVICE_MAX_CONNECTIONS", *vrnvl72_only_env}
+    assert {name: value for name, value in vrnvl72.env_vars.items() if name not in ignored} == {
+        name: value for name, value in gb300.env_vars.items() if name not in ignored
     }
     vrnvl72.env_vars = gb300.env_vars
     assert vrnvl72.to_dict() == gb300.to_dict()
