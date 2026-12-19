@@ -66,6 +66,7 @@ class GPTOSSBridge(MegatronModelBridge):
         base_hf_weight_names: list[str],
         linear_out_tensor: torch.Tensor,
         is_expert: bool = False,
+        expert_tp_gathered: bool = True,
     ) -> dict[str, torch.Tensor] | None:
         """Put expert LoRA-B output rows in HF's alternating gate/up order."""
         if is_expert and len(base_hf_weight_names) == 1 and base_hf_weight_names[0].endswith(".experts.gate_up_proj"):
@@ -75,7 +76,8 @@ class GPTOSSBridge(MegatronModelBridge):
             # Materialization concatenates expert-TP shards, each of which has
             # its own [gate, up] halves. Permute within each shard before joining.
             config = unwrap_model(megatron_model)[0].config
-            expert_tp_size = config.expert_tensor_parallel_size or 1
+            # A shared-outer adapter's per-expert B is one [gate, up] block at full width.
+            expert_tp_size = (config.expert_tensor_parallel_size or 1) if expert_tp_gathered else 1
             shards = torch.chunk(linear_out_tensor, expert_tp_size, dim=0)
             return {
                 base_hf_weight_names[0]: torch.cat(
@@ -83,7 +85,11 @@ class GPTOSSBridge(MegatronModelBridge):
                 )
             }
         return super()._get_fused_adapter_linear_out_slices(
-            megatron_model, base_hf_weight_names, linear_out_tensor, is_expert=is_expert
+            megatron_model,
+            base_hf_weight_names,
+            linear_out_tensor,
+            is_expert=is_expert,
+            expert_tp_gathered=expert_tp_gathered,
         )
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
