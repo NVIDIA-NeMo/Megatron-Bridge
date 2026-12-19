@@ -242,11 +242,19 @@ class Gemma4VLModel(MegatronModule):
         )
         return self.embed_vision(vision_outputs.last_hidden_state)
 
-    def get_audio_features(self, input_features, **kwargs):
-        """Extract and project audio features using HF audio tower + embedder."""
+    def get_audio_features(
+        self, input_features: torch.Tensor, *, input_features_mask: torch.Tensor | None = None, **kwargs
+    ) -> torch.Tensor:
+        """Project the audio features and keep only the encoder's valid output frames."""
         _keep_hf_precision_buffers_in_fp32(self.audio_tower)
+        kwargs.setdefault("attention_mask", input_features_mask)
+        kwargs["return_dict"] = True
         audio_outputs = self.audio_tower(input_features=input_features, **kwargs)
-        return self.embed_audio(audio_outputs.last_hidden_state)
+        audio_features = self.embed_audio(audio_outputs.last_hidden_state)
+        attention_mask = getattr(audio_outputs, "attention_mask", None)
+        if attention_mask is not None:
+            audio_features = audio_features[attention_mask.to(device=audio_features.device, dtype=torch.bool)]
+        return audio_features
 
     def _scatter_modality_features(
         self,
@@ -277,6 +285,7 @@ class Gemma4VLModel(MegatronModule):
         pixel_values: torch.Tensor | None = None,
         image_position_ids: torch.LongTensor | None = None,
         input_features: torch.Tensor | None = None,
+        input_features_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.LongTensor | None]:
         """Return ``[S, B, H]`` input embeddings with image/audio features scattered in.
 
@@ -314,7 +323,7 @@ class Gemma4VLModel(MegatronModule):
 
         # Audio: scatter audio features at audio_token_id positions
         if input_features is not None and hasattr(self, "audio_tower"):
-            audio_features = self.get_audio_features(input_features)
+            audio_features = self.get_audio_features(input_features, input_features_mask=input_features_mask)
             inputs_embeds = self._scatter_modality_features(
                 inputs_embeds,
                 input_ids,
@@ -339,6 +348,7 @@ class Gemma4VLModel(MegatronModule):
         runtime_gather_output: Optional[bool] = None,
         packed_seq_params: Optional["PackedSeqParams"] = None,
         *,
+        input_features_mask: torch.Tensor | None = None,
         loss_mask: Optional[Tensor] = None,
     ) -> Tensor | tuple[Tensor, Tensor | None]:
         """Forward pass combining HF vision/audio encoders with Megatron language model."""
@@ -350,6 +360,7 @@ class Gemma4VLModel(MegatronModule):
                 pixel_values=pixel_values,
                 image_position_ids=image_position_ids,
                 input_features=input_features,
+                input_features_mask=input_features_mask,
             )
 
         attention_mask = (

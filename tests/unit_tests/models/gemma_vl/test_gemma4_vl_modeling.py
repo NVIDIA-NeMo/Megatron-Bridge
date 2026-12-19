@@ -308,6 +308,42 @@ class TestScatterModalityFeatures:
         with pytest.raises(ValueError, match="image token count mismatch"):
             model._scatter_modality_features(inputs, input_ids, features, IMAGE_TOKEN_ID, "image")
 
+    @pytest.mark.unit
+    def test_forward_scatters_only_valid_frames_from_padded_audio(self):
+        model = _make_model()
+        model.config.audio_token_id = audio_token_id = 258_881
+        model.config.text_config.pad_token_id = 0
+        model.language_model = Mock()
+        model.language_model.config = SimpleNamespace(scale_embeddings_by_hidden_size=False, hidden_size=4)
+        model.language_model.forward.return_value = torch.zeros(5, 2, 8)
+        input_ids = torch.tensor(
+            [
+                [1, audio_token_id, audio_token_id, audio_token_id, audio_token_id],
+                [1, audio_token_id, audio_token_id, 0, 0],
+            ]
+        )
+        input_features = torch.ones(2, 16, 8)
+        input_features_mask = torch.arange(16) < torch.tensor([[16], [8]])
+        hidden = torch.arange(32, dtype=torch.float32).reshape(2, 4, 4)
+        encoder_mask = torch.tensor([[True, True, True, True], [True, True, False, False]])
+        model.audio_tower = Mock(return_value=SimpleNamespace(last_hidden_state=hidden, attention_mask=encoder_mask))
+        model.audio_tower.modules.return_value = ()
+        object.__setattr__(model, "embed_audio", torch.nn.Identity())
+
+        Gemma4VLModel.forward(
+            model,
+            input_ids=input_ids,
+            inputs_embeds=torch.zeros(2, 5, 4),
+            input_features=input_features,
+            input_features_mask=input_features_mask,
+        )
+
+        assert model.audio_tower.call_args.kwargs["attention_mask"] is input_features_mask
+        decoder_input = model.language_model.forward.call_args.kwargs["decoder_input"].transpose(0, 1)
+        audio_slots = input_ids == audio_token_id
+        torch.testing.assert_close(decoder_input[audio_slots], hidden[encoder_mask])
+        torch.testing.assert_close(decoder_input[~audio_slots], torch.zeros(4, 4))
+
     def test_forward_scatters_audio_features(self):
         model = _make_model()
         model.config.audio_token_id = 258_881
