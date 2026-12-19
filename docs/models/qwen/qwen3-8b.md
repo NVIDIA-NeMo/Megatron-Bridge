@@ -327,18 +327,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>1.490618</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>71,668.780 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>34.080 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>457.214 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">

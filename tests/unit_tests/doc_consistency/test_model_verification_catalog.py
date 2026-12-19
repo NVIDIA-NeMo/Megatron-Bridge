@@ -241,7 +241,14 @@ def test_sphinx_model_page_renders_focused_combinations(generator: ModuleType, c
         assert f'data-hardware="{expected_hardware}"' in button
         for command in entry["commands"]:
             assert html.escape(command) in page
-        assert html.escape(entry["expected_result"]) in page
+        expected = entry["expected_result"]
+        if entry["hardware"] == "GB300" and entry["workflow"] == "pretrain_performance":
+            # Only the repeated performance figures in this result should change.
+            expected = expected.replace(
+                "the final ten steps average 5854.910 ms, 1030.070 TFLOP/s/GPU, and 44773.361 tokens/s/GPU",
+                "the final ten steps were measured",
+            )
+        assert html.escape(expected) in page
 
 
 @pytest.mark.parametrize("fern", [False, True])
@@ -285,11 +292,120 @@ def test_recorded_training_metrics_are_rendered(generator: ModuleType, catalog: 
     assert "Initial loss" in page
     assert "Final loss" in page
     assert "Step time · last 10 avg" in page
-    assert "2,481.140 ms" in page
+    assert "4,995.630 ms" in page
     assert "Model throughput · last 10 avg" in page
-    assert "1,077.350 TFLOP/s/GPU" in page
+    assert "535.230 TFLOP/s/GPU" in page
     assert "Token throughput · last 10 avg" in page
-    assert "33,017.081 tokens/s/GPU" in page
+    assert "16,398.332 tokens/s/GPU" in page
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("hardware", "throughput", "visible"),
+    [
+        ("H100", 79.999, False),
+        ("H100", 80, False),
+        ("H100", 80.001, True),
+        ("GB200", 399.999, False),
+        ("GB200", 400, False),
+        ("GB200", 400.001, True),
+        ("H200", 900, False),
+        ("GB300", 900, False),
+        (None, 900, False),
+        ("H100", None, False),
+        ("H100", "900", False),
+        ("GB200", "unavailable", False),
+        ("GB200", float("nan"), False),
+        ("GB200", float("inf"), False),
+    ],
+)
+def test_performance_visibility_depends_on_model_throughput(
+    generator: ModuleType, hardware: str | None, throughput: object, visible: bool
+) -> None:
+    entry = {
+        "entry_id": "sample",
+        "workflow": "sft",
+        "hardware": hardware,
+        "status": "verified",
+        "commands": ["train"],
+        "metrics": {
+            "initial_loss": 1.5,
+            "final_loss": 0.0,
+            "peak_reserved_memory_gib": 42.0,
+            "last_10_steps_step_time_ms_avg": 10.5,
+            "last_10_steps_model_tflops_per_gpu_avg": throughput,
+            "last_10_steps_tokens_per_second_per_gpu_avg": 9999.0,
+        },
+    }
+    detail = "\n".join(generator._model_combination_detail(entry, heading_level=4))
+    for text in (
+        "Step time",
+        "Model throughput",
+        "Token throughput",
+        "10.500 ms",
+        "TFLOP/s/GPU",
+        "9,999.000 tokens/s/GPU",
+    ):
+        assert (text in detail) == visible
+    assert "<dd>1.5</dd>" in detail and "<dd>0</dd>" in detail and "42.000 GiB" in detail
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fern", [False, True])
+def test_missing_metrics_do_not_produce_placeholders(
+    generator: ModuleType, catalog: dict[str, object], fern: bool
+) -> None:
+    model = _models(catalog)["gemma-4-26b-a4b-it"]
+    entry = next(item.copy() for item in model["entries"] if item["workflow"] == "sft")
+    for metrics in (None, {}, {"initial_loss": None, "last_10_steps_step_time_ms_avg": 90}):
+        entry["metrics"] = metrics
+        detail = "\n".join(generator._model_combination_detail(entry, heading_level=4, fern=fern))
+        assert "Recorded metrics" not in detail
+    entry["metrics"] = {"last_10_steps_model_tflops_per_gpu_avg": 90, "last_10_steps_step_time_ms_avg": None}
+    detail = "\n".join(generator._model_combination_detail(entry, heading_level=4, fern=fern))
+    assert "90 TFLOP/s/GPU" in detail
+    assert "Step time" not in detail and "Token throughput" not in detail and "None ms" not in detail
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fern", [False, True])
+def test_supplementary_observations_keep_loss_without_performance(
+    generator: ModuleType, catalog: dict[str, object], fern: bool
+) -> None:
+    model = _models(catalog)["qwen3.6-35b-a3b"]
+    page = html.unescape(generator.render_model_section([model], fern=fern))
+    assert 'Qwen3.5 observed metrics: {"final_loss": 0.9914345, "initial_loss": 2.151638}.' in page
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fern", [False, True])
+def test_performance_is_filtered_in_each_rendered_combination(
+    generator: ModuleType, catalog: dict[str, object], fern: bool
+) -> None:
+    for model in catalog["models"]:
+        page = generator.render_model_section([model], fern=fern)
+        entries = {entry["entry_id"]: entry for entry in model["entries"]}
+        details = re.findall(r'data-entry-detail="([^"]+)"(.*?)</article>', page, re.DOTALL)
+        assert details
+        for entry_id, detail in details:
+            entry = entries[entry_id]
+            metrics = entry["metrics"] or {}
+            rate = metrics.get("last_10_steps_model_tflops_per_gpu_avg")
+            threshold = {"H100": 80, "GB200": 400}.get(entry["hardware"])
+            visible = threshold is not None and isinstance(rate, (int, float)) and threshold < rate < float("inf")
+            for key, label in (
+                ("last_10_steps_step_time_ms_avg", "Step time"),
+                ("last_10_steps_model_tflops_per_gpu_avg", "Model throughput"),
+                ("last_10_steps_tokens_per_second_per_gpu_avg", "Token throughput"),
+            ):
+                assert (f"<dt>{label} · last 10 avg</dt>" in detail) == (visible and metrics.get(key) is not None), (
+                    entry_id
+                )
+            if not visible:
+                result = detail.split('class="verification-expected-result"')[1]
+                assert not any(key in result for key in generator.PERFORMANCE_METRICS), entry_id
+                assert not re.search(r"\d (?:ms\b|(?:model )?TFLOP/s/GPU|(?:tokens|token slots)/)", result), entry_id
+            assert "<dd>None" not in detail, entry_id
 
 
 def test_models_map_to_canonical_guides(generator: ModuleType, catalog: dict[str, object]) -> None:
