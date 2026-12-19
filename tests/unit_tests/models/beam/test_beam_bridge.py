@@ -683,6 +683,58 @@ class TestBuilderBackedConfig:
         cfg.finalize()
         assert cfg.hybrid_layer_pattern == "*-*E|*E*E"
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("tp", "cp", "mode", "expected"),
+        [(1, 1, None, None), (1, 2, None, "a2a"), (8, 2, None, "all_gather"), (1, 2, "all_gather", "all_gather")],
+    )
+    def test_finalize_resolves_sliding_window_cp_mode(self, hf_config, tp, cp, mode, expected):
+        cfg = BeamBridge().hf_config_to_model_config(hf_config)
+        transformer = cfg.transformer
+        transformer.tensor_model_parallel_size = tp
+        transformer.context_parallel_size = cp
+        transformer.cp_comm_type = mode
+
+        cfg.finalize()
+
+        assert transformer.cp_comm_type == expected
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("tp", "mode", "error"), [(1, "p2p", "does not support"), (8, "a2a", "divide evenly")])
+    def test_finalize_rejects_incompatible_sliding_window_cp_mode(self, hf_config, tp, mode, error):
+        cfg = BeamBridge().hf_config_to_model_config(hf_config)
+        transformer = cfg.transformer
+        transformer.tensor_model_parallel_size = tp
+        transformer.context_parallel_size = 2
+        transformer.cp_comm_type = mode
+
+        with pytest.raises(ValueError, match=error):
+            cfg.finalize()
+
+    @pytest.mark.unit
+    def test_finalize_preserves_per_layer_cp_modes(self, hf_config):
+        cfg = BeamBridge().hf_config_to_model_config(hf_config)
+        transformer = cfg.transformer
+        transformer.context_parallel_size = 2
+        modes = ["all_gather" if sliding else "p2p" for sliding in transformer.window_attn_skip_freq]
+        transformer.cp_comm_type = modes
+
+        cfg.finalize()
+
+        assert transformer.cp_comm_type == modes
+
+    @pytest.mark.unit
+    def test_finalize_recomputes_an_inferred_mode_when_parallelism_changes(self, hf_config):
+        cfg = BeamBridge().hf_config_to_model_config(hf_config)
+        transformer = cfg.transformer
+        transformer.context_parallel_size = 2
+        cfg.finalize()
+        assert transformer.cp_comm_type == "a2a"
+
+        transformer.tensor_model_parallel_size = 8
+        cfg.finalize()
+        assert transformer.cp_comm_type == "all_gather"
+
     def test_serialization_round_trip(self, hf_config):
         cfg = BeamBridge().hf_config_to_model_config(hf_config)
         data = cfg.as_dict()
