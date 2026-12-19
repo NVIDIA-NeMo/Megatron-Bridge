@@ -45,6 +45,7 @@ class Qwen3Bridge(MegatronModelBridge):
 
     MODEL_CONFIG_CLASS = BridgeGPTModelConfig
     USE_MODEL_CONFIG_FOR_CONVERSION = True
+    SUPPORTED_HF_ROPE_TYPES = ("default", "linear", "yarn")
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Qwen3 config to builder config kwargs."""

@@ -583,6 +583,12 @@ class MegatronModelBridge(
     # changing how its checkpoints are constructed. Requires MODEL_CONFIG_CLASS to be set.
     USE_MODEL_CONFIG_FOR_CONVERSION: ClassVar[bool] = False
 
+    # Hugging Face RoPE types this bridge converts with the shared GPT mapping: "default", "linear"
+    # (Megatron's seq_len_interpolation_factor) and "yarn". When set, any other RoPE type raises
+    # instead of converting to plain RoPE, which would change the rotary frequencies. None leaves
+    # RoPE scaling to the bridge, for families that convert other RoPE types themselves.
+    SUPPORTED_HF_ROPE_TYPES: ClassVar[tuple[str, ...] | None] = None
+
     # Source modules intentionally absent from every target of this bridge.
     # Strict export still requires all other source tensors. Prefixes must name
     # complete modules (nonempty, ending in a dot), never a wildcard or all keys.
@@ -851,6 +857,17 @@ class MegatronModelBridge(
                 # fields to YarnRotaryEmbedding explicitly, so None would override its defaults.
                 for megatron_key, default in self.YARN_HF_DEFAULTS:
                     provider_kwargs.setdefault(megatron_key, default)
+        elif not is_mla and self.SUPPORTED_HF_ROPE_TYPES is not None:
+            if rope_type is not None and rope_type not in self.SUPPORTED_HF_ROPE_TYPES:
+                raise ValueError(
+                    f"Unsupported RoPE type {rope_type!r}. {type(self).__name__} converts the RoPE types "
+                    f"{list(self.SUPPORTED_HF_ROPE_TYPES)}; converting this checkpoint with plain RoPE would "
+                    "change its rotary frequencies."
+                )
+            if rope_type == "linear":
+                # Hugging Face linear scaling divides positions by the factor, as Megatron's
+                # seq_len_interpolation_factor does.
+                provider_kwargs["seq_len_interpolation_factor"] = rope_scaling["factor"]
         elif is_mla:
             if rope_type not in (None, "default"):
                 logger.warning(
@@ -1118,6 +1135,16 @@ class MegatronModelBridge(
             yarn_correction_range_round_to_int = getattr(provider, "yarn_correction_range_round_to_int", None)
             if yarn_correction_range_round_to_int is not None:
                 hf_config["rope_scaling"]["truncate"] = yarn_correction_range_round_to_int
+
+        # Linear RoPE scaling, for bridges that convert it with the shared mapping
+        seq_len_interpolation_factor = getattr(provider, "seq_len_interpolation_factor", None)
+        if (
+            cls.SUPPORTED_HF_ROPE_TYPES is not None
+            and "linear" in cls.SUPPORTED_HF_ROPE_TYPES
+            and seq_len_interpolation_factor is not None
+            and "rope_scaling" not in hf_config
+        ):
+            hf_config["rope_scaling"] = {"rope_type": "linear", "factor": seq_len_interpolation_factor}
 
         # Convert activation function back to HF format
         activation_func = getattr(provider, "activation_func", None)
