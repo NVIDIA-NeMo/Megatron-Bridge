@@ -39,7 +39,6 @@ class CallArgs(TypedDict, total=False):
     body: str
     per_page: int
     state: str
-    username: str
 
 
 class Call(TypedDict, total=False):
@@ -80,12 +79,10 @@ process.env.NOTICE_PR = input.noticePr || '';
 const method = name => async args => {
   result.calls.push({name, args});
   if (input.fail === name) throw new Error(`API failure: ${name}`);
-  if (name === 'getPermission') return {data: {permission: input.permission || 'read'}};
   return name === 'get' ? {data: input.prs?.find(pr => pr.number === args.pull_number) || input.pr} : {};
 };
 const github = {
   rest: {
-    repos: {getCollaboratorPermissionLevel: method('getPermission')},
     pulls: {get: method('get'), list: method('list')},
     issues: {listComments: method('listComments'), createComment: method('createComment')},
   },
@@ -257,37 +254,6 @@ class EOLWorkflowTests(unittest.TestCase):
         self.assertIn("error", result)
         self.assertEqual([call["name"] for call in result["calls"]][-2:], ["createComment", "graphql"])
 
-    def test_notice_command_checks_current_permission(self) -> None:
-        script = TARGETS["steps"][0]["with"]["script"]
-        payload = {
-            "issue": {"number": 42, "pull_request": {}},
-            "comment": {"body": "/deprecation", "user": {"login": "maintainer", "type": "User"}},
-        }
-        for permission in ("read", "triage", "none", "write", "maintain", "admin"):
-            with self.subTest(permission=permission):
-                result = execute(script, {"event": "issue_comment", "payload": payload, "permission": permission})
-                allowed = permission in {"write", "maintain", "admin"}
-                self.assertEqual(result["outputs"]["buckets"], "[10]" if allowed else "[]")
-                self.assertEqual(result["outputs"].get("notice_pr"), "42" if allowed else None)
-                self.assertEqual(result["calls"][0]["args"]["username"], "maintainer")
-        result = execute(script, {"event": "issue_comment", "payload": payload, "fail": "getPermission"})
-        self.assertIn("error", result)
-        self.assertEqual(result["outputs"]["buckets"], "[]")
-
-    def test_noncommands_issues_and_bot_comments_are_ignored(self) -> None:
-        script = TARGETS["steps"][0]["with"]["script"]
-        for issue, body, kind in (
-            ({"number": 42}, "/deprecation", "User"),
-            ({"number": 42, "pull_request": {}}, "please /deprecation", "User"),
-            ({"number": 42, "pull_request": {}}, "/deprecation extra", "User"),
-            ({"number": 42, "pull_request": {}}, "/deprecation\nmalicious code", "User"),
-            ({"number": 42, "pull_request": {}}, "/deprecation", "Bot"),
-        ):
-            payload = {"issue": issue, "comment": {"body": body, "user": {"login": "contributor", "type": kind}}}
-            result = execute(script, {"event": "issue_comment", "payload": payload, "permission": "admin"})
-            self.assertEqual(result["outputs"]["buckets"], "[]")
-            self.assertEqual(result["calls"], [])
-
     def test_notice_only_touches_requested_pr_without_drafting(self) -> None:
         self.pr["labels"] = [{"name": "26.12"}]
         other_pr = dict(self.pr, number=58)
@@ -312,7 +278,7 @@ class EOLWorkflowTests(unittest.TestCase):
         self.assertIn("workflow_dispatch", events)
         self.assertEqual(WORKFLOW["permissions"], {})
         self.assertIn("github.repository == 'NVIDIA-NeMo/Megatron-Bridge'", TARGETS["if"])
-        self.assertEqual(events["issue_comment"]["types"], ["created"])
+        self.assertNotIn("issue_comment", events)
         self.assertEqual(TARGETS["permissions"], {"pull-requests": "read"})
         self.assertEqual(POLICY["permissions"], {"pull-requests": "write", "issues": "write"})
         self.assertEqual(POLICY["needs"], "targets")

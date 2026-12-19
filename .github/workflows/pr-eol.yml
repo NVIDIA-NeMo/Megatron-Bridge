@@ -15,8 +15,6 @@
 name: PR end-of-life policy
 
 on:
-  issue_comment:
-    types: [created]
   pull_request_target:
     types: [opened, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
@@ -25,10 +23,7 @@ permissions: {}
 
 jobs:
   targets:
-    if: >-
-      github.repository == 'NVIDIA-NeMo/Megatron-Bridge' &&
-      (github.event_name != 'issue_comment' ||
-       (github.event.issue.pull_request && startsWith(github.event.comment.body, '/deprecation')))
+    if: github.repository == 'NVIDIA-NeMo/Megatron-Bridge'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -45,24 +40,6 @@ jobs:
             // Never check out or execute code from a pull request in this workflow.
             const buckets = numbers => [...new Set(numbers.map(number => number % 16))];
             const event = context.payload;
-            if (context.eventName === 'issue_comment') {
-              core.setOutput('buckets', '[]');
-              if (!event.issue?.pull_request || event.comment?.body?.trim() !== '/deprecation'
-                  || event.comment?.user?.type !== 'User') {
-                return;
-              }
-              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
-                ...context.repo,
-                username: event.comment.user.login,
-              });
-              if (!['write', 'maintain', 'admin'].includes(data.permission)) {
-                core.info('Only maintainers with write access can request a deprecation notice.');
-                return;
-              }
-              core.setOutput('notice_pr', String(event.issue.number));
-              core.setOutput('buckets', JSON.stringify(buckets([event.issue.number])));
-              return;
-            }
             if (context.eventName === 'pull_request_target') {
               if (['labeled', 'unlabeled'].includes(event.action) && event.label?.name !== '26.12') {
                 core.setOutput('buckets', '[]');
