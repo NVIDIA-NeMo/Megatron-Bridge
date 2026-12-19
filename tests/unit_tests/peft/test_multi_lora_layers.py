@@ -1201,6 +1201,47 @@ class TestMultiLoRALinearGPU:
         assert torch.count_nonzero(mlora.adapters[idx].linear_in.weight) == 0
 
 
+def test_multi_lora_linear_forwards_sequence_parallel_and_suppresses_gather() -> None:
+    """Clearing sequence_parallel on MultiLoRALinear forwards to to_wrap and skips SP gather."""
+    base = nn.Linear(8, 6, bias=False)
+    base.sequence_parallel = True
+
+    with (
+        adapter_deps_patch(),
+        patch.object(
+            multi_lora_layers_module,
+            "gather_from_sequence_parallel_region",
+            side_effect=lambda x: x,
+        ) as mock_gather,
+        patch.object(
+            multi_lora_layers_module,
+            "gather_from_tensor_model_parallel_region",
+            side_effect=lambda x: x,
+        ),
+    ):
+        layer = MultiLoRALinear(
+            to_wrap=base,
+            n_adapters=2,
+            dim=4,
+            alpha=4,
+            full_name="output_layer",
+        )
+        layer.disable_sequence_parallel_comm = False
+        set_tokens_per_adapter_slot(layer, torch.tensor([1, 1], dtype=torch.int32))
+        x = torch.randn(2, 1, 8)
+
+        assert layer.sequence_parallel is True
+        layer.sequence_parallel = False
+        assert base.sequence_parallel is False
+        layer(x)
+        mock_gather.assert_not_called()
+
+        layer.sequence_parallel = True
+        assert base.sequence_parallel is True
+        layer(x)
+        mock_gather.assert_called_once()
+
+
 if __name__ == "__main__":
     import sys
 

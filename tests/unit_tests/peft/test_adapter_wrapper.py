@@ -21,6 +21,7 @@ modules with adapters in Parameter-Efficient Fine-Tuning scenarios.
 
 import os
 import weakref
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -145,6 +146,154 @@ class TestAdapterWrapper:
         wrapper = ConcreteAdapterWrapper(mock_linear_simple, simple_adapter)
 
         assert wrapper.gather_output is (True if gather_output is None else gather_output)
+
+    @pytest.mark.parametrize("sequence_parallel", [True, False, None])
+    def test_sequence_parallel_mirrors_wrapped_layer(self, mock_linear_simple, simple_adapter, sequence_parallel):
+        """GPTModel and HybridModel read and toggle output_layer.sequence_parallel."""
+        if sequence_parallel is not None:
+            mock_linear_simple.sequence_parallel = sequence_parallel
+        wrapper = ConcreteAdapterWrapper(mock_linear_simple, simple_adapter)
+
+        assert wrapper.sequence_parallel is (False if sequence_parallel is None else sequence_parallel)
+
+        wrapper.sequence_parallel = False
+        assert mock_linear_simple.sequence_parallel is False
+        assert wrapper.sequence_parallel is False
+
+        wrapper.sequence_parallel = True
+        assert mock_linear_simple.sequence_parallel is True
+        assert wrapper.sequence_parallel is True
+
+    def test_lora_output_layer_dynamic_last_token_inference_restores_sequence_parallel(self):
+        """Dynamic last-token inference toggles sequence_parallel without double-gathering the adapter."""
+        from megatron.core.inference.utils import InferenceMode
+        from megatron.core.models.gpt.gpt_model import GPTModel
+
+        from megatron.bridge.peft.utils import ParallelLinearAdapter
+        from tests.unit_tests.peft.test_utils import MockModelParallelConfig, make_mock_pg_collection
+
+        hidden_size = 8
+        vocab_size = 6
+        lora_dim = 4
+        observed_base_sp: list[bool] = []
+
+        # Simulate TP=2 sequence-parallel gather (doubles sequence dim 0).
+        def fake_sp_gather(tensor: torch.Tensor, group=None) -> torch.Tensor:
+            return torch.cat([tensor, tensor + 1.0], dim=0)
+
+        class FakeSPOutputLayer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(
+                    torch.arange(vocab_size * hidden_size, dtype=torch.float32).reshape(vocab_size, hidden_size) * 0.05
+                )
+                self.gather_output = False
+                self.sequence_parallel = True
+
+            def forward(self, x: torch.Tensor, *args, **kwargs) -> tuple[torch.Tensor, None]:
+                observed_base_sp.append(self.sequence_parallel)
+                if self.sequence_parallel:
+                    x = fake_sp_gather(x)
+                return torch.matmul(x, self.weight.t()), None
+
+        config = MockModelParallelConfig()
+        config.sequence_parallel = True
+        config.tensor_model_parallel_size = 2
+        pg_collection = make_mock_pg_collection(tp_size=2)
+
+        lora_in_weight = torch.arange(lora_dim * hidden_size, dtype=torch.float32).reshape(lora_dim, hidden_size) * 0.1
+        lora_out_weight = torch.arange(vocab_size * lora_dim, dtype=torch.float32).reshape(vocab_size, lora_dim) * 0.1
+        mock_linear_in = Mock(side_effect=lambda x: (torch.matmul(x, lora_in_weight.t()), None))
+        mock_linear_in.weight = nn.Parameter(lora_in_weight)
+        mock_linear_out = Mock(side_effect=lambda x: (torch.matmul(x, lora_out_weight.t()), None))
+        mock_linear_out.weight = nn.Parameter(lora_out_weight)
+
+        with (
+            patch("megatron.bridge.peft.utils.ColumnParallelLinear", side_effect=[mock_linear_in, mock_linear_out]),
+            patch("megatron.bridge.peft.utils.RowParallelLinear"),
+        ):
+            adapter = ParallelLinearAdapter(
+                in_features=hidden_size,
+                out_features=vocab_size,
+                dim=lora_dim,
+                base_linear_name="output_layer",
+                activation="identity",
+                alpha=lora_dim,
+                input_is_parallel=False,
+                model_parallel_config=config,
+                disable_sequence_parallel_comm=False,
+                pg_collection=pg_collection,
+            )
+
+        base_output_layer = FakeSPOutputLayer()
+        wrapped_output_layer = LoRALinear(base_output_layer, adapter)
+
+        inference_context = SimpleNamespace(
+            config=SimpleNamespace(materialize_only_last_token_logits=True),
+            num_speculative_tokens=0,
+            is_static_batching=lambda: False,
+            is_dynamic_batching=lambda: True,
+            last_token_logits=lambda x: x[:, [1, 3], :].squeeze(0),
+        )
+        model = SimpleNamespace(
+            share_embeddings_and_output_weights=False,
+            post_process=True,
+            config=SimpleNamespace(mtp_num_layers=None, config_logger_dir=""),
+            pg_collection=pg_collection,
+            lm_head_can_emit_fp32=False,
+            output_layer=wrapped_output_layer,
+            _scale_logits=lambda logits: logits,
+        )
+
+        sharded_hidden_states = torch.arange(2 * hidden_size, dtype=torch.float32).reshape(2, 1, hidden_size) * 0.25
+
+        with (
+            patch.object(InferenceMode, "is_active", return_value=True),
+            patch(
+                "megatron.core.models.gpt.gpt_model.gather_from_sequence_parallel_region",
+                side_effect=fake_sp_gather,
+            ) as mock_model_gather,
+            patch(
+                "megatron.bridge.peft.utils.gather_from_sequence_parallel_region",
+                side_effect=fake_sp_gather,
+            ) as mock_adapter_gather,
+        ):
+            logits = GPTModel._postprocess(
+                model,
+                hidden_states=sharded_hidden_states,
+                input_ids=None,
+                position_ids=None,
+                labels=None,
+                rotary_pos_emb=None,
+                rotary_pos_cos=None,
+                rotary_pos_sin=None,
+                runtime_gather_output=True,
+                inference_context=inference_context,
+            )
+
+            # Base sequence_parallel was cleared during output projection and restored after.
+            assert observed_base_sp == [False]
+            assert wrapped_output_layer.sequence_parallel is True
+            assert base_output_layer.sequence_parallel is True
+            assert adapter.disable_sequence_parallel_comm is False
+
+            # Only _postprocess gathered; the adapter did not double-gather last-token hidden states.
+            mock_model_gather.assert_called_once()
+            mock_adapter_gather.assert_not_called()
+
+            gathered = fake_sp_gather(sharded_hidden_states)
+            last_tokens = gathered[[1, 3]]
+            expected_base = torch.matmul(last_tokens, base_output_layer.weight.t())
+            expected_adapter = torch.matmul(torch.matmul(last_tokens, lora_in_weight.t()), lora_out_weight.t())
+            expected_logits = (expected_base + expected_adapter).transpose(0, 1).contiguous()
+            torch.testing.assert_close(logits, expected_logits)
+            assert not torch.allclose(logits, expected_base.transpose(0, 1).contiguous())
+
+            # Once sequence_parallel is restored to True, normal forwards gather through the adapter again.
+            sp_output, _ = wrapped_output_layer(sharded_hidden_states)
+            assert observed_base_sp == [False, True]
+            mock_adapter_gather.assert_called_once()
+            assert sp_output.shape == (4, 1, vocab_size)
 
     def test_base_linear_forward_simple(self, mock_linear_simple, simple_adapter):
         """Test base_linear_forward with simple return pattern."""

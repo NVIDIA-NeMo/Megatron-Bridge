@@ -1317,7 +1317,12 @@ class ParallelLinearAdapter(nn.Module):
         if not base_linear_is_parallel:
             self.disable_sequence_parallel_comm = True
 
-    def _sequence_parallel_input_regather_eligibility(self, x: torch.Tensor) -> tuple[bool, str | None]:
+    def _sequence_parallel_input_regather_eligibility(
+        self,
+        x: torch.Tensor,
+        *,
+        disable_sequence_parallel_comm: bool = False,
+    ) -> tuple[bool, str | None]:
         """Return whether the targeted sequence-parallel linear path is safe."""
         if not self.sequence_parallel_input_regather:
             return False, None
@@ -1329,7 +1334,7 @@ class ParallelLinearAdapter(nn.Module):
             return False, "the LoRA-A weight is frozen"
         if self.input_is_parallel:
             return False, "the adapter is row-parallel"
-        if self.disable_sequence_parallel_comm:
+        if self.disable_sequence_parallel_comm or disable_sequence_parallel_comm:
             return False, "sequence-parallel communication is disabled"
         if _process_group_size(self.tp_group, self.config.tensor_model_parallel_size or 1) <= 1:
             return False, "tensor parallel size is one"
@@ -1436,7 +1441,13 @@ class ParallelLinearAdapter(nn.Module):
             raise NotImplementedError("out_init_method should be zero, normal, kaiming or xavier")
         return init_fn
 
-    def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *args,
+        disable_sequence_parallel_comm: bool = False,
+        **kwargs,
+    ) -> torch.Tensor:
         """Forward pass of the parallel linear adapter.
 
         Performs the adaptation computation with proper handling of parallel communication
@@ -1444,6 +1455,10 @@ class ParallelLinearAdapter(nn.Module):
 
         Args:
             x: Input tensor.
+            disable_sequence_parallel_comm: When ``True``, suppress sequence-parallel
+                collectives for this call without mutating
+                ``self.disable_sequence_parallel_comm`` (used when the wrapper
+                temporarily clears ``sequence_parallel`` on its wrapped linear).
 
         Returns:
             Adapted output tensor with scaling applied.
@@ -1457,7 +1472,10 @@ class ParallelLinearAdapter(nn.Module):
         if self.is_expert:
             x, pad_len = pad_seq_to_mult(x, self.config.expert_tensor_parallel_size)
 
-        use_sequence_parallel_input_regather, fallback_reason = self._sequence_parallel_input_regather_eligibility(x)
+        disable_sp_comm = self.disable_sequence_parallel_comm or disable_sequence_parallel_comm
+        use_sequence_parallel_input_regather, fallback_reason = self._sequence_parallel_input_regather_eligibility(
+            x, disable_sequence_parallel_comm=disable_sp_comm
+        )
         if not self.input_is_parallel and not self.replicate_adapter:
             # MCore's SP linear keeps the local input in ctx, launches the
             # backward all-gather asynchronously before dgrad, and waits only
@@ -1468,7 +1486,7 @@ class ParallelLinearAdapter(nn.Module):
             x, _ = self.linear_in(x)
         else:
             self._log_sequence_parallel_input_regather_fallback(fallback_reason)
-            if not self.disable_sequence_parallel_comm and not self.input_is_parallel and not self.is_expert:
+            if not disable_sp_comm and not self.input_is_parallel and not self.is_expert:
                 # for attention_qkv and linear_fc1
                 # layernorm before lora is impacted by sequence parallel,
                 # hence seq dim need to be gathered right before lora linear layers
@@ -1487,7 +1505,7 @@ class ParallelLinearAdapter(nn.Module):
             x.activation_offloading = True
         x, _ = self.linear_out(x)
 
-        if not self.disable_sequence_parallel_comm and self.input_is_parallel and not self.is_expert:
+        if not disable_sp_comm and self.input_is_parallel and not self.is_expert:
             # for attention_dense and linear_fc2
             # layernorm after lora is impacted by sequence parallel,
             # hence seq dim need to be scattered right after lora linear layers
