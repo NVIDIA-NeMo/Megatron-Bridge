@@ -21,6 +21,7 @@ import datetime
 import html
 import json
 import logging
+import math
 import re
 import shlex
 import sys
@@ -153,12 +154,17 @@ RETIRED_COMBINED_MODEL_DOCS = (
     "models/qwen/qwen.md",
     "models/qwen/qwen35-vl.md",
 )
+MODEL_THROUGHPUT = "last_10_steps_model_tflops_per_gpu_avg"
+MIN_MODEL_TFLOPS_PER_GPU = {"H100": 80, "GB200": 400}
+PERFORMANCE_METRICS = {
+    "last_10_steps_step_time_ms_avg": ("Step time · last 10 avg", " ms"),
+    MODEL_THROUGHPUT: ("Model throughput · last 10 avg", " TFLOP/s/GPU"),
+    "last_10_steps_tokens_per_second_per_gpu_avg": ("Token throughput · last 10 avg", " tokens/s/GPU"),
+}
 METRIC_PRESENTATIONS = {
     "initial_loss": ("Initial loss", ""),
     "final_loss": ("Final loss", ""),
-    "last_10_steps_step_time_ms_avg": ("Step time · last 10 avg", " ms"),
-    "last_10_steps_model_tflops_per_gpu_avg": ("Model throughput · last 10 avg", " TFLOP/s/GPU"),
-    "last_10_steps_tokens_per_second_per_gpu_avg": ("Token throughput · last 10 avg", " tokens/s/GPU"),
+    **PERFORMANCE_METRICS,
     "peak_allocated_memory_gib": ("Peak allocated memory", " GiB"),
     "peak_reserved_memory_gib": ("Peak reserved memory", " GiB"),
 }
@@ -647,12 +653,15 @@ def _format_metric_value(key: str, value: object, suffix: str) -> str:
     return formatted + suffix
 
 
-def _recorded_metrics(entry: dict[str, object], *, heading_level: int) -> list[str]:
-    metrics = _mapping(entry.get("metrics", {}), "entry metrics")
+def _is_measurement(value: object) -> bool:
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
+def _recorded_metrics(metrics: dict[str, Any], *, show_performance: bool, heading_level: int) -> list[str]:
     presented = [
         (label, _format_metric_value(key, metrics[key], suffix))
         for key, (label, suffix) in METRIC_PRESENTATIONS.items()
-        if key in metrics
+        if (show_performance or key not in PERFORMANCE_METRICS) and _is_measurement(metrics.get(key))
     ]
     if not presented:
         return []
@@ -674,6 +683,30 @@ def _recorded_metrics(entry: dict[str, object], *, heading_level: int) -> list[s
     return lines
 
 
+def _without_performance_numbers(result: str) -> str:
+    """Omit measurements repeated in training summaries while keeping loss and other results."""
+
+    def filter_observations(match: re.Match[str]) -> str:
+        # Supplementary runs may include a flat JSON metrics object in the expected result.
+        try:
+            observations = json.loads(match[2])
+        except json.JSONDecodeError:
+            return match[0]
+        retained = {key: value for key, value in observations.items() if key not in PERFORMANCE_METRICS}
+        return match[1] + json.dumps(retained) + match[3] if retained else ""
+
+    result = re.sub(r"^([^\n]+ observed metrics: )(\{[^\n]+\})(\.?)$", filter_observations, result, flags=re.MULTILINE)
+    number = r"\d[\d,]*(?:\.\d+)?"
+    rate = rf"{number} (?:model )?TFLOP/s/GPU"
+    # Cards report the same averages in prose, sometimes mid-sentence alongside loss or memory.
+    averages = rf"{number} ms(?: and | / |, ){rate}(?:, and {number} (?:tokens|token slots)/s/GPU)?"
+    result = re.sub(rf"\baveraged? {averages}", "were measured", result)
+    result = re.sub(rf"(\b[Ss]tep \d+(?:, [^.;]+,)?) took {number} ms\b", r"\1 completed", result)
+    result = re.sub(rf" at {rate}, below", ", below", result)
+    result = re.sub(rf"(?:approximate|roughly) {rate} ", "", result)
+    return re.sub(rf"passing gates of at most {number} ms and at least {rate}", "passing both gates", result)
+
+
 def _model_combination_detail(entry: dict[str, object], *, heading_level: int, fern: bool = False) -> list[str]:
     status = str(entry["status"]).replace("_", "-")
     precision = str(entry.get("precision") or "not specified")
@@ -693,7 +726,12 @@ def _model_combination_detail(entry: dict[str, object], *, heading_level: int, f
         f"    <div><dt>Last verified</dt><dd>{html.escape(str(entry.get('last_verified') or '—'))}</dd></div>",
         "  </dl>",
     ]
-    lines.extend(_recorded_metrics(entry, heading_level=subsection_level))
+    raw_metrics = entry.get("metrics")
+    metrics = {} if raw_metrics is None else _mapping(raw_metrics, "entry metrics")
+    threshold = MIN_MODEL_TFLOPS_PER_GPU.get(str(entry.get("hardware")))
+    throughput = metrics.get(MODEL_THROUGHPUT)
+    show_performance = threshold is not None and _is_measurement(throughput) and throughput > threshold
+    lines.extend(_recorded_metrics(metrics, show_performance=show_performance, heading_level=subsection_level))
     lines.extend(
         [
             '  <section class="verification-command-section">',
@@ -719,7 +757,10 @@ def _model_combination_detail(entry: dict[str, object], *, heading_level: int, f
             )
     else:
         lines.append("    <p>No runnable command is recorded for this status.</p>")
-    expected_result = html.escape(str(entry.get("expected_result") or "None recorded."))
+    expected_result = str(entry.get("expected_result") or "None recorded.")
+    if not show_performance:
+        expected_result = _without_performance_numbers(expected_result)
+    expected_result = html.escape(expected_result)
     if fern:
         # YAML block scalars may end in a newline, which breaks MDX paragraph parsing.
         expected_result = " ".join(expected_result.split())

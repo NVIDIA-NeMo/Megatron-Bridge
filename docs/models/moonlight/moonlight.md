@@ -329,18 +329,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>1.228019</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>60,599.310 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>40.840 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>2,162.929 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -379,18 +367,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>1.100755</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>3,822.840 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>67.380 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>4,285.819 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>

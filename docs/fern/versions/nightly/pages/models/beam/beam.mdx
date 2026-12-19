@@ -13,8 +13,8 @@ through the builder-backed `BeamModelConfig`.
 
 The GB200 library variants target 64 GPUs for pretraining and full SFT, and 32 GPUs for LoRA, within one NVLink
 domain. They use HybridEP, BF16 computation and FP32 optimizer state while retaining Beam's natural routing.
-Pretraining, full SFT and LoRA have each passed 100-step training checks with the public checkpoint. Pretraining
-measured 291.94 model TFLOP/s/GPU with 11.36 GiB minimum observed free memory in NeMo 26.10 RC5. See the
+Pretraining, full SFT and LoRA have each passed 100-step training checks with the public checkpoint. During pretraining
+in NeMo 26.10 RC5, the minimum observed free memory was 11.36 GiB. See the
 [recipe guide](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/examples/models/beam#gb200-library-recipes)
 for measured throughput, parallel layouts, data-packing requirements and validation limits.
 
@@ -264,18 +264,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>0.7262869</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>20,287.320 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>51.950 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>403.799 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -314,18 +302,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>1.045373</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>7,899.670 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>288.030 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>2,074.011 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -340,7 +316,7 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>Using NeMo 26.10 RC5 with Transformers 5.20.1 at the recorded Bridge commit. On 64 GB200 (16 nodes x 4) in one NVLink domain, TP4/PP1/CP1/EP64/ETP1, DP16, SP on, GBS/MBS 256/1 and 16 micro-batches per update. HybridEP uses 32 communication and preprocessing SMs. Attention/router CUDA graphs and selective moe_act recomputation are active. The command sets NCCL_MAX_P2P_NCHANNELS=1 through the config&#x27;s env_vars: with NCCL&#x27;s default point-to-point channel count, the step-50 checkpoint save&#x27;s rank-0 coordination allocates NCCL buffers that leave rank 0 without GPU memory for step 51. This is an execution-only change; every one of the 100 logged losses equals a recipe-default run of the same workload without checkpoint saves. Warm-starts from the card&#x27;s GPU-imported checkpoint of the public revision on Beam-tokenized WikiText-103 (125,410,048 tokens, 1,165,029 documents), with LR 1e-4 cosine to 1e-5, 40 warmup steps and effective weight decay 0.033. This is bounded support verification outside the default RP2/GBS1024 convergence cohort. All 100 updates are finite with zero skipped/NaN updates; first/last ten-update mean losses are 1.1827501/1.0397604. The post-setup configuration persists, and the full-state checkpoints at steps 50 and 100 are complete (64 distcp shards and 6.4 TB each); step 50 feeds the resume item. Throughput is well below the approximate 400 model TFLOP/s/GPU BF16 GB200 guidance; this is not a performance benchmark.</p>
+        <p>Using NeMo 26.10 RC5 with Transformers 5.20.1 at the recorded Bridge commit. On 64 GB200 (16 nodes x 4) in one NVLink domain, TP4/PP1/CP1/EP64/ETP1, DP16, SP on, GBS/MBS 256/1 and 16 micro-batches per update. HybridEP uses 32 communication and preprocessing SMs. Attention/router CUDA graphs and selective moe_act recomputation are active. The command sets NCCL_MAX_P2P_NCHANNELS=1 through the config&#x27;s env_vars: with NCCL&#x27;s default point-to-point channel count, the step-50 checkpoint save&#x27;s rank-0 coordination allocates NCCL buffers that leave rank 0 without GPU memory for step 51. This is an execution-only change; every one of the 100 logged losses equals a recipe-default run of the same workload without checkpoint saves. Warm-starts from the card&#x27;s GPU-imported checkpoint of the public revision on Beam-tokenized WikiText-103 (125,410,048 tokens, 1,165,029 documents), with LR 1e-4 cosine to 1e-5, 40 warmup steps and effective weight decay 0.033. This is bounded support verification outside the default RP2/GBS1024 convergence cohort. All 100 updates are finite with zero skipped/NaN updates; first/last ten-update mean losses are 1.1827501/1.0397604. The post-setup configuration persists, and the full-state checkpoints at steps 50 and 100 are complete (64 distcp shards and 6.4 TB each); step 50 feeds the resume item. Throughput is well below the BF16 GB200 guidance; this is not a performance benchmark.</p>
       </section>
     </article>
     <article id="beam-sft-h200" class="verification-model-detail" data-entry-detail="beam-sft-h200" tabindex="-1">
@@ -363,18 +339,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>0.7587349</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>2,330.710 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>28.300 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>219.676 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -414,18 +378,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>0.759096</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>1,492.970 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>116.100 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>685.881 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -463,18 +415,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>0.7725405</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>16,694.410 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>31.280 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>245.352 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -514,18 +454,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>0.7725689</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>10,109.640 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>55.850 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>405.158 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -564,18 +492,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>0.8183495</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>3,474.810 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>150.020 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>1,178.769 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -613,18 +529,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>0.8564881</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>1,384.950 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>233.880 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>1,478.754 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
