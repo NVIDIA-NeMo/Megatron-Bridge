@@ -85,6 +85,18 @@ class _Gemma4DenseQKVMapping(QKVMapping):
         self.allow_hf_name_mismatch = True
 
 
+class _Gemma4DenseKNormMapping(AutoMapping):
+    """K-norm mapping tolerating a missing k_norm on shared-KV layers.
+
+    Transformers does not create k_proj, v_proj or k_norm on shared-KV layers, so a
+    checkpoint written by ``save_pretrained`` has none of them on those layers.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.allow_hf_name_mismatch = True
+
+
 def _infer_attn_pattern(layer_types: list[str]) -> tuple[int, int] | list[str]:
     """Use a compact cycle when possible, otherwise preserve the per-layer pattern."""
     for i, lt in enumerate(layer_types):
@@ -557,6 +569,15 @@ class Gemma4Bridge(MegatronModelBridge):
             hf_config.pop("num_experts_per_tok", None)
         return hf_config
 
+    def _is_kv_shared_layer(self, layer_index: int) -> bool:
+        """Return whether a decoder layer reuses the K/V of an earlier layer."""
+        text_config = self._text_config()
+        if text_config is None:
+            return False
+        num_hidden_layers = getattr(text_config, "num_hidden_layers", 0)
+        num_kv_shared_layers = getattr(text_config, "num_kv_shared_layers", 0) or 0
+        return num_kv_shared_layers > 0 and layer_index >= num_hidden_layers - num_kv_shared_layers
+
     def _is_synthesized_kv_projection(self, hf_name: str) -> bool:
         """Return whether a KV projection exists only in the Megatron model."""
         match = re.search(r"(?:^|\.)layers\.(\d+)\.self_attn\.([kv])_proj\.weight$", hf_name)
@@ -569,10 +590,7 @@ class Gemma4Bridge(MegatronModelBridge):
         if text_config is None:
             return False
 
-        num_hidden_layers = getattr(text_config, "num_hidden_layers", 0)
-        num_kv_shared_layers = getattr(text_config, "num_kv_shared_layers", 0)
-        first_kv_shared_layer = num_hidden_layers - num_kv_shared_layers
-        if num_kv_shared_layers > 0 and layer_index >= first_kv_shared_layer:
+        if self._is_kv_shared_layer(layer_index):
             return True
 
         layer_types = getattr(text_config, "layer_types", None)
@@ -654,6 +672,18 @@ class Gemma4Bridge(MegatronModelBridge):
                         hf_weights[role] = hf_state_dict[name]
                 return hf_weights
 
+        if (
+            isinstance(hf_param, str)
+            and hf_param.endswith(".self_attn.k_norm.weight")
+            and hf_param not in hf_state_dict
+        ):
+            # Shared-KV layers never use their own K, so a checkpoint saved by Transformers
+            # has no k_norm there. Load an identity scale sized like the layer's q_norm.
+            layer_match = re.search(r"layers\.(\d+)\.self_attn\.k_norm\.weight$", hf_param)
+            q_norm_name = hf_param.replace(".k_norm.weight", ".q_norm.weight")
+            if layer_match and self._is_kv_shared_layer(int(layer_match.group(1))) and q_norm_name in hf_state_dict:
+                return torch.ones_like(hf_state_dict[q_norm_name])
+
         return super().maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
 
     def mapping_registry(self) -> MegatronMappingRegistry:
@@ -675,11 +705,16 @@ class Gemma4Bridge(MegatronModelBridge):
             f"{mp}decoder.layers.*.pre_mlp_layernorm.weight": f"{hp}layers.*.pre_feedforward_layernorm.weight",
             f"{mp}decoder.layers.*.post_mlp_layernorm.weight": f"{hp}layers.*.post_feedforward_layernorm.weight",
             f"{mp}decoder.layers.*.self_attention.q_layernorm.weight": f"{hp}layers.*.self_attn.q_norm.weight",
-            f"{mp}decoder.layers.*.self_attention.k_layernorm.weight": f"{hp}layers.*.self_attn.k_norm.weight",
             f"{mp}decoder.layers.*.self_attention.linear_proj.weight": f"{hp}layers.*.self_attn.o_proj.weight",
             f"{mp}decoder.layers.*.mlp.linear_fc2.weight": f"{hp}layers.*.mlp.down_proj.weight",
         }
         mapping_list = [AutoMapping(megatron_param=m, hf_param=h) for m, h in param_mappings.items()]
+        mapping_list.append(
+            _Gemma4DenseKNormMapping(
+                megatron_param=f"{mp}decoder.layers.*.self_attention.k_layernorm.weight",
+                hf_param=f"{hp}layers.*.self_attn.k_norm.weight",
+            )
+        )
 
         mapping_list.append(
             ReplicatedMapping(
