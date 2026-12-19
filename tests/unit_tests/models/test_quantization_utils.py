@@ -227,6 +227,30 @@ def test_quantize_dequantize_mxfp4_e2m1_packed_supports_uint8_e8m0_scales():
     assert torch.equal(doubled.float(), weight.float() * 2)
 
 
+@pytest.mark.unit
+def test_quantize_mxfp4_e2m1_midpoints_round_to_even():
+    midpoints = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]
+    rounded = [0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0]
+    weight = torch.zeros(1, 32, dtype=torch.bfloat16)
+    weight[0, :14] = torch.tensor(midpoints + [-x for x in midpoints])
+    weight[0, -1] = 6.0  # Set the block scale to one.
+
+    packed, scale = quantize_mxfp4_e2m1_like_scale(weight, torch.ones(1, 1))
+    result = dequantize_mxfp4_e2m1_packed(packed, scale)
+
+    assert result[0, :14].tolist() == rounded + [-x for x in rounded]
+
+
+@pytest.mark.unit
+def test_quantize_mxfp4_e2m1_preserves_negative_zero():
+    weight = torch.zeros(1, 32, dtype=torch.bfloat16)
+    weight[0, 0] = -0.0
+
+    packed, _ = quantize_mxfp4_e2m1_like_scale(weight, torch.ones(1, 1))
+
+    assert packed.view(torch.uint8)[0, 0].item() == 0x08  # Low nibble -0, high nibble +0.
+
+
 def test_mxfp4_scale_geometry_checks_logical_unpacked_shape():
     weight = torch.ones(2, 64)
 
