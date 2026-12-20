@@ -14,18 +14,23 @@
 
 """Input/output checkpointing for ModelOpt."""
 
+import copy
 import logging
 import os
+from pathlib import Path
+
+import torch
 
 
 try:
     import modelopt
     import modelopt.torch.opt as mto
+    import modelopt.torch.utils.distributed as mdist
     from modelopt.torch.opt.plugins.mcore_dist_checkpointing import _load_extra_state_from_sharded_checkpoint
 except ImportError as e:
     raise ImportError('Required `"nvidia-modelopt[torch]"` is not installed!') from e
 
-from megatron.core import dist_checkpointing
+from megatron.core import dist_checkpointing, mpu
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import unwrap_model
 
@@ -33,6 +38,54 @@ from megatron.bridge.training.post_training.lsq import propagate_expert_allreduc
 
 
 logger = logging.getLogger(__name__)
+
+
+def _modelopt_hooks():
+    """ModelOpt's Megatron checkpoint hooks, or None for a ModelOpt version without them."""
+    try:
+        from modelopt.torch.opt.plugins import megatron_hooks
+    except ImportError:
+        return None
+    return megatron_hooks
+
+
+def forget_modelopt_checkpoint_layout(model: list[MegatronModule]) -> None:
+    """Have ``model`` save in its own layout again; call on every rank after the weight load."""
+    hooks = _modelopt_hooks()
+    if hooks is not None:
+        hooks.forget_checkpoint_layout([chunk for chunk in model if isinstance(chunk, torch.nn.Module)])
+
+
+def save_sharded_modelopt_state(
+    model: list[MegatronModule], checkpoint_name: str | Path, sharded_strategy: tuple[str, int] | None = None
+) -> None:
+    """Save modelopt_state under ``<checkpoint_name>/modelopt_state`` in the sharded format."""
+    hooks = _modelopt_hooks()
+    if hooks is None:
+        from modelopt.torch.opt.plugins import save_sharded_modelopt_state as save_legacy
+
+        save_legacy(model, checkpoint_name, sharded_strategy)
+        return
+    if not mto.ModeloptStateManager.is_converted(model[0]):
+        return
+    if len(model) > 1:
+        raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
+    modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
+    if mdist.is_master():
+        os.makedirs(modelopt_checkpoint_name, exist_ok=True)
+    modelopt_state = copy.deepcopy(mto.modelopt_state(model[0]))
+    hooks.strip_per_module_state(modelopt_state)
+    dist_checkpointing.save(modelopt_state, modelopt_checkpoint_name, sharded_strategy)
+
+
+def restore_modelopt_state(model: list[MegatronModule], state_dict: dict) -> None:
+    """Restore modelopt_state that MCore's ``save_modelopt_state`` put in a non-sharded state_dict."""
+    for i in range(len(model)):
+        key = "modelopt_state" if len(model) == 1 else f"modelopt_state_{i}"
+        if key in state_dict and not mto.ModeloptStateManager.is_converted(model[i]):
+            if len(model) > 1:
+                mpu.set_virtual_pipeline_model_parallel_rank(i)
+            model[i] = mto.restore_from_modelopt_state(model[i], state_dict[key])
 
 
 def restore_sharded_modelopt_state(model: list[MegatronModule], checkpoint_path: str) -> None:
@@ -47,6 +100,13 @@ def restore_sharded_modelopt_state(model: list[MegatronModule], checkpoint_path:
     """
     if len(model) > 1:
         raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel")
+
+    hooks = _modelopt_hooks()
+    if hooks is not None:
+        # Collective; call forget_modelopt_checkpoint_layout after the weight load.
+        hooks.restore_sharded(model, str(checkpoint_path))
+        propagate_expert_allreduce_to_lsq_params(model[0])
+        return
 
     modelopt_state_path = os.path.join(checkpoint_path, "modelopt_state")
     if not os.path.isdir(modelopt_state_path) or mto.ModeloptStateManager.is_converted(model[0]):

@@ -388,6 +388,11 @@ class TestGetOrInitializePgCollection:
 class TestLoadMegatronModel:
     """Test load_megatron_model function."""
 
+    @pytest.fixture(autouse=True)
+    def no_modelopt_hooks(self, monkeypatch):
+        """Mock configs read as restore_modelopt_state; the fallback skips their missing modelopt_state."""
+        monkeypatch.setattr("megatron.bridge.training.post_training.checkpointing._modelopt_hooks", lambda: None)
+
     @patch("megatron.bridge.training.model_load_save.build_and_load_model")
     @patch("megatron.bridge.training.model_load_save.load_model_config")
     def test_dense_gtp_preserves_dense_topology_with_default_expert_tp(self, load_config, build_model):
