@@ -50,12 +50,31 @@ routing make these performance benchmarks rather than convergence recipes.
 | --- | --- | --- | --- | --- |
 | `kimi_k3_pretrain_64gpu_gb300_fp8mx_proxy_config` | 64 GB300 | 24 full-width blocks | PP1 | Disabled |
 | `kimi_k3_pretrain_256gpu_gb300_fp8mx_config` | 256 GB300 | 93 blocks | PP4 | 1 layer |
+| `kimi_k3_pretrain_64gpu_vrnvl72_fp8mx_proxy_config` | 64 VR NVL72 | 24 full-width blocks | PP1 | Disabled |
+| `kimi_k3_pretrain_256gpu_vrnvl72_fp8mx_config` | 256 VR NVL72 | 93 blocks | PP4 | 1 layer |
 
 The proxy originated in Ze Yang's [#7066](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7066).
 Its ordinary PP1 schedule does not establish full-model memory fit or throughput.
 The full recipe splits the trunk into 24/24/24/21 blocks across four pipeline
 stages and places MTP on the last stage. Keep each EP64 group within one NVLink
-domain, using 16 nodes with four GB300 GPUs each.
+domain, using 16 nodes with four GPUs each.
+
+The VR NVL72 recipes reuse the GB300 model, parallel layout and optimizer and
+differ only in the process environment, which raises
+`CUDA_DEVICE_MAX_CONNECTIONS` to 32. They need Rubin builds of Transformer
+Engine, MoK and FLA, and the same Emerging-Optimizers release as the GB300
+recipes.
+
+**Known issues in the VR NVL72 full recipe.** With FLA's default TileLang
+kernel for the KDA backward, PP4 runs stalled before the first step: one
+last-stage rank stopped in its first KDA backward while the pipeline waited on
+it. The root cause is not identified. The recipe therefore sets
+`FLA_TILELANG=0`, so KDA runs FLA's Triton kernels and training proceeds.
+Its throughput is lower than Megatron-Core runs of the same workload that use
+the cuDNN KDA backend, which is still in preview on the Megatron-Core `dev`
+branch ([NVIDIA/Megatron-LM#9381](https://github.com/NVIDIA/Megatron-LM/pull/9381)).
+Moving this recipe to cuDNN KDA in the next release is expected to remove both
+the `FLA_TILELANG=0` workaround and the throughput gap.
 
 After `./scripts/switch_mcore.sh dev` and provisioning the optional dependencies,
 launch the full benchmark through the standard training entry point:
