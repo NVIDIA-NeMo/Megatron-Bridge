@@ -217,11 +217,13 @@ def test_pro_optimizer_and_execution_contract(recipe_factory: Callable[[], Confi
     assert cfg.model.recompute_granularity == "selective"
     assert cfg.model.recompute_modules == ["mla_up_proj", "mhc"]
     assert cfg.model.mhc_recompute_layer_num == 2
-    assert cfg.model.cuda_graph_impl == "none"
-    assert cfg.model.cuda_graph_warmup_steps == 0
-    assert cuda_graph_module_names(cfg.model) == []
+    # Attention-only TE graphs; the split keeps the mHC operations eager for selective mHC recompute.
+    assert cfg.model.cuda_graph_impl == "transformer_engine"
+    assert cfg.model.cuda_graph_warmup_steps == 1
+    assert cuda_graph_module_names(cfg.model) == ["attn"]
+    assert cfg.model.mhc_recompute_attn_cuda_graph_split is True
     assert not is_full_iteration_cuda_graph(cfg.model)
-    assert cfg.model.use_te_rng_tracker is cfg.rng.te_rng_tracker is False
+    assert cfg.model.use_te_rng_tracker is cfg.rng.te_rng_tracker is True
     assert cfg.comm_overlap.align_param_gather is False
     assert cfg.ddp.align_param_gather is False
     assert cfg.model.cuda_graph_thd_max_packed_sequences == cfg.dataset.metadata_capacity == 8
@@ -264,6 +266,8 @@ def test_pro_optimizer_and_execution_contract(recipe_factory: Callable[[], Confi
     assert cfg.env_vars.items() >= reference_environment.items()
     # Legacy NCCL backend: PyTorch 26.11's default nccl2 breaks MoK's barrier and Muon's parameter gather.
     assert cfg.env_vars["TORCH_DIST_USE_NCCL2"] == 0
+    # TE layer-graph capture with PP>1 floods stderr with PyTorch 2.14 C++ deprecation warnings.
+    assert cfg.env_vars["TORCH_CPP_LOG_LEVEL"] == "ERROR"
 
 
 @pytest.mark.parametrize(
