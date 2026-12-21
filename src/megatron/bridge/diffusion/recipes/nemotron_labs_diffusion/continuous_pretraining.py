@@ -13,16 +13,52 @@
 # limitations under the License.
 
 from functools import partial
+from typing import Any
+
+import torch
+from megatron.core.extensions.transformer_engine import TEDotProductAttention
+from megatron.core.transformer.spec_utils import ModuleSpec
 
 from megatron.bridge.diffusion.conversion.nemotron_labs_diffusion.nemotron_labs_diffusion_bridge import (
     NemotronLabsDiffusionBridge,
 )
+from megatron.bridge.diffusion.models.common.nemotron_labs_diffusion_attention import _get_llama_4_attn_scale
+from megatron.bridge.diffusion.models.nemotron_labs_diffusion.nemotron_labs_diffusion_provider import (
+    NemotronLabsDiffusionModelProvider,
+)
+from megatron.bridge.models.gpt_provider import GPTModelProvider, default_layer_spec
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.ministral3.ministral3_provider import Ministral3ModelProvider
+from megatron.bridge.models.mistral.mistral_provider import MistralModelProvider
 from megatron.bridge.recipes.common import _pretrain_common
 from megatron.bridge.recipes.utils.dataset_utils import get_blend_fields_from_data_paths
 from megatron.bridge.recipes.utils.optimizer_utils import distributed_fused_adam_with_cosine_annealing
 from megatron.bridge.training.config import ConfigContainer, TokenizerConfig
+
+
+class _CPTAttention(TEDotProductAttention):
+    """Apply Ministral query scaling to the unpacked causal CPT sequence."""
+
+    config: NemotronLabsDiffusionModelProvider
+
+    def forward(self, query: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        """Scale queries beyond the checkpoint's original context before causal attention."""
+        beta = self.config.llama4_scaling_beta
+        original_length = self.config.yarn_original_max_position_embeddings
+        if beta is None or original_length <= 0:
+            raise ValueError("Llama-4 query scaling requires beta and a positive original context length")
+        if query.size(0) > original_length:
+            positions = torch.arange(query.size(0), device=query.device)
+            scale = _get_llama_4_attn_scale(positions, beta, original_length)
+            query = query * scale.to(query.dtype).view(-1, *([1] * (query.ndim - 1)))
+        return super().forward(query, *args, **kwargs)
+
+
+def _cpt_layer_spec(config: GPTModelProvider) -> ModuleSpec:
+    spec = default_layer_spec(config)
+    if not hasattr(spec.submodules, "self_attention"):
+        raise ValueError("CPT query scaling requires a layer spec with self-attention")
+    spec.submodules.self_attention.submodules.core_attention = _CPTAttention
+    return spec
 
 
 def _copy_embedding_to_output_layer(models):
@@ -44,18 +80,17 @@ def _nemotron_labs_diffusion_cpt_config(
 ) -> ConfigContainer:
     cfg = _pretrain_common()
 
-    # Model configuration — load HF config to build a standard Ministral3-based GPTModel
+    # Model configuration — load HF config to build a standard Mistral-based GPTModel
     # (no diffusion attention), and use NemotronLabsDiffusionBridge for weight loading
     # which strips the vision encoder from VLM checkpoints.
     hf_pretrained = PreTrainedCausalLM.from_pretrained(hf_path)
     bridge = NemotronLabsDiffusionBridge()
     provider = bridge.provider_bridge(hf_pretrained)
-    # For CPT, use standard attention (not NemotronLabsDiffusionAttention) by calling
-    # the grandparent's provide method which creates a plain GPTModel
-    provider.provide = (
-        lambda pre_process=None, post_process=None, vp_stage=None: Ministral3ModelProvider.provide_language_model(
-            provider, pre_process, post_process, vp_stage
-        )
+    # Bypass diffusion attention while preserving the checkpoint's causal query scaling.
+    if provider.apply_llama4_style_query_key_layer_scaling:
+        provider.transformer_layer_spec = _cpt_layer_spec
+    provider.provide = lambda pre_process=None, post_process=None, vp_stage=None: MistralModelProvider.provide(
+        provider, pre_process, post_process, vp_stage
     )
     cfg.model = provider
     cfg.model.perform_initialization = False

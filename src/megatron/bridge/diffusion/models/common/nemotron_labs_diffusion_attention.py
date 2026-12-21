@@ -14,7 +14,9 @@
 
 """NemotronLabsDiffusionAttention for sbd_block_diff diffusion LM training with YARN RoPE."""
 
+import inspect
 import math
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -28,8 +30,8 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import divide
 from torch import Tensor
-from torch.nn.attention.flex_attention import flex_attention
-from transformers import ROPE_INIT_FUNCTIONS
+from torch.nn.attention.flex_attention import BlockMask, flex_attention
+from transformers import ROPE_INIT_FUNCTIONS, PretrainedConfig
 
 from megatron.bridge.diffusion.common.dllm import compute_block_mask
 
@@ -39,10 +41,31 @@ from megatron.bridge.diffusion.common.dllm import compute_block_mask
 # ---------------------------------------------------------------------------
 
 
+_FLEX_SUPPORTS_GQA = "enable_gqa" in inspect.signature(flex_attention).parameters
+
+
 @torch.compile(fullgraph=True, mode="max-autotune-no-cudagraphs", dynamic=False)
 def fused_flex_attention(q, k, v, score_mod=None, block_mask=None, return_lse=False):
-    """Thin compiled wrapper around flex_attention."""
-    return flex_attention(q, k, v, score_mod=score_mod, block_mask=block_mask, return_lse=return_lse)
+    """Run compiled FlexAttention with native GQA when supported by PyTorch."""
+    if _FLEX_SUPPORTS_GQA:
+        return flex_attention(
+            q,
+            k,
+            v,
+            score_mod=score_mod,
+            block_mask=block_mask,
+            return_lse=return_lse,
+            enable_gqa=q.shape[1] != k.shape[1],
+        )
+    n_rep = q.shape[1] // k.shape[1]
+    return flex_attention(
+        q,
+        repeat_kv(k, n_rep),
+        repeat_kv(v, n_rep),
+        score_mod=score_mod,
+        block_mask=block_mask,
+        return_lse=return_lse,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +109,7 @@ def _get_llama_4_attn_scale(position_ids: torch.Tensor, beta: float, max_positio
 
 
 class Ministral3RotaryEmbedding(nn.Module):
-    """RoPE with YARN support, driven by HF ``rope_parameters`` config."""
+    """RoPE with YARN support; resolved parameters are used without retaining the config."""
 
     inv_freq: torch.Tensor
 
@@ -94,7 +117,6 @@ class Ministral3RotaryEmbedding(nn.Module):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
-        self.config = config
 
         self.rope_type = config.rope_parameters["rope_type"]
         rope_init_fn = self._compute_default_rope_parameters
@@ -108,7 +130,39 @@ class Ministral3RotaryEmbedding(nn.Module):
         inv_freq, self.attention_scaling = rope_init_fn(config, device)
 
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self.original_inv_freq = inv_freq
+        # Keep a non-buffer fp32 copy: model dtype casts convert buffers to bf16.
+        self.original_inv_freq = inv_freq.detach().clone().to(dtype=torch.float32)
+
+    @classmethod
+    def from_megatron_config(cls, config: TransformerConfig) -> "Ministral3RotaryEmbedding":
+        """Build RoPE from resolved native fields, without reading or mutating HF metadata."""
+        if config.rope_type not in ("default", "yarn"):
+            raise ValueError(f"Unsupported NemotronLabsDiffusion RoPE type: {config.rope_type}")
+        rope = {"rope_type": config.rope_type, "rope_theta": config.rotary_base}
+        if config.rope_type == "yarn":
+            if config.yarn_rotary_scaling_factor <= 0 or config.yarn_original_max_position_embeddings <= 0:
+                raise ValueError("YaRN factor and original context length must be positive")
+            rope.update(
+                factor=config.yarn_rotary_scaling_factor,
+                original_max_position_embeddings=config.yarn_original_max_position_embeddings,
+                beta_fast=config.yarn_beta_fast,
+                beta_slow=config.yarn_beta_slow,
+                mscale=config.yarn_mscale,
+                mscale_all_dim=config.yarn_mscale_all_dim,
+                attention_factor=config.yarn_attention_factor,
+                truncate=config.yarn_correction_range_round_to_int,
+            )
+        # Transformers implements the frequency calculation. This private adapter
+        # is derived from native values; it is not the checkpoint's HF config.
+        rotary_config = PretrainedConfig(
+            rope_parameters=rope,
+            rope_theta=config.rotary_base,
+            max_position_embeddings=config.seq_length,
+            hidden_size=config.hidden_size,
+            num_attention_heads=config.num_attention_heads,
+            head_dim=config.kv_channels,
+        )
+        return cls(rotary_config)
 
     @staticmethod
     def _compute_default_rope_parameters(config=None, device=None, seq_len=None):
@@ -121,9 +175,10 @@ class Ministral3RotaryEmbedding(nn.Module):
 
     @torch.no_grad()
     def forward(self, x, position_ids):
+        inv_freq = getattr(self, "original_inv_freq", self.inv_freq)
         device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
         with torch.autocast(device_type=device_type, enabled=False):
-            freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+            freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
             emb = torch.cat((freqs, freqs), dim=-1)
             cos = emb.cos() * self.attention_scaling
             sin = emb.sin() * self.attention_scaling
@@ -134,6 +189,49 @@ class Ministral3RotaryEmbedding(nn.Module):
 # ---------------------------------------------------------------------------
 # NemotronLabsDiffusionAttention  (sbd_block_diff only)
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class _PaddedBlockMaskEntry:
+    padding_mask: Tensor
+    version: int
+    block_size: int
+    half_seq_len: int
+    block_mask: BlockMask
+
+
+class PaddedBlockMaskCache:
+    """Reuse the latest padding mask across layers and activation recomputation.
+
+    Holding the padding view keeps its storage alive. Detached checkpoint inputs
+    can reuse the entry, while new views or in-place mutations invalidate it.
+    """
+
+    def __init__(self) -> None:
+        self._entry: _PaddedBlockMaskEntry | None = None
+
+    def get(self, *, block_size: int, half_seq_len: int, padding_mask: Tensor) -> BlockMask:
+        """Build a mask only when the padding view or its contents have changed."""
+        # Inference tensors have no mutation counter, so they cannot be cached safely.
+        version = None if torch.is_inference(padding_mask) else padding_mask._version
+        entry = self._entry
+        if (
+            entry is not None
+            and version == entry.version
+            and block_size == entry.block_size
+            and half_seq_len == entry.half_seq_len
+            and padding_mask.is_set_to(entry.padding_mask)
+        ):
+            return entry.block_mask
+        block_mask = compute_block_mask(
+            block_size, half_seq_len, device=padding_mask.device, padding_mask=padding_mask
+        )
+        self._entry = (
+            _PaddedBlockMaskEntry(padding_mask, version, block_size, half_seq_len, block_mask)
+            if version is not None
+            else None
+        )
+        return block_mask
 
 
 class NemotronLabsDiffusionAttention(MegatronModule):
@@ -154,6 +252,8 @@ class NemotronLabsDiffusionAttention(MegatronModule):
         softmax_scale: float = None,
         cp_comm_type: str = None,
         pg_collection: ProcessGroupCollection = None,
+        rope_module: Ministral3RotaryEmbedding | None = None,
+        block_mask_cache: PaddedBlockMaskCache | None = None,
     ):
         super().__init__(config=config)
         self.config = config
@@ -189,28 +289,25 @@ class NemotronLabsDiffusionAttention(MegatronModule):
             config.attention_dropout if attention_dropout is None else attention_dropout
         )
 
-        # RoPE setup (always required)
-        hf_text_config = getattr(config.hf_config, "text_config", config.hf_config)
-        hf_text_config.max_position_embeddings = config.seq_length
-        self.rope_embedding_module = Ministral3RotaryEmbedding(hf_text_config)
+        self.rope_embedding_module = (
+            rope_module if rope_module is not None else Ministral3RotaryEmbedding.from_megatron_config(config)
+        )
 
-        # Llama-4 style query scaling (optional)
         self.beta = None
         self.max_position_embeddings = None
-        if getattr(config, "apply_llama4_style_query_key_layer_scaling", False):
-            self.beta = hf_text_config.rope_parameters["llama_4_scaling_beta"]
-            self.max_position_embeddings = hf_text_config.rope_parameters["original_max_position_embeddings"]
-            if (
-                hasattr(config, "yarn_rotary_scaling_factor")
-                and config.yarn_rotary_scaling_factor != hf_text_config.rope_parameters["factor"]
-            ):
-                hf_text_config.rope_parameters["factor"] = config.yarn_rotary_scaling_factor
+        if config.apply_llama4_style_query_key_layer_scaling:
+            if config.llama4_scaling_beta is None or config.yarn_original_max_position_embeddings <= 0:
+                raise ValueError("Llama-4 query scaling requires beta and a positive original context length")
+            self.beta = config.llama4_scaling_beta
+            self.max_position_embeddings = config.yarn_original_max_position_embeddings
 
-        # Pre-compute the sbd_block_diff block mask
-        self.mask = compute_block_mask(
-            block_size=getattr(config, "block_size", 16),
-            max_seq_length=config.seq_length,
-        )
+        self.block_size = getattr(config, "block_size", 16)
+
+        # AR attention does not use the doubled-sequence diffusion mask.
+        # Build it only when the diffusion forward path is first used.
+        self.mask = None
+        self._mask_seq_length = None
+        self._block_mask_cache = block_mask_cache if block_mask_cache is not None else PaddedBlockMaskCache()
 
         import torch._dynamo.config as dcfg
 
@@ -255,8 +352,18 @@ class NemotronLabsDiffusionAttention(MegatronModule):
             return self._inference_forward(query, key, value)
 
         # Position ids for each half of the doubled sequence
+        if query.shape[0] % 2:
+            raise ValueError("Diffusion attention requires equal noisy and clean halves")
         half_seq_len = query.shape[0] // 2
         position_ids = torch.arange(half_seq_len, device=query.device).unsqueeze(0)
+        padding_mask = None
+        if attention_mask is not None:
+            if attention_mask.shape != (query.shape[1], 1, 1, query.shape[0]) or attention_mask.dtype != torch.bool:
+                raise ValueError("Diffusion attention_mask must be a boolean [batch, 1, 1, sequence] padding mask")
+            padding_mask = attention_mask[:, 0, 0]
+            # Alignment slots must not shift the original clean token positions.
+            leading_padding = padding_mask[:, half_seq_len:].long().cumprod(dim=-1).sum(dim=-1)
+            position_ids = (position_ids - leading_padding[:, None]).clamp_min(0)
         cos, sin = self.rope_embedding_module(query, position_ids)
 
         # [sq, b, np, hn] -> [b, np, sq, hn]
@@ -272,20 +379,22 @@ class NemotronLabsDiffusionAttention(MegatronModule):
         query = torch.cat([q1, q2], dim=2)
         key = torch.cat([k1, k2], dim=2)
 
-        # Llama-4 attention scaling
+        # Both halves use the same logical positions for query scaling.
         if self.beta is not None:
-            cache_position = torch.arange(query.shape[2], device=query.device)
-            query = query * _get_llama_4_attn_scale(cache_position, self.beta, self.max_position_embeddings).to(
-                query.dtype
+            positions = torch.cat([position_ids, position_ids], dim=1)
+            scale = _get_llama_4_attn_scale(positions, self.beta, self.max_position_embeddings)
+            query = query * scale.to(query.dtype).unsqueeze(1)
+
+        if padding_mask is not None:
+            block_mask = self._block_mask_cache.get(
+                block_size=self.block_size, half_seq_len=half_seq_len, padding_mask=padding_mask
             )
-
-        # GQA: expand KV heads
-        n_rep = self.num_attention_heads_per_partition // self.num_query_groups_per_partition
-        key = repeat_kv(key, n_rep)
-        value = repeat_kv(value, n_rep)
-
-        # NemotronLabsDiffusionAttention with pre-computed block mask
-        context = fused_flex_attention(query, key, value, block_mask=self.mask)
+        else:
+            if self.mask is None or self._mask_seq_length != half_seq_len:
+                self.mask = compute_block_mask(self.block_size, half_seq_len, device=query.device)
+                self._mask_seq_length = half_seq_len
+            block_mask = self.mask
+        context = fused_flex_attention(query, key, value, block_mask=block_mask)
 
         # Dropout
         if not self.config.sequence_parallel:
