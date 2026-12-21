@@ -7,7 +7,7 @@
 > for questions and bug reports, including those about standalone Bridge.
 >
 > Read the [Unified Megatron-LM overview](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html)
-> for the consolidation timeline and what it means for Bridge users.
+> for the rationale behind the consolidation and what it means for Bridge users.
 
 <div align="center">
 
