@@ -134,18 +134,18 @@ It remains available at that verification revision. Reuse an equivalent prepared
 Energon dataset at `work/data/nemotron-image-v3-ecd`; general Nemotron conversion
 is provided by `tutorials/data/energon/prepare_nemotron_image_v3.py`.
 
-The `work/cache/qwen3.8-flash-next` alias must contain the complete local HF
-checkpoint and processor assets from the public model and immutable revision
-above. The checkpoint warm-start option takes an existing directory; it does
-not resolve a Hub model ID. The historical preparer uses those pinned processor assets and
+The historical preparer uses the pinned model revision's processor assets and
 writes 32 shards plus a selection/asset manifest. It skips overlength
 conversations whole, without truncation. There is no validation split. An
 existing subset with matching preprocessing and manifest can be reused.
 
+SFT warm-starts from `work/checkpoints/qwen3.8-flash-next-vl/iter_0000000`,
+written by the VL import above.
+
 ```bash
 ./scripts/training/train.sh --nodes 16 --gpus-per-node 4 \
   --recipe qwen38_flash_next_sft_64gpu_gb200_bf16_config --mode sft --step-func qwen3_vl_step \
-  --max_steps 100 --pretrained_checkpoint work/cache/qwen3.8-flash-next \
+  --max_steps 100 --pretrained_checkpoint work/checkpoints/qwen3.8-flash-next-vl/iter_0000000 \
   dataset.path=work/data/datacomp-8192 \
   logger.save_config_filepath=work/model-verification/qwen3.8-flash-next/sft/resolved-config.yaml \
   logger.tensorboard_dir=work/model-verification/qwen3.8-flash-next/sft/tensorboard
