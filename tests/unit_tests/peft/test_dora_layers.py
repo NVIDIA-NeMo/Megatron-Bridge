@@ -328,3 +328,49 @@ class TestDoRALinear:
         from megatron.bridge.peft.adapter_wrapper import AdapterWrapper
 
         assert issubclass(DoRALinear, AdapterWrapper)
+
+    @patch("megatron.bridge.peft.utils.gather_from_sequence_parallel_region")
+    @patch("megatron.bridge.peft.utils.ColumnParallelLinear")
+    @patch("megatron.bridge.peft.utils.RowParallelLinear")
+    def test_sequence_parallel_clear_suppresses_dora_adapter_gather(
+        self, mock_row_linear, mock_col_linear, mock_gather
+    ):
+        """Clearing sequence_parallel on DoRALinear suppresses adapter SP gather until restored."""
+        base = MockLinearWithTupleReturn(in_features=8, out_features=6)
+        base.sequence_parallel = True
+
+        mock_linear_in = Mock(side_effect=lambda x: (torch.ones(*x.shape[:-1], 4), None))
+        mock_linear_in.weight = nn.Parameter(torch.ones(4, 8))
+        mock_linear_out = Mock(side_effect=lambda x: (torch.ones(*x.shape[:-1], 6), None))
+        mock_linear_out.weight = nn.Parameter(torch.ones(6, 4))
+        mock_col_linear.side_effect = [mock_linear_in, mock_linear_out]
+        mock_gather.side_effect = lambda x, group=None: x
+
+        adapter = ParallelLinearDoRAAdapter(
+            in_features=8,
+            out_features=6,
+            dim=4,
+            base_linear_name="output_layer",
+            activation="identity",
+            column_init_method="xavier",
+            row_init_method="zero",
+            input_is_parallel=False,
+            dropout=0.0,
+            model_parallel_config=base.config,
+            alpha=4,
+            disable_sequence_parallel_comm=False,
+        )
+        with patch.object(DoRALinear, "_get_weight_norm", return_value=torch.ones(6)):
+            dora = DoRALinear(base, adapter)
+            dora.training = False
+            x = torch.randn(2, 1, 8)
+
+            dora.sequence_parallel = False
+            assert base.sequence_parallel is False
+            dora(x)
+            mock_gather.assert_not_called()
+
+            dora.sequence_parallel = True
+            assert base.sequence_parallel is True
+            dora(x)
+            mock_gather.assert_called_once()

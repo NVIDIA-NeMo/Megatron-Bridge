@@ -130,6 +130,7 @@ class AdapterWrapper(nn.Module):
         self.adapter = adapter
         self._adapter_enabled = True
         self._base_returns_tuple = True
+        self._sequence_parallel_disabled = False
 
     def enable_adapter_layers(self) -> None:
         """Enable the adapter layers, allowing them to contribute to the forward pass output."""
@@ -150,6 +151,23 @@ class AdapterWrapper(nn.Module):
         tensor-parallel, so its output is already replicated.
         """
         return getattr(self.to_wrap, "gather_output", True)
+
+    @property
+    def sequence_parallel(self) -> bool:
+        """Report whether the wrapped layer uses sequence parallelism.
+
+        ``GPTModel._postprocess`` and ``HybridModel`` read and temporarily clear
+        ``output_layer.sequence_parallel`` during dynamic batching with
+        ``materialize_only_last_token_logits=True`` so hidden states can be
+        gathered and sliced before the output projection. A wrapped layer
+        without the attribute is not sequence-parallel, so it reports ``False``.
+        """
+        return getattr(self.to_wrap, "sequence_parallel", False)
+
+    @sequence_parallel.setter
+    def sequence_parallel(self, value: bool) -> None:
+        self.to_wrap.sequence_parallel = value
+        self._sequence_parallel_disabled = not value
 
     def base_linear_forward(
         self, x: torch.Tensor, *args: Any, **kwargs: Any
@@ -210,7 +228,12 @@ class AdapterWrapper(nn.Module):
 
     def adapter_forward(self, adapter: nn.Module, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Run an adapter with the wrapped module's forwarded arguments."""
-
+        if isinstance(adapter, ParallelLinearAdapter) and getattr(self, "_sequence_parallel_disabled", False):
+            # When the caller disables sequence_parallel on the wrapped layer
+            # (e.g. after gathering hidden states for dynamic last-token logits),
+            # suppress the adapter's own SP collectives without mutating its
+            # configured disable_sequence_parallel_comm flag.
+            kwargs = {**kwargs, "disable_sequence_parallel_comm": True}
         return adapter(x, *args, **kwargs)
 
     def state_dict(

@@ -245,8 +245,10 @@ class MultiLoRALinear(AdapterWrapper):
 
         # SP gather (once) — for column-parallel base layers without an LN-fused
         # gather, the layernorm output is still SP-sharded and must be gathered
-        # to full sequence before the adapter matmul.
-        if not self.disable_sequence_parallel_comm and not self.input_is_parallel:
+        # to full sequence before the adapter matmul. Skip if sequence_parallel
+        # was temporarily cleared on the wrapped layer (e.g. dynamic last-token logits).
+        disable_sp_comm = self.disable_sequence_parallel_comm or getattr(self, "_sequence_parallel_disabled", False)
+        if not disable_sp_comm and not self.input_is_parallel:
             x = gather_from_sequence_parallel_region(x)
 
         x_flat = x.reshape(-1, x.shape[-1])
@@ -307,7 +309,7 @@ class MultiLoRALinear(AdapterWrapper):
         if self._gather_output:
             out = gather_from_tensor_model_parallel_region(out)
 
-        if not self.disable_sequence_parallel_comm and self.input_is_parallel:
+        if not disable_sp_comm and self.input_is_parallel:
             if self.use_a2a:
                 out = all2all_hp2sp(out)
             else:
