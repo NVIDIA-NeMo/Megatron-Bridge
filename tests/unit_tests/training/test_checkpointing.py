@@ -113,6 +113,26 @@ class _DummyClass:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("load_name", ["load_checkpoint", "_load_model_weights_from_checkpoint"])
+@pytest.mark.parametrize("model_as_kwarg", [False, True])
+def test_load_forgets_modelopt_checkpoint_layout_even_on_failure(load_name, model_as_kwarg):
+    """Weight loads drop the checkpoint layout ModelOpt's restore read, also when they raise."""
+    from megatron.bridge.training import checkpointing
+
+    model = [Mock()]
+
+    @checkpointing._forget_modelopt_checkpoint_layout_after
+    def load(first, model):
+        raise RuntimeError("load failed")
+
+    with patch.object(checkpointing, "forget_modelopt_checkpoint_layout") as forget:
+        with pytest.raises(RuntimeError, match="load failed"):
+            load("first", model=model) if model_as_kwarg else load("first", model)
+    forget.assert_called_once_with(model)
+    assert getattr(checkpointing, load_name).__wrapped__.__name__ == load_name
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("per_rank_objects", [False, True])
 def test_global_checkpoint_load_forwards_per_rank_objects(per_rank_objects):
     """The configured object-loading policy must reach the real Core strategy."""
