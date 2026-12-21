@@ -57,7 +57,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          release_branch='^[rv][0-9]\.[0-9]\.[0-9]$'
+          release_branch='^[rv][0-9]+\.[0-9]+\.[0-9]+$'
           if [[ ! "$TAG" =~ ^refs/tags/docs/v ]]; then
             echo "::error::Input tag must be a docs tag ref (refs/tags/docs/v...)."
             exit 1
