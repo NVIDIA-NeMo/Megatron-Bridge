@@ -165,14 +165,23 @@ class WanModel(VisionModule):
         if self.post_process:
             self.head = Head(self.config.hidden_size, self.out_channels, self.patch_size, eps=1e-6)
 
-        # set attributes "average_gradients_across_tp_domain" for nn.Parameter objects
-        # this is used for gradient averaging across TP domain with sequence parallelism
-        tp_grad_avg_modules = [self.text_embedding, self.time_embedder, self.time_proj]
+        # Replicated parameters that consume the full sequence on every TP rank
+        # keep averaged gradients across the TP domain.
+        tp_grad_avg_modules = [self.text_embedding]
         if self.pre_process:
             tp_grad_avg_modules.append(self.patch_embedding)
+        self._mark_trainable_params_for_tp_grad_sync(tp_grad_avg_modules, sum_gradients=False)
+
+        # Replicated parameters that consume only a local sequence shard under
+        # sequence parallelism produce partial gradients that must be summed
+        # across TP ranks. Without sequence parallelism every rank sees the full
+        # sequence and the replicated gradients are averaged instead.
+        tp_grad_shared_modules = [self.time_embedder, self.time_proj]
         if self.post_process:
-            tp_grad_avg_modules.append(self.head)
-        self._mark_trainable_params_for_tp_grad_avg(tp_grad_avg_modules)
+            tp_grad_shared_modules.append(self.head)
+        self._mark_trainable_params_for_tp_grad_sync(
+            tp_grad_shared_modules, sum_gradients=self.config.sequence_parallel
+        )
 
     def forward(
         self,
@@ -273,7 +282,11 @@ class WanModel(VisionModule):
         #   automatically gathered in ColumnParallelLinear forward pass.
         #   However, in Wan models, we need to gather the outputs manually.
         if self.config.sequence_parallel:
-            x = tensor_parallel.gather_from_sequence_parallel_region(x)
+            # Every TP rank computes the loss on the same gathered full sequence, so the
+            # gradient w.r.t. the gathered output is replicated. The default
+            # tensor_parallel_output_grad=True would reduce-scatter it, summing TP-many
+            # identical copies and scaling decoder gradients by the TP size.
+            x = tensor_parallel.gather_from_sequence_parallel_region(x, tensor_parallel_output_grad=False)
         return x  # output: x.shape [s, b, c * pF * pH * pW]
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:
@@ -317,13 +330,14 @@ class WanModel(VisionModule):
 
         return sharded_state_dict
 
-    def _mark_trainable_params_for_tp_grad_avg(self, modules: Optional[list] = None) -> None:
-        """Mark selected modules' trainable parameters to average gradients across TP domain."""
+    def _mark_trainable_params_for_tp_grad_sync(self, modules: Optional[list] = None, *, sum_gradients: bool) -> None:
+        """Mark selected modules' trainable parameters to sum or average gradients across TP domain."""
+        attr = "sum_gradients_across_tp_domain" if sum_gradients else "average_gradients_across_tp_domain"
         target_modules = modules if modules is not None else [self]
         for module in target_modules:
             for _name, param in module.named_parameters(recurse=True):
                 if isinstance(param, nn.Parameter) and param.requires_grad:
-                    setattr(param, "average_gradients_across_tp_domain", True)
+                    setattr(param, attr, True)
 
     def _set_embedder_weights_replica_id(
         self, tensor: Tensor, sharded_state_dict: ShardedStateDict, embedder_weight_key: str
