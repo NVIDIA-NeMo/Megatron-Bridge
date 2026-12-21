@@ -559,38 +559,26 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>GB200</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>2026-11-21</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-03</dd></div>
       </dl>
       <section class="verification-recorded-metrics">
         <h5>Recorded metrics</h5>
         <dl class="verification-metric-list">
           <div>
             <dt>Initial loss</dt>
-            <dd>0.4408245</dd>
+            <dd>0.4408119</dd>
           </div>
           <div>
             <dt>Final loss</dt>
-            <dd>0.2758881</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>7,855.790 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>222.340 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>8,342.382 tokens/s/GPU</dd>
+            <dd>0.2759641</dd>
           </div>
           <div>
             <dt>Peak allocated memory</dt>
-            <dd>101.420 GiB</dd>
+            <dd>99.782 GiB</dd>
           </div>
           <div>
             <dt>Peak reserved memory</dt>
-            <dd>105.010 GiB</dd>
+            <dd>100.360 GiB</dd>
           </div>
         </dl>
       </section>
@@ -606,7 +594,7 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>On two complete four-GPU GB200 nodes in one segment-2 NVLink domain, packed OpenMathInstruct-2 full SFT completes exactly 100 finite-loss optimizer steps with active MTP gradients. LM loss is 0.4408245 -&gt; 0.2758881, MTP-1 loss is 0.5187955 -&gt; 0.3258408, and MTP-2 loss is 0.6007083 -&gt; 0.3771348. Steps 91-100 average 7,855.790 ms / 222.340 TFLOP/s/GPU with 101.420 GiB peak allocated and 105.010 GiB peak reserved memory. No iteration is skipped or NaN, and the complete 12-file reloadable full-model checkpoint is written at step 100. Measured in the public NeMo 26.10.01 release container at this item&#x27;s Bridge commit; MTP losses cover completion tokens only (SFT loss mask), as in the GB200 long-context SFT leaf.
+        <p>On two complete four-GPU GB200 nodes in one segment-2 NVLink domain, packed OpenMathInstruct-2 full SFT completes exactly 100 finite-loss optimizer steps with active MTP gradients and NCCL EP dispatch. LM loss is 0.4408119 -&gt; 0.2759641, MTP-1 loss is 0.5188276 -&gt; 0.3257883, and MTP-2 loss is 0.6006900 -&gt; 0.3771277. Steps 91-100 were measured with 99.782 GiB peak allocated and 100.360 GiB peak reserved memory. No iteration is skipped or NaN, and the complete 12-file reloadable full-model checkpoint is written at step 100. Measured in a NeMo nightly base container (2026-12-03) at this item&#x27;s Bridge commit; MTP losses cover completion tokens only (SFT loss mask), as in the GB200 long-context SFT leaf.
 </p>
       </section>
     </article>
@@ -784,18 +772,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>0.2893645</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>21,336.240 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>82.010 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>3,071.581 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -810,7 +786,7 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>Packed rank-32, alpha-32, zero-dropout LoRA completes 100 finite-loss steps with adapters attached to MTP attention, expert, and shared-expert layers, LM loss 0.440778 -&gt; 0.2893645, finite MTP-1 loss 0.5188039 -&gt; 0.3485382, and no skipped or NaN iterations. Steps 91-100 average 21,336.240 ms / 82.010 TFLOP/s/GPU, and the complete 12-file adapter checkpoint is written at step 100 with a latest marker of 100. Measured in the public NeMo 26.10.01 release container at this item&#x27;s Bridge commit; MTP losses cover completion tokens only (SFT loss mask), as in the GB200 long-context SFT leaf.
+        <p>Packed rank-32, alpha-32, zero-dropout LoRA completes 100 finite-loss steps with adapters attached to MTP attention, expert, and shared-expert layers, LM loss 0.440778 -&gt; 0.2893645, finite MTP-1 loss 0.5188039 -&gt; 0.3485382, and no skipped or NaN iterations. Steps 91-100 were measured, and the complete 12-file adapter checkpoint is written at step 100 with a latest marker of 100. Measured in the public NeMo 26.10.01 release container at this item&#x27;s Bridge commit; MTP losses cover completion tokens only (SFT loss mask), as in the GB200 long-context SFT leaf.
 </p>
       </section>
     </article>

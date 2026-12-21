@@ -279,18 +279,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>0.8746876</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>32,331.530 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>219.080 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>675.667 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -328,18 +316,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>1.063773</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>7,959.680 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>17.890 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>42.883 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -379,18 +355,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
             <dt>Final loss</dt>
             <dd>3.345199</dd>
           </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>115,202.340 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>110.510 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>331.845 tokens/s/GPU</dd>
-          </div>
         </dl>
       </section>
       <section class="verification-command-section">
@@ -428,18 +392,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>0.8795374</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>5,695.940 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>21.570 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>59.926 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>

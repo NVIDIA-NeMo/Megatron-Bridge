@@ -9,9 +9,7 @@ all rank artifacts without initializing distributed training.
 import argparse
 import json
 import logging
-from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
 
 import torch
 
@@ -55,7 +53,9 @@ class RecordTraining(Callback):
     def on_train_end(self, context: CallbackContext) -> None:
         # Non-overlapped compact LayerWise synchronizes in optimizer.step(); its
         # DDP buckets do not implement parameter synchronization.
-        sync_chunks = [chunk for chunk in context.model if chunk.ddp_config.param_sync_via_bucket_group]
+        sync_chunks = [
+            chunk for chunk in context.model if getattr(chunk.ddp_config, "param_sync_via_bucket_group", True)
+        ]
         if sync_chunks:
             force_param_sync(sync_chunks, context.optimizer)
         rank = torch.distributed.get_rank()
@@ -142,7 +142,7 @@ def run_case(root: Path, case: str) -> None:
     cfg.checkpoint.save_interval = 2
     cfg.checkpoint.async_save = False
     cfg.checkpoint.fully_parallel_save = True
-    cfg.checkpoint.dist_ckpt_optim_fully_reshardable = "reshard" in case
+    cfg.checkpoint.dist_ckpt_optim_fully_reshardable = "reshard" in case or "compact" in case or topology_resume
     cfg.checkpoint.load_optim = True
     cfg.checkpoint.save_optim = True
     cfg.checkpoint.load_rng = True
@@ -161,10 +161,10 @@ def run_case(root: Path, case: str) -> None:
         use_distributed_optimizer=cfg.ddp.use_distributed_optimizer,
         use_layer_wise_distributed_optimizer=case not in ("muon_alias", "muon_inherited") and name == "muon",
     )
-    if case == "muon_legacy_on":
-        # Recreate the compact optimizer representation used before the layout option.
+    if case == "muon_compact_on":
+        # Exercise the current compact layout without shard padding.
         cfg.optimizer.use_layer_wise_param_layout = False
-    elif case != "muon_legacy_resume" and not topology_resume:
+    elif case != "muon_compact_resume" and not topology_resume:
         # Keep the existing full-layout matrix as explicit opt-in coverage.
         cfg.optimizer.use_layer_wise_param_layout = True
     cfg.comm_overlap = CommOverlapConfig(
@@ -178,9 +178,9 @@ def run_case(root: Path, case: str) -> None:
         cfg.ddp.overlap_param_gather = True
         cfg.optimizer.overlap_param_gather = True
     if topology_resume:
-        # This source was written by the current compact path with dp_reshardable
-        # metadata, not the emulated historical save path. Its state is model-space.
-        cfg.checkpoint.load = str(root / "muon_legacy_resume" / "checkpoints" / "iter_0000004")
+        # Compact Muon now has a sibling DistributedOptimizer for Adam parameters,
+        # so topology changes require a fully reshardable source checkpoint.
+        cfg.checkpoint.load = str(root / "muon_compact_resume" / "checkpoints" / "iter_0000004")
         cfg.checkpoint.save = None
         cfg.checkpoint.load_rng = False
         cfg.validation.eval_iters = 0
@@ -192,18 +192,7 @@ def run_case(root: Path, case: str) -> None:
     elif case.endswith("_resume"):
         source = case.removesuffix("_resume") + "_on"
         cfg.checkpoint.load = str(root / source / "checkpoints" / "iter_0000002")
-    # Older compact checkpoints omitted distributed-optimizer sharding metadata.
-    # Save that exact representation, then resume using today's untouched default.
-    legacy_metadata = (
-        patch(
-            "megatron.bridge.training.checkpointing._uses_distributed_optimizer",
-            return_value=False,
-        )
-        if case == "muon_legacy_on"
-        else nullcontext()
-    )
-    with legacy_metadata:
-        pretrain(cfg, forward_step, callbacks=[RecordTraining(root / case)])
+    pretrain(cfg, forward_step, callbacks=[RecordTraining(root / case)])
 
 
 def compare(root: Path) -> None:
@@ -218,7 +207,7 @@ def compare(root: Path) -> None:
         ("muon_builder_on", "muon_builder_off"),
         ("muon_builder_on", "muon_builder_resume"),
         ("muon_reshard_on", "muon_reshard_resume"),
-        ("muon_legacy_on", "muon_legacy_resume"),
+        ("muon_compact_on", "muon_compact_resume"),
     ]
     for reference, candidate in pairs:
         for rank in range(2):
@@ -302,8 +291,8 @@ if __name__ == "__main__":
             "muon_reshard_resume",
             "muon_dp2_save",
             "muon_dp1_resume",
-            "muon_legacy_on",
-            "muon_legacy_resume",
+            "muon_compact_on",
+            "muon_compact_resume",
             "muon_tp2_resume",
             "muon_pp2_resume",
         ],

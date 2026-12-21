@@ -182,6 +182,13 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
     cfg.model.moe_use_grouped_tensor = True
     cfg.mixed_precision.fp8_dot_product_attention = True
     cfg.model.expert_model_parallel_size = 8
+    # Fused top-k/score routing shortens the VRNVL72 step.
+    cfg.model.moe_router_fusion = True
+    # Static expert buffers (capacity factor 1.5) without the paged stash: the stash's copies cost step
+    # time, and the extra activation memory fits on VRNVL72.
+    cfg.model.moe_paged_stash = False
+    # Expert dispatch/combine is exposed at 32 SMs on VRNVL72; 64 SMs shortens the step.
+    cfg.model.moe_flex_dispatcher_num_sms = 64
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -196,6 +203,8 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
         "NCCL_NVLS_ENABLE": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        # Combine pushes with twice the dispatch SM budget.
+        "NCCL_EP_COMBINE_SMS": 128,
         # Transformer Engine overlap settings for this model.
         "CUDNNFE_CLUSTER_OVERLAP_MARGIN": 8,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
@@ -213,6 +222,16 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
     # host every layer, which serializes the CPU behind the GPU when dispatch is fast.
     cfg.model.moe_use_grouped_tensor = True
     cfg.model.expert_model_parallel_size = 16
+    # Fused top-k/score routing shortens the VRNVL72 step.
+    cfg.model.moe_router_fusion = True
+    # Static expert buffers (capacity factor 1.5) without the paged stash: the stash's copies cost step
+    # time, and the extra activation memory fits on VRNVL72.
+    cfg.model.moe_paged_stash = False
+    # Expert dispatch/combine is exposed at 32 SMs on VRNVL72; 64 SMs shortens the step.
+    cfg.model.moe_flex_dispatcher_num_sms = 64
+    # FP4 primary weights, so the experts stop re-quantizing their weights every microbatch. The shared Super
+    # helper turns them off for Megatron-FSDP, which this recipe doesn't use.
+    cfg.mixed_precision.fp4_param_gather = True
 
     # Keep process settings next to the recipe so users can see the exact benchmark environment.
     cfg.env_vars = {
@@ -227,6 +246,8 @@ def nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config() -> ConfigContainer:
         "NCCL_NVLS_ENABLE": 0,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        # Combine pushes with twice the dispatch SM budget.
+        "NCCL_EP_COMBINE_SMS": 128,
         # Transformer Engine overlap settings for this model.
         "CUDNNFE_CLUSTER_OVERLAP_MARGIN": 8,
         "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
@@ -261,8 +282,17 @@ def nemotron_3_ultra_pretrain_256gpu_vrnvl72_fp8mx_config(*, num_gpus: int = 256
         "NCCL_GRAPH_REGISTER": 0,
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
-        # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        # NCCL user-buffer and launch settings. NVLS backs the symmetric-memory GTP collectives.
+        # Rubin doubles NCCL's default NVLS channels (48 vs 24 per NVLink domain), and NVLS buffer
+        # memory scales with them, so keep the Blackwell channel count and chunk size.
+        "NCCL_NVLS_ENABLE": 1,
+        "NCCL_NVLS_CHUNKSIZE": 131072,
+        "NCCL_NVLS_NCHANNELS": 24,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
+        # NCCL 2.31 moves registered all-gathers above 8M elements to the copy engines, which are
+        # slower than the symmetric kernels on Rubin; keep every GTP all-gather on the symmetric kernels.
+        "NCCL_SYM_CE_THRESHOLD": 1099511627776,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
         # Transformer Engine overlap settings for this model.
@@ -296,8 +326,17 @@ def nemotron_3_ultra_pretrain_256gpu_vrnvl72_nvfp4_config(*, num_gpus: int = 256
         "NCCL_GRAPH_REGISTER": 0,
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCH_NCCL_AVOID_RECORD_STREAMS": 1,
-        # NCCL user-buffer and launch settings.
-        "NCCL_NVLS_ENABLE": 0,
+        # NCCL user-buffer and launch settings. NVLS backs the symmetric-memory GTP collectives.
+        # Rubin doubles NCCL's default NVLS channels (48 vs 24 per NVLink domain), and NVLS buffer
+        # memory scales with them, so keep the Blackwell channel count and chunk size.
+        "NCCL_NVLS_ENABLE": 1,
+        "NCCL_NVLS_CHUNKSIZE": 131072,
+        "NCCL_NVLS_NCHANNELS": 24,
+        # Current implementation of symm-mem registration of GTP AG/RS buffers is not compatible with NCCL2, leading to silent fallback to RING collectives.
+        "TORCH_DIST_USE_NCCL2": 0,
+        # NCCL 2.31 moves registered all-gathers above 8M elements to the copy engines, which are
+        # slower than the symmetric kernels on Rubin; keep every GTP all-gather on the symmetric kernels.
+        "NCCL_SYM_CE_THRESHOLD": 1099511627776,
         # NCCL EP dispatcher mode and one GPU per rank.
         "NCCL_EP_HT_EM_PULL_PUSH": 1,
         # Transformer Engine overlap settings for this model.

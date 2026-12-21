@@ -25,7 +25,7 @@ from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.tensor_parallel import checkpoint
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.utils import make_viewless_tensor
+from megatron.core.utils import WrappedTensor, make_viewless_tensor
 from torch import nn
 
 from megatron.bridge.models.kimi.kimi_k3_layers import KimiK3Attention, _mark_tp_replicated
@@ -184,7 +184,7 @@ class KimiK3Stack(HybridStack):
             _residual_parameters(self, source, "output_attn")
             self.final_norm = TENorm(config=config, hidden_size=config.hidden_size, eps=config.layernorm_epsilon)
 
-    def set_input_tensor(self, input_tensor: torch.Tensor) -> None:
+    def set_input_tensor(self, input_tensor: torch.Tensor | WrappedTensor) -> None:
         """Receive the packed partial/snapshot payload from the preceding stage."""
         self.input_tensor = input_tensor
 
@@ -197,7 +197,7 @@ class KimiK3Stack(HybridStack):
 
     def forward(
         self,
-        hidden_states: torch.Tensor | None,
+        hidden_states: torch.Tensor | WrappedTensor | None,
         attention_mask: Any = None,
         inference_context: Any = None,
         rotary_pos_emb: Any = None,
@@ -213,6 +213,8 @@ class KimiK3Stack(HybridStack):
             )
         if not self.pre_process:
             hidden_states = self.input_tensor
+        if isinstance(hidden_states, WrappedTensor):
+            hidden_states = hidden_states.unwrap()
         if hidden_states is None:
             raise ValueError("Kimi K3 Hybrid stack requires an input activation.")
         if self.pp_layer_offset:

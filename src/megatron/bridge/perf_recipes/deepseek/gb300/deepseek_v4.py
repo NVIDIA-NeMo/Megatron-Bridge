@@ -22,9 +22,10 @@ from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
 from megatron.bridge.models.deepseek.deepseek_v4_data import FixedTHDMockDatasetConfig
 from megatron.bridge.models.deepseek.deepseek_v4_hybrid_provider import DeepSeekV4HybridModelProvider
 from megatron.bridge.models.hybrid.hybrid_provider import transformer_engine_hybrid_stack_spec
-from megatron.bridge.perf_recipes._common import _benchmark_common, _perf_precision
+from megatron.bridge.perf_recipes._common import _benchmark_common, _enable_ncclep, _perf_precision
 from megatron.bridge.perf_recipes.deepseek.gb200.deepseek_v4 import (
     _build_deepseek_v4_flash_gb200_fp8mx,
+    _enable_deepseek_v4_flash_mok,
 )
 from megatron.bridge.perf_recipes.environment import COMMON_PERF_ENV_VARS
 from megatron.bridge.recipes.common import _pretrain_common
@@ -35,7 +36,7 @@ from megatron.bridge.recipes.utils.optimizer_utils import distributed_muon_with_
 from megatron.bridge.training.comm_overlap import CommOverlapConfig
 from megatron.bridge.training.config import ConfigContainer
 from megatron.bridge.training.mixed_precision import bf16_with_mxfp8_mixed
-from megatron.bridge.utils.cuda_graph import clear_cuda_graph_modules
+from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
 
 
 # 61 logical blocks: one attention layer (H: HCA, C: CSA) followed by one MoE layer (E).
@@ -43,8 +44,8 @@ _DSV4_PRO_MAIN_PATTERN = "HEHECE" + "HECE" * 29
 _DSV4_PRO_MTP_PATTERN = "WE"
 
 
-def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
-    """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8."""
+def _build_deepseek_v4_flash_gb300_fp8mx() -> ConfigContainer:
+    """Native-expert GB300 Flash base, shared with the B300 recipe, which does not use MoK."""
     cfg = _build_deepseek_v4_flash_gb200_fp8mx()
 
     cfg.model.expert_model_parallel_size = 32
@@ -71,6 +72,48 @@ def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
     return cfg
 
 
+def deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config() -> ConfigContainer:
+    """DeepSeek V4 Flash pretrain: 128× GB300, MXFP8, NCCL EP, EP64."""
+    cfg = _build_deepseek_v4_flash_gb300_fp8mx()
+    _enable_ncclep(cfg)
+    _enable_deepseek_v4_flash_mok(cfg)
+    cfg.model.moe_use_grouped_tensor = True
+
+    # Four experts per rank instead of EP32's eight halve MoK's per-expert weight-gradient tasks and
+    # the expert state each rank holds, which lowers peak memory at the same step time as EP32.
+    cfg.model.expert_model_parallel_size = 64
+    # A rank receives 2 x 4096 tokens x top-6 = 49152 routed rows per microbatch under balanced
+    # routing. One macrobatch of that size keeps every forward intermediate for backward; a
+    # smaller one makes the backward megakernel recompute the rows beyond the first macrobatch.
+    cfg.model.moe_megakernel_backend_config = {
+        **cfg.model.moe_megakernel_backend_config,
+        "macrobatch_size": 49152,
+    }
+    # MoK leaves enough memory headroom to keep the MLA up-projection activations for backward
+    # instead of recomputing them.
+    cfg.model.recompute_modules = []
+    # Each manual collection walks every tracked Python object; use the GB200 recipe's interval.
+    cfg.train.manual_gc_interval = 500
+
+    # The shared base declares the HybridEP launch environment; this recipe uses NCCL EP.
+    cfg.env_vars = {
+        **COMMON_PERF_ENV_VARS,
+        "CUDA_DEVICE_MAX_CONNECTIONS": 32,
+        "NCCL_GRAPH_REGISTER": 0,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,graph_capture_record_stream_reuse:True",
+        "TORCH_NCCL_AVOID_RECORD_STREAMS": 0,
+        "NCCL_NVLS_ENABLE": 0,
+        "NCCL_EP_HT_EM_PULL_PUSH": 1,
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_CUTEDSL_FUSED_GROUPED_MLP": 1,
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": 20,
+        "NVTE_NORM_BWD_USE_CUDNN": 1,
+        "NVTE_NORM_FWD_USE_CUDNN": 1,
+        "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 0,
+    }
+    return cfg
+
+
 def deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config() -> ConfigContainer:
     """DeepSeek V4 Pro pretrain: 256× GB300, MXFP8, 61 blocks + MTP, 65K sequence.
 
@@ -79,9 +122,9 @@ def deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config() -> ConfigContainer:
     make it a performance benchmark, not a convergence recipe. No Hugging Face download
     is needed.
 
-    Runs eagerly on MCore main. The reference run also uses attention CUDA graphs and
-    overlaps the parameter gather; both need MCore #7337, so step time is not comparable
-    with it until this recipe adopts them.
+    Captures attention in Transformer Engine CUDA graphs, as the reference run does. The
+    reference run also overlaps the parameter gather, which needs MCore #7337, so step time
+    is not comparable with it until this recipe adopts that too.
     """
     cfg = _pretrain_common()
     cfg.model = DeepSeekV4HybridModelProvider(
@@ -192,13 +235,19 @@ def deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config() -> ConfigContainer:
     cfg.model.mhc_recompute_layer_num = 2
     cfg.model.fine_grained_activation_offloading = False
     cfg.model.offload_modules = None
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 0
+    # Attention-only Transformer Engine graphs. Each mHC attention sublayer captures its input
+    # layernorm and self-attention; the mHC aggregate, the mHC bias-dropout-add and the MoE
+    # sublayer stay eager, which selective mHC recompute requires.
+    cfg.model.cuda_graph_impl = "transformer_engine"
+    cfg.model.cuda_graph_warmup_steps = 1
+    cfg.model.mhc_recompute_attn_cuda_graph_split = True
+    cfg.model.use_te_rng_tracker = True
+    cfg.rng.te_rng_tracker = True
     cfg.model.use_transformer_engine_op_fuser = False
 
     cfg.mixed_precision = bf16_with_mxfp8_mixed()
     _benchmark_common(cfg, cross_entropy_impl="native")
-    clear_cuda_graph_modules(cfg.model)
+    set_cuda_graph_modules(cfg.model, ["attn"])
     cfg.mixed_precision.fp8_param_gather = True
     cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = True
     cfg.mixed_precision.grad_reduce_in_fp32 = True
@@ -291,6 +340,10 @@ def deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config() -> ConfigContainer:
         # parameter gather when a bucket's first two ranks own nothing (pytorch#200585). Select
         # the legacy backend until the image carries both upstream fixes.
         "TORCH_DIST_USE_NCCL2": 0,
+        # Not from the reference scripts. PyTorch 2.14 prints a C++ warning on every deprecated
+        # CUDAGraph.register_generator_state() call. TE layer-graph capture with PP>1 makes thousands
+        # per rank, and the stderr flood can stall ranks past the NCCL timeout, so keep only C++ errors.
+        "TORCH_CPP_LOG_LEVEL": "ERROR",
     }
     return cfg
 
@@ -337,6 +390,8 @@ def deepseek_v4_pro_pretrain_64gpu_gb300_fp8mx_proxy_config() -> ConfigContainer
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
         # Legacy NCCL backend; see the full recipe.
         "TORCH_DIST_USE_NCCL2": 0,
+        # Keep only C++ errors; see the full recipe.
+        "TORCH_CPP_LOG_LEVEL": "ERROR",
     }
     return cfg
 

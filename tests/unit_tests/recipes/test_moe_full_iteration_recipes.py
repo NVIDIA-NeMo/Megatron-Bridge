@@ -27,6 +27,10 @@ from megatron.bridge.perf_recipes.deepseek import (
 from megatron.bridge.perf_recipes.nemotronh import (
     nemotron_3_nano_pretrain_8gpu_vrnvl72_bf16_config,
     nemotron_3_nano_pretrain_8gpu_vrnvl72_fp8mx_config,
+    nemotron_3_super_pretrain_64gpu_b200_fp8mx_config,
+    nemotron_3_super_pretrain_64gpu_b200_nvfp4_config,
+    nemotron_3_super_pretrain_64gpu_b300_fp8mx_config,
+    nemotron_3_super_pretrain_64gpu_b300_nvfp4_config,
     nemotron_3_super_pretrain_64gpu_gb200_fp8mx_config,
     nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config,
     nemotron_3_super_pretrain_64gpu_gb300_fp8mx_config,
@@ -36,6 +40,7 @@ from megatron.bridge.perf_recipes.nemotronh import (
 )
 from megatron.bridge.perf_recipes.qwen import qwen3_235b_a22b_pretrain_256gpu_vrnvl72_nvfp4_config
 from megatron.bridge.training.config import ConfigContainer
+from megatron.bridge.utils.cuda_graph import cuda_graph_module_names
 from tests.unit_tests.recipes.recipe_test_utils import patch_recipe_construction_dependencies
 
 
@@ -47,7 +52,12 @@ def _keep_recipe_construction_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_recipe_construction_dependencies(monkeypatch)
 
 
-def _assert_full_iteration_hybridep(cfg: ConfigContainer) -> None:
+def _assert_full_iteration_hybridep(
+    cfg: ConfigContainer,
+    *,
+    paged_stash: bool = True,
+    expected_capacity_factor: float = 1.5,
+) -> None:
     assert cfg.model.cuda_graph_impl == "full_iteration"
     assert cfg.model.cuda_graph_scope == []
     assert cfg.model.use_te_rng_tracker is True
@@ -65,8 +75,8 @@ def _assert_full_iteration_hybridep(cfg: ConfigContainer) -> None:
     assert cfg.model.moe_token_dispatcher_type == "flex"
     assert cfg.model.moe_shared_expert_overlap is False
     assert cfg.model.moe_pad_experts_for_cuda_graph_inference is True
-    assert cfg.model.moe_paged_stash is True
-    assert cfg.model.moe_expert_rank_capacity_factor == 1.5
+    assert cfg.model.moe_paged_stash is paged_stash
+    assert cfg.model.moe_expert_rank_capacity_factor == expected_capacity_factor
     assert cfg.model.moe_paged_stash_buffer_size_factor_cuda == 1.2
     assert cfg.model.moe_paged_stash_buffer_size_factor_cpu == 1.0
     assert cfg.model.use_transformer_engine_op_fuser is True
@@ -154,19 +164,21 @@ def test_deepseek_v3_64gpu_gb300_fp8mx_mfsdpv2_uses_full_iteration_stack() -> No
 
 
 @pytest.mark.parametrize(
-    ("recipe", "expected_tp", "expected_ep"),
+    ("recipe", "expected_tp", "expected_ep", "paged_stash"),
     [
-        (nemotron_3_super_pretrain_64gpu_gb200_fp8mx_config, 2, 16),
-        (nemotron_3_super_pretrain_64gpu_gb300_fp8mx_config, 1, 8),
-        (nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config, 1, 8),
+        (nemotron_3_super_pretrain_64gpu_b200_fp8mx_config, 2, 8, True),
+        (nemotron_3_super_pretrain_64gpu_b300_fp8mx_config, 1, 8, True),
+        (nemotron_3_super_pretrain_64gpu_gb200_fp8mx_config, 2, 16, True),
+        (nemotron_3_super_pretrain_64gpu_gb300_fp8mx_config, 1, 8, True),
+        (nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config, 1, 8, False),
     ],
 )
 def test_nemotron_3_super_mxfp8_uses_full_iteration_stack(
-    recipe: Callable[[], ConfigContainer], expected_tp: int, expected_ep: int
+    recipe: Callable[[], ConfigContainer], expected_tp: int, expected_ep: int, paged_stash: bool
 ) -> None:
     cfg = recipe()
 
-    _assert_full_iteration_hybridep(cfg)
+    _assert_full_iteration_hybridep(cfg, paged_stash=paged_stash)
     assert cfg.mixed_precision.fp8 == "e4m3"
     assert cfg.mixed_precision.fp8_recipe == "mxfp8"
     assert cfg.mixed_precision.fp8_param_gather is True
@@ -192,27 +204,72 @@ def test_nemotron_3_super_mxfp8_uses_full_iteration_stack(
 
 
 @pytest.mark.parametrize(
-    ("recipe", "expected_tp", "expected_ep"),
+    "recipe",
+    [nemotron_3_super_pretrain_64gpu_vrnvl72_fp8mx_config, nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config],
+)
+def test_nemotron_3_super_vrnvl72_tunes_the_nccl_ep_stack(recipe: Callable[[], ConfigContainer]) -> None:
+    cfg = recipe()
+
+    assert cfg.model.moe_router_fusion is True
+    assert cfg.model.moe_paged_stash is False
+    assert cfg.model.moe_expert_rank_capacity_factor == 1.5
+    assert cfg.model.moe_flex_dispatcher_num_sms == 64
+    assert cfg.env_vars["NCCL_EP_COMBINE_SMS"] == 128
+
+
+@pytest.mark.parametrize(
+    (
+        "recipe",
+        "expected_tp",
+        "expected_ep",
+        "paged_stash",
+        "fp4_params",
+        "expected_recompute_granularity",
+        "expected_recompute_modules",
+        "expected_capacity_factor",
+    ),
     [
-        (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16),
-        (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16),
-        (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16),
+        (
+            nemotron_3_super_pretrain_64gpu_b200_nvfp4_config,
+            2,
+            8,
+            True,
+            True,
+            "selective",
+            ["moe_act", "layernorm"],
+            1.2,
+        ),
+        (nemotron_3_super_pretrain_64gpu_gb200_nvfp4_config, 2, 16, True, False, None, None, 1.5),
+        (nemotron_3_super_pretrain_64gpu_gb300_nvfp4_config, 1, 16, True, False, None, None, 1.5),
+        (nemotron_3_super_pretrain_64gpu_vrnvl72_nvfp4_config, 1, 16, False, True, None, None, 1.5),
     ],
 )
 def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
-    recipe: Callable[[], ConfigContainer], expected_tp: int, expected_ep: int
+    recipe: Callable[[], ConfigContainer],
+    expected_tp: int,
+    expected_ep: int,
+    paged_stash: bool,
+    fp4_params: bool,
+    expected_recompute_granularity: str | None,
+    expected_recompute_modules: list[str] | None,
+    expected_capacity_factor: float,
 ) -> None:
     cfg = recipe()
 
-    _assert_full_iteration_hybridep(cfg)
+    _assert_full_iteration_hybridep(
+        cfg,
+        paged_stash=paged_stash,
+        expected_capacity_factor=expected_capacity_factor,
+    )
     assert cfg.mixed_precision.fp4 == "e2m1"
-    assert cfg.mixed_precision.fp4_param_gather is False
+    assert cfg.mixed_precision.fp4_param_gather is fp4_params
+    assert cfg.mixed_precision.fp4_param is fp4_params
     assert cfg.mixed_precision.fp8_dot_product_attention is False
     assert cfg.model.quant_recipe is not None
     assert cfg.model.moe_router_padding_for_quantization is True
     assert cfg.model.high_priority_a2a_comm_stream is False
-    assert cfg.model.recompute_granularity is None
-    assert cfg.model.recompute_modules is None
+    assert cfg.model.recompute_granularity == expected_recompute_granularity
+    assert cfg.model.recompute_modules == expected_recompute_modules
     assert cfg.model.offload_modules == []
     assert cfg.model.mtp_num_layers == 2
     assert cfg.model.overlap_moe_expert_parallel_comm is False
@@ -228,6 +285,17 @@ def test_nemotron_3_super_nvfp4_uses_full_iteration_stack(
         cfg.model.virtual_pipeline_model_parallel_size,
         cfg.model.expert_model_parallel_size,
     ) == (expected_tp, 1, None, expected_ep)
+
+
+def test_nemotron_3_super_b300_nvfp4_uses_scoped_graphs_with_selective_recompute() -> None:
+    cfg = nemotron_3_super_pretrain_64gpu_b300_nvfp4_config()
+
+    assert cfg.model.cuda_graph_impl == "transformer_engine"
+    assert cuda_graph_module_names(cfg.model) == ["attn", "mamba", "moe_router", "moe_preprocess"]
+    assert cfg.model.recompute_granularity == "selective"
+    assert cfg.model.recompute_modules == ["moe_act", "layernorm"]
+    assert cfg.env_vars["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert cfg.env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] == 1
 
 
 @pytest.mark.parametrize(

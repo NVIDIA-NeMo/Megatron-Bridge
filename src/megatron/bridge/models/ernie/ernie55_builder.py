@@ -15,6 +15,7 @@
 """Builder for ERNIE 5.5: Megatron-Core's Hybrid builder constructing :class:`Ernie55HybridModel` stages."""
 
 import inspect
+from copy import copy
 from typing import Any
 
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -33,6 +34,7 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
 )
 from megatron.bridge.models.hybrid.hybrid_builder import BridgeHybridModelBuilder
 from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
+from megatron.bridge.models.transformer_config import MLATransformerConfig
 
 
 __all__ = ["Ernie55ModelBuilder"]
@@ -120,8 +122,19 @@ class Ernie55ModelBuilder(BridgeHybridModelBuilder):
                     "vocab_size at least the tokenizer's)."
                 )
         stack_spec = self._resolve_hybrid_stack_spec()
+        transformer = config.transformer
+        if (
+            transformer.moe_token_dispatcher_type == "flex"
+            and transformer.moe_flex_dispatcher_backend == "ncclep"
+            and pg_collection.ep.size() == 1
+            and pg_collection.expt_tp.size() == 1
+        ):
+            # NCCL EP needs multiple ranks. Preserve the requested config for subsequent distributed builds.
+            transformer = copy(transformer)
+            transformer.moe_token_dispatcher_type = "alltoall"
+            transformer.moe_flex_dispatcher_backend = MLATransformerConfig.moe_flex_dispatcher_backend
         kwargs: dict[str, Any] = dict(
-            config=config.transformer,
+            config=transformer,
             hybrid_stack_spec=stack_spec,
             vocab_size=config.vocab_size,
             max_sequence_length=config.seq_length,

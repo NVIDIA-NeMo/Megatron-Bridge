@@ -11,9 +11,9 @@ Only EP-sharded PLE n-gram lookup tables are frozen; projections, normalization
 and convolution remain trainable. Natural routing and HybridEP are enabled.
 The input is a bounded one-million-token WikiText dataset, reused across 30 updates.
 
-| Workload | GPUs / sequence / updates | Initial → final loss | Final-ten mean step | TFLOP/s/GPU | Token slots/s/GPU |
-| --- | --- | --- | --- | --- | --- |
-| Frozen-PLE text / Muon | 32 / 4096 / 30 | 1.927702 → 1.366627 | 3.637 s | 47.46 | 1126.30 |
+| Workload | GPUs / sequence / updates | Initial → final loss |
+| --- | --- | --- |
+| Frozen-PLE text / Muon | 32 / 4096 / 30 | 1.927702 → 1.366627 |
 
 Released NeMo 26.10 verification completed on 2026-11-22. All 32 ranks completed
 finite, unskipped updates and frozen table hashes remained unchanged. Text-only
@@ -78,10 +78,10 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </span>
       <span class="verification-combination-meta">BF16</span>
     </button>
-    <button type="button" class="verification-combination" data-capability="import-export" data-precision="bf16" data-hardware="" data-status="unverified" data-entry="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" aria-controls="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" aria-pressed="false">
+    <button type="button" class="verification-combination" data-capability="import-export" data-precision="bf16" data-hardware="" data-status="verified" data-entry="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" aria-controls="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" aria-pressed="false">
       <span class="verification-combination-heading">
         <strong>Import · GPU</strong>
-        <span class="verification-status verification-status--unverified" title="Unverified">○ Unverified</span>
+        <span class="verification-status verification-status--verified" title="Verified">✓ Verified</span>
       </span>
       <span class="verification-combination-meta">BF16</span>
     </button>
@@ -92,10 +92,10 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </span>
       <span class="verification-combination-meta">BF16</span>
     </button>
-    <button type="button" class="verification-combination" data-capability="import-export" data-precision="bf16" data-hardware="" data-status="unverified" data-entry="qwen3-8-flash-next-text-only-megatron-to-hf-gpu" aria-controls="qwen3-8-flash-next-text-only-megatron-to-hf-gpu" aria-pressed="false">
+    <button type="button" class="verification-combination" data-capability="import-export" data-precision="bf16" data-hardware="" data-status="verified" data-entry="qwen3-8-flash-next-text-only-megatron-to-hf-gpu" aria-controls="qwen3-8-flash-next-text-only-megatron-to-hf-gpu" aria-pressed="false">
       <span class="verification-combination-heading">
         <strong>Export · GPU</strong>
-        <span class="verification-status verification-status--unverified" title="Unverified">○ Unverified</span>
+        <span class="verification-status verification-status--verified" title="Verified">✓ Verified</span>
       </span>
       <span class="verification-combination-meta">BF16</span>
     </button>
@@ -151,12 +151,12 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
     <article id="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" class="verification-model-detail" data-entry-detail="qwen3-8-flash-next-text-only-hf-to-megatron-gpu" tabindex="-1">
       <header class="verification-model-detail-heading">
         <h4>Import · GPU</h4>
-        <span class="verification-status verification-status--unverified" title="Unverified">○ Unverified</span>
+        <span class="verification-status verification-status--verified" title="Verified">✓ Verified</span>
       </header>
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>not specified</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>—</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-01</dd></div>
       </dl>
       <section class="verification-command-section">
         <h5>Exact command</h5>
@@ -170,7 +170,7 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>The text_only=True GPU import completed and its persisted standalone language checkpoint reloaded for the verified pretraining run, including TP-to-EP PLE resharding. Vision encoder and projector weights are excluded. Exact standalone-text keys, shapes, dtypes and values have not been independently checked; the full-VLM roundtrip is not text-only conversion evidence. MTP is unsupported and excluded.</p>
+        <p>On 8 GB200 GPUs at this item&#x27;s Bridge commit, the text_only=True GPU import completed at TP4/PP1/EP8/ETP1 and saved a torch_dist iter_0000000 checkpoint. A fresh export process reloaded it, and all 1,294 supported standalone language tensors matched the pinned checkpoint exactly by key, shape, dtype and bytes (see megatron_to_hf_gpu). A fresh 32-GPU pretrain process also loaded the persisted checkpoint through --pretrained_checkpoint at TP2/EP32 and completed 30 finite updates. Vision encoder and projector weights are excluded. MTP is unsupported and excluded. Run on a NeMo nightly base container (2026-12-01).</p>
       </section>
     </article>
     <article id="qwen3-8-flash-next-text-only-megatron-to-hf-cpu" class="verification-model-detail" data-entry-detail="qwen3-8-flash-next-text-only-megatron-to-hf-cpu" tabindex="-1">
@@ -195,20 +195,26 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
     <article id="qwen3-8-flash-next-text-only-megatron-to-hf-gpu" class="verification-model-detail" data-entry-detail="qwen3-8-flash-next-text-only-megatron-to-hf-gpu" tabindex="-1">
       <header class="verification-model-detail-heading">
         <h4>Export · GPU</h4>
-        <span class="verification-status verification-status--unverified" title="Unverified">○ Unverified</span>
+        <span class="verification-status verification-status--verified" title="Verified">✓ Verified</span>
       </header>
       <dl class="verification-model-detail-meta">
         <div><dt>Hardware</dt><dd>not specified</dd></div>
         <div><dt>Precision</dt><dd>BF16</dd></div>
-        <div><dt>Last verified</dt><dd>—</dd></div>
+        <div><dt>Last verified</dt><dd>2026-12-01</dd></div>
       </dl>
       <section class="verification-command-section">
         <h5>Exact command</h5>
-        <p>No runnable command is recorded for this status.</p>
+        <div class="verification-command">
+          <div class="verification-command-heading">
+            <span>Command</span>
+            <button type="button" class="verification-copy-command">Copy</button>
+          </div>
+          <pre><code class="language-bash">./scripts/conversion/convert.sh export --executor slurm --device gpu --nodes 2 --gpus-per-node 4 --tp 4 --pp 1 --ep 8 --etp 1 --hf-model Qwen/Qwen3.8-Flash-Next --hf-revision de4b8e4d43b917e7706784d8bb445c9af86a3540 --torch-dtype bfloat16 --export-weight-dtype bfloat16 --distributed-save --text-only --megatron-path work/checkpoints/qwen3.8-flash-next-text --hf-path work/exports/exported-hf-text</code></pre>
+        </div>
       </section>
       <section class="verification-expected-result">
         <h5>Expected result</h5>
-        <p>Standalone text-only export, HF reload and exact weight equality have not been verified. The full-VLM roundtrip on the companion card does not qualify this namespace.</p>
+        <p>On 8 GB200 GPUs at this item&#x27;s Bridge commit, a fresh process reloaded the text_only=True native checkpoint and exported a standalone Qwen4ExpForCausalLM checkpoint. All 1,294 supported tensors match the pinned checkpoint exactly by key, shape, dtype and bytes: 1,291 BF16 tensors and three I64 PLE buffers. Export keys use the standalone model. prefix for the source model.language_model. tensors. The 333 vision tensors and 31 unsupported MTP tensors are excluded. Transformers reloads the exported configuration; it matches the source text configuration except the standalone architecture and unsupported MTP configuration. This does not verify inference or training-trajectory equivalence. Run on a NeMo nightly base container (2026-12-01).</p>
       </section>
     </article>
     <article id="qwen3-8-flash-next-text-only-pretrain-gb200" class="verification-model-detail" data-entry-detail="qwen3-8-flash-next-text-only-pretrain-gb200" tabindex="-1">
@@ -231,18 +237,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
           <div>
             <dt>Final loss</dt>
             <dd>1.3666266</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>3,636.693 ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>47.459 TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>1,126.298 tokens/s/GPU</dd>
           </div>
         </dl>
       </section>
@@ -271,31 +265,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
         <div><dt>Precision</dt><dd>BF16</dd></div>
         <div><dt>Last verified</dt><dd>—</dd></div>
       </dl>
-      <section class="verification-recorded-metrics">
-        <h5>Recorded metrics</h5>
-        <dl class="verification-metric-list">
-          <div>
-            <dt>Initial loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Final loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>None ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>None TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>None tokens/s/GPU</dd>
-          </div>
-        </dl>
-      </section>
       <section class="verification-command-section">
         <h5>Exact command</h5>
         <p>No runnable command is recorded for this status.</p>
@@ -315,31 +284,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
         <div><dt>Precision</dt><dd>BF16</dd></div>
         <div><dt>Last verified</dt><dd>—</dd></div>
       </dl>
-      <section class="verification-recorded-metrics">
-        <h5>Recorded metrics</h5>
-        <dl class="verification-metric-list">
-          <div>
-            <dt>Initial loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Final loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>None ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>None TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>None tokens/s/GPU</dd>
-          </div>
-        </dl>
-      </section>
       <section class="verification-command-section">
         <h5>Exact command</h5>
         <p>No runnable command is recorded for this status.</p>
@@ -359,31 +303,6 @@ Choose a workflow, precision, and exact recorded combination. The command and ex
         <div><dt>Precision</dt><dd>BF16</dd></div>
         <div><dt>Last verified</dt><dd>—</dd></div>
       </dl>
-      <section class="verification-recorded-metrics">
-        <h5>Recorded metrics</h5>
-        <dl class="verification-metric-list">
-          <div>
-            <dt>Initial loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Final loss</dt>
-            <dd>None</dd>
-          </div>
-          <div>
-            <dt>Step time · last 10 avg</dt>
-            <dd>None ms</dd>
-          </div>
-          <div>
-            <dt>Model throughput · last 10 avg</dt>
-            <dd>None TFLOP/s/GPU</dd>
-          </div>
-          <div>
-            <dt>Token throughput · last 10 avg</dt>
-            <dd>None tokens/s/GPU</dd>
-          </div>
-        </dl>
-      </section>
       <section class="verification-command-section">
         <h5>Exact command</h5>
         <p>No runnable command is recorded for this status.</p>

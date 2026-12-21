@@ -15,12 +15,14 @@
 # Patch for https://github.com/facebookresearch/hydra/blob/main/hydra/_internal/instantiate/_instantiate2.py
 # until https://github.com/facebookresearch/hydra/issues/2140 is resolved
 
+from types import MethodType
 from typing import Any, Callable
 
 from megatron.training.config import instantiate_utils as _mcore_instantiate_utils
 from megatron.training.config.instantiate_utils import (
     InstantiationException,
     InstantiationMode,  # noqa: F401  (re-exported for tests / external callers)
+    TargetAllowlist,
     _call_target,  # noqa: F401  (re-exported for tests / external callers)
     _convert_node,  # noqa: F401  (re-exported for tests / external callers)
     _convert_target_to_string,  # noqa: F401  (re-exported for tests / external callers)
@@ -56,6 +58,7 @@ _TARGET_ALLOWLIST_MUTATORS: tuple[str, ...] = (
     "disable",
     "enable",
 )
+_TARGET_ALLOWLIST_MUTATOR_FUNCTIONS = tuple(getattr(TargetAllowlist, name) for name in _TARGET_ALLOWLIST_MUTATORS)
 
 _ALLOWED_PRIVATE_TARGETS: set[str] = {
     # Legacy Gemma 4 checkpoints serialized the block spec under its previous private name.
@@ -70,7 +73,9 @@ _ALLOWED_PRIVATE_TARGETS: set[str] = {
 }
 
 _DISALLOWED_TARGETS: set[str] = {
+    "megatron.bridge.models.conversion.auto_bridge.AutoBridge.from_auto_config",
     "megatron.bridge.models.conversion.auto_bridge.AutoBridge.from_hf_pretrained",
+    "megatron.bridge.models.conversion.auto_bridge.AutoBridge.load_megatron_model",
     "megatron.bridge.models.hf_pretrained.safe_config_loader.safe_load_config_with_retry",
     "megatron.bridge.utils.import_utils.safe_import",
     "megatron.bridge.utils.import_utils.safe_import_from",
@@ -206,6 +211,18 @@ def _resolve_target(
         _validate_target_prefix(target=target, full_key=full_key)
     resolved_target = _mcore_resolve_target(target, full_key, check_callable)
     if isinstance(target, str):
+        # Re-exports can give the same policy object different target names.
+        if (
+            resolved_target is target_allowlist
+            or resolved_target is TargetAllowlist
+            or resolved_target is register_allowed_target_prefix
+            or (isinstance(resolved_target, MethodType) and resolved_target.__self__ is target_allowlist)
+            or any(resolved_target is mutator for mutator in _TARGET_ALLOWLIST_MUTATOR_FUNCTIONS)
+        ):
+            raise InstantiationException(
+                f"Instantiation of '{target}' is not allowed because it exposes the target allowlist."
+                + (f"\nfull_key: {full_key}" if full_key else "")
+            )
         module = getattr(resolved_target, "__module__", None)
         qualname = getattr(resolved_target, "__qualname__", None)
         canonical_target = f"{module}.{qualname}" if isinstance(module, str) and isinstance(qualname, str) else None

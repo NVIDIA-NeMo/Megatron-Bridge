@@ -25,14 +25,13 @@ from megatron.bridge.training.config import ConfigContainer
 
 
 def deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
-    """DeepSeek V4 Flash pretrain: 128× VRNVL72, MXFP8, NCCL EP (alias of GB300)."""
+    """DeepSeek V4 Flash pretrain: 128× VRNVL72, MXFP8, NCCL EP, EP64, built on the GB300 recipe."""
     cfg = deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config()
     _enable_ncclep(cfg)
 
     # Rubin's grouped GLU kernel does not support DeepSeek V4's SwiGLU clamp parameters. This is a
-    # benchmark-only override that preserves the lower-memory CutDSL fusion and full CUDA graph.
+    # benchmark-only override.
     cfg.model.activation_func_clamp_value = None
-    cfg.model.use_transformer_engine_op_fuser = True
     cfg.model.moe_use_grouped_tensor = True
 
     # Keep the VRNVL72 launch environment explicit instead of inheriting it from GB300.
@@ -99,6 +98,8 @@ def deepseek_v4_pro_pretrain_256gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
         # Legacy NCCL backend; see the GB300 recipe.
         "TORCH_DIST_USE_NCCL2": 0,
+        # Keep only C++ errors; see the GB300 recipe.
+        "TORCH_CPP_LOG_LEVEL": "ERROR",
     }
     return cfg
 
@@ -135,6 +136,8 @@ def deepseek_v4_pro_pretrain_64gpu_vrnvl72_fp8mx_proxy_config() -> ConfigContain
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
         # Legacy NCCL backend; see the GB300 recipe.
         "TORCH_DIST_USE_NCCL2": 0,
+        # Keep only C++ errors; see the GB300 recipe.
+        "TORCH_CPP_LOG_LEVEL": "ERROR",
     }
     return cfg
 
