@@ -1,15 +1,13 @@
 > [!IMPORTANT]
-> **Megatron Bridge is now in maintenance mode.**
+> **The standalone Megatron Bridge repository is now read-only.**
 >
-> Only critical bug-fix PRs are accepted. Please make future contributions to
-> [Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
-> This repository will become a public archive on **December 21, 2026**.
+> Thank you to everyone who contributed models, reported bugs, reviewed code, and helped other users.
+> Bridge development continues in [NVIDIA/Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
+> Please send new contributions there and use [Megatron-LM issues](https://github.com/NVIDIA/Megatron-LM/issues)
+> for questions and bug reports, including those about standalone Bridge.
 >
-> Read the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html)
-> and post questions in [#6888](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6888) before the archive,
-> or open an issue in [Megatron-LM](https://github.com/NVIDIA/Megatron-LM/issues). After the archive,
-> use Megatron-LM issues for all questions and bug reports, including standalone Bridge workloads.
-> Thank you for your support and contributions. We look forward to continuing together in Megatron-LM!
+> Read the [Unified Megatron-LM overview](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html)
+> for the consolidation timeline and what it means for Bridge users.
 
 <div align="center">
 
@@ -24,6 +22,8 @@
 </div>
 
 ## 📣 News
+
+- [12/21/2026] **The standalone Megatron Bridge repository is now read-only.** Follow the [Unified Megatron Migration Guide](docs/unified-megatron-migration-guide.md) to move model conversions, training recipes, and LoRA adapters to Megatron-LM.
 
 - [12/01/2026] **Megatron Bridge has entered maintenance mode.** New PRs are accepted only for critical bug fixes. Please make future contributions to [Megatron-LM](https://github.com/NVIDIA/Megatron-LM). Thank you to everyone who has contributed! See the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for next steps.
 
