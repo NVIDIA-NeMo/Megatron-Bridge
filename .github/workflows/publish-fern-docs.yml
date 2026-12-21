@@ -18,16 +18,22 @@
 # To publish:  git tag docs/v1.2.0 && git push origin docs/v1.2.0
 # Or use the "Run workflow" button in the Actions tab.
 #
+# An organization automation dispatches this workflow on main with the input
+# `tag` when a docs/v* tag is pushed.
+#
 # Required configuration:
-# - Organization secret: DOCS_FERN_TOKEN (from `fern token` for the nvidia Fern org)
+# - Organization secret: OIDC_EXCHANGE_URL. The shared Fern docs service holds
+#   the Fern token and publishes for this workflow on main only.
 
 name: Publish Fern Docs
 
 on:
-  push:
-    tags:
-      - 'docs/v*'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Docs tag to publish (refs/tags/docs/v...) whose commit is on main or a release branch; empty publishes the selected branch
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -36,16 +42,56 @@ concurrency:
   group: fern-publish
   cancel-in-progress: true
 
-env:
-  FERN_NO_VERSION_REDIRECTION: "true"
-
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      - name: Verify docs tag commit is on main or a release branch
+        id: tag
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          release_branch='^[rv][0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ ! "$TAG" =~ ^refs/tags/docs/v ]]; then
+            echo "::error::Input tag must be a docs tag ref (refs/tags/docs/v...)."
+            exit 1
+          fi
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null || true)
+          if [[ ! "$tag_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Input tag does not resolve to a commit in this repository."
+            exit 1
+          fi
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" \
+            --jq 'select(.protected == true) | .commit.sha' 2>/dev/null || true)
+          protected=$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?protected=true" \
+            --jq '.[] | .name + " " + .commit.sha' 2>/dev/null || true)
+          candidates="$main_sha"
+          while read -r name sha; do
+            if [[ "$name" =~ $release_branch ]]; then
+              candidates+=" $sha"
+            fi
+          done <<< "$protected"
+          for branch_sha in $candidates; do
+            [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || continue
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag_sha...$branch_sha" --jq .status 2>/dev/null || true)
+            if [[ "$status" == identical || "$status" == ahead ]]; then
+              echo "sha=$tag_sha" | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error::The docs tag must point to a commit on main or a release branch."
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ steps.tag.outputs.sha }}
           fetch-tags: true
 
       - name: Checkout frozen version content
@@ -64,14 +110,6 @@ jobs:
             fi
           done
 
-      - name: Setup Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '20'
-
-      - name: Install Fern CLI
-        run: npm install -g fern-api@$(jq -r .version docs/fern/fern.config.json)
-
       - name: Stamp version in docs.yml
         run: |
           VERSION=$(curl -sf https://api.github.com/repos/${{ github.repository }}/releases/latest | jq -r .tag_name)
@@ -81,13 +119,24 @@ jobs:
           echo "--- docs.yml versions after stamp ---"
           grep "display-name:" docs/fern/docs.yml
 
-      - name: Publish Docs
-        env:
-          FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
-        working-directory: ./docs/fern
+      - name: Stage docs
         run: |
-          set -o pipefail
-          fern generate --docs 2>&1 | tee /tmp/fern-output.log
+          set -euo pipefail
+          for ROOT in docs/fern docs/images skills; do
+            mkdir -p "$RUNNER_TEMP/fern-publish/$(dirname "$ROOT")"
+            cp -R "$ROOT" "$RUNNER_TEMP/fern-publish/$ROOT"
+          done
+
+      - name: Publish Docs
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/fern-docs@30217dcbdce2bea88e205ab918cbc2b3d397b4c1 # main
+        with:
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          command: publish
+          directory: ${{ runner.temp }}/fern-publish
+          log-file: /tmp/fern-output.log
+
+      - name: Report published URL
+        run: |
           URL=$(grep -oP 'Published docs to \K.*(?= \()' /tmp/fern-output.log || true)
           if [ -n "$URL" ]; then
             echo "### Published: [$URL]($URL)" >> "$GITHUB_STEP_SUMMARY"
