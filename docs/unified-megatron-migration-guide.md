@@ -2,9 +2,9 @@
 
 Use this guide to move model conversions, training recipes, and LoRA adapters from standalone Megatron Bridge to [Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
 
-## Bridge
+## 1. Bridge
 
-### Folder structure
+### 1.1 Folder structure
 
 Keep each model variant’s bridge, `modeling/` files, and recipes together. When you add a recipe, put `recipes/` directly inside the variant directory. For example, DeepSeek V3’s H100 recipes live in `megatron/bridge/models/deepseek/deepseek_v3/recipes/h100/`.
 
@@ -30,7 +30,7 @@ megatron/bridge/
 
 See [DeepSeek directory](https://github.com/NVIDIA/Megatron-LM/tree/main/megatron/bridge/models/deepseek) and [DeepSeek V3 H100 recipes](https://github.com/NVIDIA/Megatron-LM/tree/main/megatron/bridge/models/deepseek/deepseek_v3/recipes/h100).
 
-### Imports and entry points
+### 1.2 Imports and entry points
 
 Keep `from megatron.bridge import AutoBridge`. Both repositories expose this import. Some import paths changed to simplify the folder structure.
 
@@ -40,16 +40,16 @@ Keep `from megatron.bridge import AutoBridge`. Both repositories expose this imp
 | `scripts/conversion/run_conversion.py` | `examples/bridge/conversion/run_conversion.py` for HF checkpoint import and export |
 | `scripts/training/run_recipe.py` | `examples/bridge/recipes/run_recipe.py` for native Megatron-LM training recipes |
 
-### Building and converting a model
+### 1.3 Building and converting a model
 
 When porting a model or conversion script, update how you construct the model and select its weights.
 
 1. **Use a model config and builder.** Replace provider-based calls with `bridge.get_model_config()`. In a recipe, assign the result to `cfg.model`. To build a model and load its Hugging Face weights directly, call `bridge.get_model(model_cfg, load_weights=True)`.
 2. **Use the `text_only` API for VLMs.** To convert the language model from a supported vision-language checkpoint, use `AutoBridge.from_hf_pretrained(hf_path, text_only=True)`. For the full vision-language model, leave `text_only` at its default of `False`.
 
-## Training
+## 2. Training
 
-### Config container system
+### 2.1 Config container system
 
 Megatron-LM carries forward Bridge’s config container system. A training recipe still returns a Python object with sections such as `cfg.train`, `cfg.optimizer`, and `cfg.checkpoint`. You can override those sections before calling `pretrain()`. When porting a Bridge training recipe, return `PretrainConfigContainer` from `megatron.training.config`. Megatron-LM also provides a separate `InferenceConfigContainer` for inference setup.
 
@@ -77,7 +77,7 @@ Start from a native recipe for your model family. Use the table to port your con
 
 See [Bridge container](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/52a2f9ff63abc8ab1e5547f5048ed008a8ff3ea0/src/megatron/bridge/training/config.py#L1038), [Megatron-LM training container](https://github.com/NVIDIA/Megatron-LM/blob/def813820c15b7f15211fdfb0e8caa14d51677de/megatron/training/config/container.py#L300), [Ported Llama recipe](https://github.com/NVIDIA/Megatron-LM/blob/def813820c15b7f15211fdfb0e8caa14d51677de/megatron/bridge/models/llama/recipes/h100/llama.py#L61) and [Validation and finalization](https://github.com/NVIDIA/Megatron-LM/blob/def813820c15b7f15211fdfb0e8caa14d51677de/megatron/training/config/container.py#L97-L118).
 
-### Global state
+### 2.2 Global state
 
 Bridge bundled configuration, training progress, and runtime services in `GlobalState`. Megatron-LM instead manages train state, configuration, and runtime services as global variables. For recipes, import `pretrain` from `megatron.training.api` and pass your `PretrainConfigContainer` as `cfg` in `pretrain(cfg, forward_step_func, callbacks=...)`. This entry point calls the lower-level `megatron.training.training.pretrain` training loop. When porting a forward step, drop the `state` parameter and access the specific object you need.
 
@@ -106,7 +106,7 @@ Set the worker flag explicitly when migrating an async recipe. Bridge defaults i
 
 See [Worker startup](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/training/initialize.py) and [Async saves and shutdown](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/training/async_utils.py).
 
-### Training startup
+### 2.3 Training startup
 
 If your recipe calls `pretrain()`, let it initialize distributed training, choose the embedding ranks, and set up rerun checks.
 
@@ -122,7 +122,7 @@ For GPT and Hybrid recipes, remove `_resolve_embedding_ranks_fn(recipe.model, No
 
 Replace `init_rerun_state(RerunStateMachineConfig())` with settings on `cfg.rerun_state_machine`. Training startup calls Core’s `initialize_rerun_state_machine()` with the configured mode, error injector, and callbacks to save and restore RNG state. The Core function takes those individual inputs. The loss check reads `spiky_loss_factor` from the config. [Rerun setup](https://github.com/NVIDIA/Megatron-LM/blob/1d2c98d1d7881b3423df812df22302258ef21a81/megatron/training/initialize.py#L149-L167) and [Loss check](https://github.com/NVIDIA/Megatron-LM/blob/1d2c98d1d7881b3423df812df22302258ef21a81/megatron/training/forward_steps/llm_step.py#L196)
 
-### Building models
+### 2.4 Building models
 
 For a builder-backed training recipe, register your hook before calling `pretrain()`. Replace `_register_pre_wrap_hook(recipe.model, hook)` with the following line. The hook receives the list of local model chunks before distributed wrapping.
 
@@ -147,7 +147,7 @@ for chunk in chunks:
 
 Inside a training recipe, `cfg.train.freeze_all_layers` installs a freeze hook before wrapping. Training setup decides separately whether to wrap the model with DDP. [Freezing and wrapping in training](https://github.com/NVIDIA/Megatron-LM/blob/1d2c98d1d7881b3423df812df22302258ef21a81/megatron/training/training.py#L2575-L2601)
 
-### Gradient synchronization
+### 2.5 Gradient synchronization
 
 If you use Megatron-LM’s training loop, drop Bridge’s `_update_model_config_funcs(...)` call. Its responsibilities are split across training, the pipeline schedule, and adapter setup.
 
@@ -157,9 +157,9 @@ If you use Megatron-LM’s training loop, drop Bridge’s `_update_model_config_
 
 **If you drive forward/backward yourself,** building the distributed model alone leaves the training loop’s sync setup to your caller. Megatron-LM has no single reusable equivalent of `_update_model_config_funcs()`. Use the linked `train()` block to identify the callbacks your wrapper and overlap settings require.
 
-## LoRA
+## 3. LoRA
 
-### Megatron Core and Megatron Training
+### 3.1 Megatron Core and Megatron Training
 
 In Megatron Bridge, the PEFT implementation lived under `megatron/bridge/peft/`. Megatron-LM splits it across two packages. The modeling blocks, including adapter layers and projection wrappers, live in `megatron/core/transformer/peft/`. The recipe configuration and the model transformations that attach those adapters live in `megatron/training/peft/`.
 
@@ -197,7 +197,7 @@ The function modifies the supplied chunks in place. It freezes the base and atta
 - **Temporarily disabling adapters.** Bridge offers `with lora.disable_adapter(model)`. In Megatron-LM, the Core adapter wrappers expose `disable_adapter_layers()` and `enable_adapter_layers()`. Code that needs a base-only forward pass must manage the affected wrappers and restore their previous states afterward. [Wrapper methods](https://github.com/NVIDIA/Megatron-LM/blob/def813820c15b7f15211fdfb0e8caa14d51677de/megatron/core/transformer/peft/wrappers.py#L120)
 - **Checkpoint selection.** Remove calls to `lora.set_params_to_save(model)` from recipe setup. Megatron-LM training builds the adapter checkpoint filter from the live model, including any additional trainable parameters. For resume, keep `cfg.checkpoint.pretrained_checkpoint` pointing to the base and `cfg.checkpoint.load` pointing to the adapter run. [Checkpoint selection](https://github.com/NVIDIA/Megatron-LM/blob/def813820c15b7f15211fdfb0e8caa14d51677de/megatron/training/peft/utils.py#L113)
 
-### Canonical LoRA in LoRAConfig
+### 3.2 Canonical LoRA in LoRAConfig
 
 Standalone Bridge recipes choose `LoRA` or `CanonicalLoRA`. In Megatron-LM, both use `LoRAConfig`. For ordinary LoRA, keep the default projection flags. To port the default `CanonicalLoRA()` targets on a dense gated transformer, enable both projection flags.
 
@@ -221,7 +221,7 @@ See [Bridge CanonicalLoRA](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/5
 - **Target selection.** If your Bridge recipe used only `exclude_modules` to adapt all other eligible linear layers, list the projections you intend to train in Megatron-LM’s `target_modules`. You can combine targets and exclusions, and exclusions take priority. Leaving targets at the Megatron-LM default selects QKV, attention output, FC1, and FC2. [Defaults](https://github.com/NVIDIA/Megatron-LM/blob/def813820c15b7f15211fdfb0e8caa14d51677de/megatron/training/peft/config.py#L16) and [Matching rules](https://github.com/NVIDIA/Megatron-LM/blob/def813820c15b7f15211fdfb0e8caa14d51677de/megatron/training/peft/utils.py#L23)
 - **Transformer Engine fusion.** If your Bridge recipe set `lora.use_transformer_engine_op_fuser`, review the model-wide setting `cfg.model.transformer.use_transformer_engine_op_fuser`. Eligible native LoRA layers follow this setting. Keep it disabled when targeting grouped expert MLPs because whole-MLP fusion bypasses their adapter forwards. [Fusion and grouped experts](https://github.com/NVIDIA/Megatron-LM/blob/def813820c15b7f15211fdfb0e8caa14d51677de/docs/user-guide/peft.md#mixture-of-experts-adapters)
 
-### Exporting a LoRA adapter
+### 3.3 Exporting a LoRA adapter
 
 Megatron Bridge and Megatron-LM use the same call to export a saved LoRA checkpoint. Start with the Hugging Face base model you fine-tuned.
 
@@ -236,6 +236,6 @@ Both write a standard Hugging Face PEFT adapter to `output_dir`, including `adap
 
 **Migration caveat.** Keep `run_config.yaml` with the input checkpoint. If an older Bridge checkpoint stores its adapter settings under the top-level `peft` key, use standalone Megatron Bridge to export it. For an Megatron-LM checkpoint, use Megatron-LM, which reads those settings from `model.peft`.
 
-### DoRA
+### 3.4 DoRA
 
 DoRA has not been migrated to Megatron-LM. If you’d like to see DoRA in Megatron-LM, please [open a feature request on GitHub](https://github.com/NVIDIA/Megatron-LM/issues/new?template=feature_request.md).
