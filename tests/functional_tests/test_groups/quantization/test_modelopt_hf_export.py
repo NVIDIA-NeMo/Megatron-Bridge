@@ -102,6 +102,7 @@ IGNORE = {
         "model.language_model.layers.1.mlp.gate",
         "model.language_model.layers.1.self_attn.indexer*",
     },
+    "deepseek_v3": {"lm_head", "model.embed_tokens", "model.layers.1.mlp.gate"},
     "deepseek_v4": {
         "embed",
         "head",
@@ -129,11 +130,20 @@ PROJECTION = {
     "nemotron_h": "backbone.layers.0.mixer.in_proj",
     # The KDA in_proj, split back into q / k / v.
     "glm5_next": "model.language_model.layers.0.self_attn.q_proj",
+    "deepseek_v3": "model.layers.1.mlp.experts.0.down_proj",
     "deepseek_v4": "layers.0.ffn.experts.0.w2",
     "kimi_k3": "language_model.model.layers.1.block_sparse_moe.routed_expert_down_proj",
 }
 # An attention layer of the toys whose config quantizes the KV cache.
-ATTENTION = {"qwen3": "model.layers.0.self_attn", "qwen3_5_vl_moe": "model.language_model.layers.1.self_attn"}
+ATTENTION = {
+    "qwen3": "model.layers.0.self_attn",
+    "qwen3_5_vl_moe": "model.language_model.layers.1.self_attn",
+    "deepseek_v3": "model.layers.0.self_attn",
+    "glm5_next": "model.language_model.layers.1.self_attn",
+    "kimi_k3": "language_model.model.layers.1.self_attn",
+}
+# MLA toys whose vLLM model loads K/V-cache scales only under ModelOpt's k_proj / v_proj names.
+KV_SCALES_ON_KV_PROJECTIONS = {"deepseek_v3", "glm5_next"}
 
 
 @pytest.mark.run_only_on("GPU")
@@ -145,6 +155,10 @@ ATTENTION = {"qwen3": "model.layers.0.self_attn", "qwen3_5_vl_moe": "model.langu
         ("qwen3_5_vl_moe", "mixed", [("--pp", "2"), ("--etp", "2")]),
         ("nemotron_h", "nvfp4", [("--tp", "2"), ("--pp", "2"), ("--ep", "2")]),
         ("glm5_next", "nvfp4", [("--ep", "2")]),
+        # MLA with an FP8 KV cache, whose K/V-cache state its key/value up-projection owns.
+        ("deepseek_v3", "mixed", [("--tp", "2")]),
+        ("glm5_next", "mixed", [("--tp", "2"), ("--ep", "2")]),
+        ("kimi_k3", "mixed", [("--tp", "2")]),
         # DeepSeek-V4 attention supports TP=1 only.
         ("deepseek_v4", "nvfp4", [("--pp", "2")]),
         ("kimi_k3", "nvfp4", [("--tp", "2")]),
@@ -162,7 +176,8 @@ def test_quantized_export_is_independent_of_parallelism(toy_models, tmp_path, mo
     assert quantization["quant_algo"] == {"nvfp4": "NVFP4", "fp8": "FP8", "mixed": "MIXED_PRECISION"}[config]
     assert set(quantization["ignore"]) == IGNORE[model]
     projection = PROJECTION[model]
-    packed_dtype = torch.float8_e4m3fn if config == "fp8" else torch.uint8
+    fp8_projection = config == "fp8" or (config == "mixed" and ".self_attn." in projection)
+    packed_dtype = torch.float8_e4m3fn if fp8_projection else torch.uint8
     assert weights[f"{projection}.weight"].dtype == packed_dtype
     assert {f"{projection}.weight_scale", f"{projection}.input_scale"} <= weights.keys()
     assert not any("quantizer" in name or name.endswith("_amax") for name in weights)
@@ -170,7 +185,11 @@ def test_quantized_export_is_independent_of_parallelism(toy_models, tmp_path, mo
     if config in ("fp8", "mixed"):
         assert quantization["kv_cache_scheme"] == {"dynamic": False, "num_bits": 8, "type": "float"}
         # FP8 KV-cache scales come from the pinned ranges; the query isn't quantized.
-        assert weights[f"{ATTENTION[model]}.k_scale"] > 1 and weights[f"{ATTENTION[model]}.v_scale"] > 1
+        kv = {
+            axis: f"{ATTENTION[model]}.{axis}_proj" if model in KV_SCALES_ON_KV_PROJECTIONS else ATTENTION[model]
+            for axis in "kv"
+        }
+        assert weights[f"{kv['k']}.k_scale"] > 1 and weights[f"{kv['v']}.v_scale"] > 1
         assert not any(name.endswith(".q_scale") for name in weights)
 
     if offline_out is not None:
