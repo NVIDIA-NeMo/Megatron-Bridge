@@ -31,6 +31,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.moe_utils import track_moe_metrics
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from megatron.core.utils import get_data_parallel_group_if_dtensor, get_pg_rank, to_local_if_dtensor
+from torch.distributed.tensor import DTensor, Shard
 
 from megatron.bridge.models.common.heads import (
     LinearForLastLayer as LinearForLastLayer,
@@ -48,6 +49,15 @@ from megatron.bridge.training.utils.mlflow_utils import _sanitize_mlflow_metrics
 from megatron.bridge.training.utils.pg_utils import get_pg_collection
 from megatron.bridge.training.utils.theoretical_memory_utils import report_theoretical_memory
 from megatron.bridge.utils.common_utils import get_rank_safe, get_world_size_safe, print_rank_0, print_rank_last
+
+
+try:
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        get_containing_parameter_group,
+    )
+except ImportError:
+    # Older MCore versions expose DTensors and do not need the v2 layout lookup.
+    get_containing_parameter_group = None
 
 
 if TYPE_CHECKING:
@@ -216,16 +226,10 @@ def calc_params_l2_norm(
         model = [model]
 
     if use_megatron_fsdp:
-        # All Megatron FSDP parameters are expected to be PyTorch DTensor.
-        # params_data is a dict of device_mesh -> list of local tensors.
         params = []
         for model_chunk in model:
             model_chunk.stop_communication()
-            for name, param in model_chunk.named_parameters():
-                if not hasattr(param, "_local_tensor"):
-                    raise RuntimeError(
-                        f"Megatron FSDP requires parameters are PyTorch DTensor. Parameter {name} is not a DTensor."
-                    )
+            for _, param in model_chunk.named_parameters():
                 params.append(param)
 
         return calc_dtensor_params_l2_norm(params)
@@ -401,15 +405,29 @@ def calc_params_l2_norm(
     return norm_2.item() ** 0.5
 
 
-def calc_dtensor_params_l2_norm(params):
-    """Calculate l2 norm of DTensor parameters."""
-    params_data = defaultdict(list)
+def calc_dtensor_params_l2_norm(params: list[torch.Tensor]) -> float:
+    """Calculate L2 norm for DTensors or local MFSDP v2 parameters during the MCore transition."""
+    params_by_sharding = defaultdict(list)
     for param in params:
-        params_data[param._spec].append(param._local_tensor)
+        if isinstance(param, DTensor):
+            mesh, placements = param.device_mesh, param.placements
+            local_param = param.to_local()
+        else:
+            group = get_containing_parameter_group(param) if get_containing_parameter_group is not None else None
+            if group is None:
+                raise RuntimeError("Megatron FSDP parameter has no sharding layout.")
+            mesh, placements = group.main_weight.mesh, group.main_weight.placements
+            local_param = param
+        # Packed-buffer shard placements are not hashable. Norm reduction only needs
+        # to distinguish sharded and replicated mesh axes.
+        placements = tuple(
+            Shard(placement.dim) if isinstance(placement, Shard) else placement for placement in placements
+        )
+        params_by_sharding[(mesh, placements, local_param.dtype)].append(local_param)
 
     total_norm_2 = torch.zeros((1,), dtype=torch.float32, device="cuda")
     dummy_overflow_buf = torch.zeros((1,), dtype=torch.int, device="cuda")
-    for dtensor_spec, local_tensors in params_data.items():
+    for (mesh, placements, _dtype), local_tensors in params_by_sharding.items():
         local_tensors = [t for t in local_tensors if t.numel() > 0]
         if len(local_tensors) == 0:
             norm = torch.zeros((1,), dtype=torch.float32, device="cuda")
@@ -421,10 +439,7 @@ def calc_dtensor_params_l2_norm(params):
                 False,  # no per-parameter norm.
             )
         norm_2 = norm * norm
-        for pg, placement in zip(
-            dtensor_spec.device_mesh.get_all_groups(),
-            dtensor_spec.placements,
-        ):
+        for pg, placement in zip(mesh.get_all_groups(), placements):
             if placement.is_shard():
                 torch.distributed.all_reduce(norm_2, op=torch.distributed.ReduceOp.SUM, group=pg)
             elif placement.is_replicate():
@@ -434,7 +449,7 @@ def calc_dtensor_params_l2_norm(params):
                 raise RuntimeError(f"Unsupported placement {placement} for Megatron FSDP.")
         total_norm_2 += norm_2
 
-    return total_norm_2.item() ** 0.5
+    return float(total_norm_2.item() ** 0.5)
 
 
 def reduce_max_stat_across_model_parallel_group(

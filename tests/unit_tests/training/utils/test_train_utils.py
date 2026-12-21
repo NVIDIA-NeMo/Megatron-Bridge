@@ -3600,8 +3600,8 @@ class TestCalcParamsL2Norm:
 
         assert result == 7.5
 
-    def test_megatron_fsdp_missing_dtensor(self, mock_model_config_fp32):
-        """Test error when FSDP is enabled but parameter is not DTensor."""
+    def test_megatron_fsdp_missing_layout(self, mock_model_config_fp32):
+        """Local FSDP parameters require an owning group to describe their sharding."""
         model = mock.MagicMock()
         model.stop_communication = mock.MagicMock()
 
@@ -3611,7 +3611,7 @@ class TestCalcParamsL2Norm:
         del mock_param._local_tensor  # Ensure attribute doesn't exist
         model.named_parameters.return_value = [("weight", mock_param)]
 
-        with pytest.raises(RuntimeError, match="Megatron FSDP requires parameters are PyTorch DTensor"):
+        with pytest.raises(RuntimeError, match="Megatron FSDP parameter has no sharding layout"):
             calc_params_l2_norm(model, mock_model_config_fp32, use_megatron_fsdp=True)
 
     @mock.patch("megatron.bridge.training.utils.train_utils.get_data_parallel_group_if_dtensor")
