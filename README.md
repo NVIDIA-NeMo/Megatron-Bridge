@@ -25,7 +25,7 @@
 
 - [12/21/2026] **The standalone Megatron Bridge repository is now read-only.** Follow the [Unified Megatron Migration Guide](docs/unified-megatron-migration-guide.md) to move model conversions, training recipes, and LoRA adapters to Megatron-LM.
 
-- [12/01/2026] **Megatron Bridge has entered maintenance mode.** New PRs are accepted only for critical bug fixes. Please make future contributions to [Megatron-LM](https://github.com/NVIDIA/Megatron-LM). Thank you to everyone who has contributed! See the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for next steps.
+- [12/01/2026] **Megatron Bridge has entered maintenance mode.** New PRs are accepted only for critical bug fixes. Please make future contributions to [Megatron-LM](https://github.com/NVIDIA/Megatron-LM). Thank you to everyone who has contributed! See the [Unified Megatron-LM overview](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for next steps.
 
 - [11/23/2026] **Megatron Bridge and Megatron-Core were used to train MemTensor’s MemT-1.0**, a family of models that integrates persistent, evolving memory to reuse historical information without reloading the original context. The [Pro model](https://huggingface.co/MemTensor/MemT-1.0-Pro) builds on NVIDIA Nemotron 3 Ultra. Megatron Bridge native support is coming soon. See the [paper](https://arxiv.org/abs/2610.26825) for details.
 
