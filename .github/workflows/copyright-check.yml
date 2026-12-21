@@ -21,8 +21,13 @@ on:
       - "pull-request/[0-9]+"
       - "deploy-release/*"
 
+permissions: {}
+
 jobs:
   pre-flight:
+    permissions:
+      contents: read
+      pull-requests: read
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@037094bcc9138c72bc125418e6e3653f9e1c4160 # v1.11.0
     with:
       workflow_ref: 037094bcc9138c72bc125418e6e3653f9e1c4160 # pragma: allowlist secret
@@ -46,6 +51,7 @@ jobs:
       )
       && !cancelled()
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Result
         run: |

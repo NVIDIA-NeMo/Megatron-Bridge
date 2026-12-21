@@ -63,7 +63,6 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  id-token: write
   contents: read
 
 env:
@@ -80,6 +79,9 @@ jobs:
 
   pre-flight:
     needs: [ephemeral-runner-routing]
+    permissions:
+      contents: read
+      id-token: write
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
     with:
       workflow_ref: 8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8 # pragma: allowlist secret
@@ -654,7 +656,7 @@ jobs:
         || github.event_name == 'merge_group'
       )
       && !cancelled()
-      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'unit-only' || contains('L0 L1 L2', github.event.inputs.test_suite))
+      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'unit-only' || contains(fromJSON('["L0", "L1", "L2"]'), github.event.inputs.test_suite))
     needs: [pre-flight, configure, cicd-container-build]
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
     name: Launch_Unit_Tests_Core_${{ matrix.shard-id }}
@@ -693,7 +695,7 @@ jobs:
         || github.event_name == 'merge_group'
       )
       && !cancelled()
-      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'unit-only' || contains('L0 L1 L2', github.event.inputs.test_suite))
+      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'unit-only' || contains(fromJSON('["L0", "L1", "L2"]'), github.event.inputs.test_suite))
     needs: [pre-flight, configure, cicd-container-build]
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
     name: Launch_Unit_Tests_Diffusion
@@ -807,7 +809,7 @@ jobs:
         || github.event_name == 'merge_group'
       )
       && !cancelled()
-      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L0 L1 L2', github.event.inputs.test_suite))
+      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains(fromJSON('["L0", "L1", "L2"]'), github.event.inputs.test_suite))
     name: ${{ matrix.script }}
     permissions:
       contents: read
@@ -851,7 +853,7 @@ jobs:
       )
       && !cancelled()
       && (github.ref == 'refs/heads/main' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || needs.configure.outputs.needs_more_tests == 'true' || needs.configure.outputs.full_test_suite == 'true')
-      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L1 L2', github.event.inputs.test_suite))
+      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains(fromJSON('["L1", "L2"]'), github.event.inputs.test_suite))
     name: ${{ matrix.script }}
     permissions:
       contents: read
@@ -895,7 +897,7 @@ jobs:
       )
       && !cancelled()
       && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.configure.outputs.full_test_suite == 'true')
-      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L2', github.event.inputs.test_suite))
+      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || github.event.inputs.test_suite == 'L2')
     name: ${{ matrix.script }}
     permissions:
       contents: read
@@ -1044,7 +1046,7 @@ jobs:
       && !cancelled()
       && needs.pre-flight.outputs.is_member == 'true'
       && vars.DISABLE_GB200_TESTS != 'true'
-      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L0 L1 L2', github.event.inputs.test_suite))
+      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains(fromJSON('["L0", "L1", "L2"]'), github.event.inputs.test_suite))
     name: gb200_${{ matrix.script }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
     permissions:
@@ -1097,7 +1099,7 @@ jobs:
       && needs.pre-flight.outputs.is_member == 'true'
       && vars.DISABLE_GB200_TESTS != 'true'
       && (github.ref == 'refs/heads/main' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || needs.configure.outputs.needs_more_tests == 'true' || needs.configure.outputs.full_test_suite == 'true')
-      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L1 L2', github.event.inputs.test_suite))
+      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains(fromJSON('["L1", "L2"]'), github.event.inputs.test_suite))
     name: gb200_${{ matrix.script }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
     permissions:
@@ -1150,7 +1152,7 @@ jobs:
       && needs.pre-flight.outputs.is_member == 'true'
       && vars.DISABLE_GB200_TESTS != 'true'
       && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.configure.outputs.full_test_suite == 'true')
-      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || contains('L2', github.event.inputs.test_suite))
+      && (github.event.inputs.test_suite == '' || github.event.inputs.test_suite == 'all' || github.event.inputs.test_suite == 'functional-only' || github.event.inputs.test_suite == 'L2')
     name: gb200_${{ matrix.script }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
     permissions:
