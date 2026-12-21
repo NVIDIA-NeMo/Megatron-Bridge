@@ -9,7 +9,7 @@ when_to_use: Running training, comparing MLM vs Bridge loss curves, translating 
 
 For how they differ, the arg mapping tables, gotchas, and translation script, see:
 
-- @docs/megatron-lm-to-megatron-bridge.md
+- [archived standalone guide](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/4fed5ea9145150d19887a217a57adf12087a1239/docs/megatron-lm-to-megatron-bridge.md)
 
 ## First Answer Checklist
 
@@ -121,7 +121,7 @@ SFT/PEFT variants use `_sft_config` / `_peft_config` suffix.
 ## Megatron-Core Submodule
 
 For what the submodule is and why two versions exist, see
-@docs/megatron-lm-to-megatron-bridge.md.
+[archived standalone guide](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/4fed5ea9145150d19887a217a57adf12087a1239/docs/megatron-lm-to-megatron-bridge.md).
 
 ### Check current version
 

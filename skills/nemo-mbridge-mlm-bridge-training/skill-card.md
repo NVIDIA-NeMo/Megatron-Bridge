@@ -25,7 +25,7 @@ Risk: Review before execution as proposals could introduce incorrect or misleadi
 Mitigation: Review and scan skill before deployment. <br>
 
 ## Reference(s): <br>
-- [Megatron-LM to Megatron Bridge Guide](docs/megatron-lm-to-megatron-bridge.md) <br>
+- [Megatron-LM to Megatron Bridge Guide](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/4fed5ea9145150d19887a217a57adf12087a1239/docs/megatron-lm-to-megatron-bridge.md) <br>
 - [Bridge Training Entry Point (run_recipe.py)](scripts/training/run_recipe.py) <br>
 - [NeMo Megatron Bridge Documentation](https://docs.nvidia.com/nemo/megatron-bridge/latest/) <br>
 

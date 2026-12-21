@@ -18,8 +18,8 @@ Welcome to the Megatron Bridge documentation! This guide helps you navigate our 
 **📚 Find model documentation**
 → Browse [Supported Models](models/README.md), organized by family and model variant
 
-**🔧 Migrate from NeMo 2 or Megatron-LM**
-→ Check [NeMo 2 Migration Guide](nemo2-migration-guide.md) or [Megatron-LM Migration Guide](megatron-lm-to-megatron-bridge.md)
+**🔧 Migrate from standalone Megatron Bridge**
+→ Follow the [Unified Megatron Migration Guide](unified-megatron-migration-guide.md)
 
 **📊 Use training recipes**
 → Read [Recipe Usage](recipe-usage.md) for pre-configured training recipes and browse the repository
@@ -107,8 +107,7 @@ recipe, and training examples
 
 | Document | Purpose | When to Read |
 |----------|---------|--------------|
-| **[NeMo 2 Migration Guide](nemo2-migration-guide.md)** | Migrating from NeMo 2 | Upgrading from NeMo 2 |
-| **[Megatron-LM Migration Guide](megatron-lm-to-megatron-bridge.md)** | Migrating from Megatron-LM | Upgrading from Megatron-LM |
+| **[Unified Megatron Migration Guide](unified-megatron-migration-guide.md)** | Port models, training recipes, and LoRA adapters | Moving to Megatron-LM |
 
 ### Reference
 
@@ -169,9 +168,8 @@ recipe, and training examples
 
 ### 📦 Migration Paths
 
-1. [NeMo 2 Migration Guide](nemo2-migration-guide.md) *(from NeMo 2)*
-2. [Megatron-LM Migration Guide](megatron-lm-to-megatron-bridge.md) *(from Megatron-LM)*
-3. [Training Documentation](training/README.md) *(new training system)*
+1. [Unified Megatron Migration Guide](unified-megatron-migration-guide.md) *(from standalone Bridge)*
+2. [Training Documentation](training/README.md) *(new training system)*
 
 ---
 
