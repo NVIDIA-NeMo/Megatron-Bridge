@@ -853,6 +853,28 @@ class TestSafeTensorsStateSourceSave:
 class TestSafeTensorsStateSourceResolve:
     """Test SafeTensorsStateSource._resolve_path with revision and offline mode."""
 
+    def test_export_uses_remote_sharding_index_without_downloading_weights(self, tmp_path):
+        index_path = tmp_path / "model.safetensors.index.json"
+        weight_map = {
+            "model.weight": "model-00001-of-00002.safetensors",
+            "lm_head.weight": "model-00002-of-00002.safetensors",
+        }
+        index_path.write_text(json.dumps({"weight_map": weight_map}))
+        source = SafeTensorsStateSource("some/model-repo", revision="my-tag")
+        output = tmp_path / "output"
+
+        with (
+            patch("huggingface_hub.hf_hub_download", return_value=str(index_path)) as download_file,
+            patch("huggingface_hub.snapshot_download", return_value=str(tmp_path)) as download_snapshot,
+        ):
+            assert source.get_all_keys() == sorted(weight_map)
+            source.save_generator(((key, torch.ones(1)) for key in weight_map), output)
+
+        download_file.assert_called_once_with("some/model-repo", index_path.name, revision="my-tag")
+        download_snapshot.assert_not_called()
+        assert json.loads((output / index_path.name).read_text())["weight_map"] == weight_map
+        assert all((output / filename).is_file() for filename in weight_map.values())
+
     def test_resolve_path_with_revision(self, tmp_path):
         revision = "b5968e9190ef"  # pragma: allowlist secret
         source = SafeTensorsStateSource("some/model-repo", revision=revision)
