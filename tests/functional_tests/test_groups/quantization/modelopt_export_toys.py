@@ -23,6 +23,8 @@ from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import (
+    DeepseekV3Config,
+    DeepseekV3ForCausalLM,
     DeepseekV4Config,
     DeepseekV4ForCausalLM,
     Glm5NextConfig,
@@ -131,6 +133,31 @@ def _save_nemotron_h(path: Path) -> None:
         }
     )
     _save_model(NemotronHForCausalLM(config), path)
+
+
+def _save_deepseek_v3(path: Path) -> None:
+    """MLA with q-LoRA, a dense layer, then routed and shared experts."""
+    config = DeepseekV3Config(
+        **{
+            **TOY_CONFIG,
+            "num_key_value_heads": 4,
+            "q_lora_rank": 64,
+            "kv_lora_rank": 64,
+            "qk_nope_head_dim": 32,
+            "qk_rope_head_dim": 16,
+            "v_head_dim": 32,
+            "first_k_dense_replace": 1,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "n_group": 1,
+            "topk_group": 1,
+            "moe_intermediate_size": 64,
+            "n_shared_experts": 1,
+            "rope_scaling": None,
+            "num_nextn_predict_layers": 0,
+        }
+    )
+    _save_model(DeepseekV3ForCausalLM(config), path)
 
 
 def _save_glm5_next(path: Path) -> None:
@@ -396,6 +423,7 @@ TOY_MODELS = {
     "qwen3": _save_qwen3,
     "qwen3_5_vl_moe": _save_qwen3_5_vl_moe,
     "nemotron_h": _save_nemotron_h,
+    "deepseek_v3": _save_deepseek_v3,
     "glm5_next": _save_glm5_next,
     "deepseek_v4": _save_deepseek_v4,
     "kimi_k3": _save_kimi_k3,

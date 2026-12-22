@@ -54,6 +54,9 @@ class DeepSeekV3Bridge(MegatronModelBridge):
     ``quantization_config.weight_block_size``.
     """
 
+    # vLLM's DeepSeek-V2/V3 MLA loads K/V-cache scales only under k_proj / v_proj names.
+    KV_SCALES_ON_KV_PROJECTIONS = True
+
     @staticmethod
     def generate_pipeline_layout(num_layers: int, pp: int, mtp_layers: int = 1) -> list[list[str]]:
         """Generate a pipeline-parallel layout for DeepSeek V3 conversion.
