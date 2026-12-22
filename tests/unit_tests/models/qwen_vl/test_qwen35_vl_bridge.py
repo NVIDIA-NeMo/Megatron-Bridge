@@ -22,9 +22,14 @@ import torch
 
 from megatron.bridge.models.common.heads import LinearForLastLayer
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import ModelConfigNotSupportedError, WeightConversionTask
+from megatron.bridge.models.conversion.model_bridge import (
+    MegatronModelBridge,
+    ModelConfigNotSupportedError,
+    WeightConversionTask,
+)
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.hf_pretrained.token_classification import PreTrainedTokenClassification
+from megatron.bridge.models.qwen.modeling_qwen35.model_config import Qwen35HybridModelConfig
 from megatron.bridge.models.qwen_vl.modeling_qwen35.hybrid_model import (
     Qwen35HybridForTokenClassification,
     qwen35_vl_hybrid_stack_spec,
@@ -1070,3 +1075,94 @@ def test_vl_mapping_splits_only_language_blocks():
     for template in vision.mappings:
         name = template.megatron_param.replace("*", "0")
         assert registry.megatron_to_hf_lookup(name).hf_param == vision.megatron_to_hf_lookup(name).hf_param
+
+
+class _FakeStateSource:
+    """Minimal stand-in for SafeTensorsStateSource: key listing + per-key tensor access."""
+
+    def __init__(self, tensors: dict):
+        self._tensors = tensors
+
+    def get_all_keys(self):
+        return list(self._tensors)
+
+    def __getitem__(self, key):
+        return self._tensors[key]
+
+
+@pytest.mark.skipif(not _TRANSFORMERS_HAS_QWEN3_5_MOE, reason="transformers does not have qwen3_5_moe support")
+class TestQwen35VLMoEBridgeTextMode:
+    """``QWEN35_CONVERSION_MODE=text`` converts a VL checkpoint language-model-only."""
+
+    @pytest.fixture
+    def bridge(self):
+        return Qwen35VLMoEBridge()
+
+    def test_text_mode_builds_the_language_model_config_without_vision(self, bridge, monkeypatch):
+        monkeypatch.setenv("QWEN35_CONVERSION_MODE", "text")
+
+        model_config = bridge.hf_config_to_model_config(_qwen35_vl_config(moe=True))
+
+        assert type(model_config) is Qwen35HybridModelConfig
+        assert model_config.num_moe_experts == 4
+        assert model_config.experimental_attention_variant == "gdn"
+        assert model_config.mtp_num_layers == 1
+        assert model_config.position_embedding_type == "rope"
+
+    def test_text_mode_maps_the_vl_language_model_onto_a_text_model(self, bridge, monkeypatch):
+        from transformers import Qwen3_5MoeConfig
+
+        monkeypatch.setenv("QWEN35_CONVERSION_MODE", "text")
+        bridge.hf_config = Qwen3_5MoeConfig(text_config={"num_hidden_layers": 4})
+
+        registry = bridge.mapping_registry()
+        megatron_names = [str(m.megatron_param) for m in registry.mappings]
+
+        assert not any(n.startswith(("language_model.", "vision_model.")) for n in megatron_names)
+        router = registry.megatron_to_hf_lookup("decoder.layers.7.mlp.router.weight")
+        assert router.hf_param == "model.language_model.layers.3.mlp.gate.weight"
+        embed = registry.megatron_to_hf_lookup("embedding.word_embeddings.weight")
+        assert embed.hf_param == "model.language_model.embed_tokens.weight"
+
+    def test_conversion_mode_rejects_invalid_env(self, bridge, monkeypatch):
+        monkeypatch.setenv("QWEN35_CONVERSION_MODE", "bad-mode")
+
+        with pytest.raises(ValueError, match="Invalid QWEN35_CONVERSION_MODE"):
+            bridge._conversion_mode()
+
+    def test_text_mode_export_passes_the_frozen_vision_tower_through(self, bridge, monkeypatch):
+        """Text mode yields the source's ``model.visual.*`` verbatim after the converted weights."""
+        monkeypatch.setenv("QWEN35_CONVERSION_MODE", "text")
+
+        converted = ("model.language_model.layers.0.self_attn.o_proj.weight", torch.ones(2, 2))
+        monkeypatch.setattr(
+            MegatronModelBridge, "_stream_weight_events_megatron_to_hf", lambda self, *a, **kw: iter([converted])
+        )
+
+        visual = torch.full((2, 2), 7.0)
+        source = _FakeStateSource(
+            {
+                converted[0]: torch.zeros(2, 2),
+                "model.visual.blocks.0.attn.qkv.weight": visual,
+                # A missing LANGUAGE tensor must NOT be papered over with stale source weights.
+                "model.language_model.layers.1.self_attn.o_proj.weight": torch.zeros(2, 2),
+            }
+        )
+        hf_pretrained = SimpleNamespace(state=SimpleNamespace(source=source))
+
+        streamed = list(bridge.stream_weights_megatron_to_hf([Mock()], hf_pretrained))
+
+        assert streamed[0] == converted
+        assert [name for name, _ in streamed[1:]] == ["model.visual.blocks.0.attn.qkv.weight"]
+        torch.testing.assert_close(streamed[1][1], visual)
+
+    def test_vl_mode_export_streams_only_converted_weights(self, bridge, monkeypatch):
+        monkeypatch.delenv("QWEN35_CONVERSION_MODE", raising=False)
+
+        monkeypatch.setattr(
+            MegatronModelBridge, "_stream_weight_events_megatron_to_hf", lambda self, *a, **kw: iter([])
+        )
+        source = _FakeStateSource({"model.visual.blocks.0.attn.qkv.weight": torch.ones(1)})
+        hf_pretrained = SimpleNamespace(state=SimpleNamespace(source=source))
+
+        assert list(bridge.stream_weights_megatron_to_hf([Mock()], hf_pretrained)) == []
