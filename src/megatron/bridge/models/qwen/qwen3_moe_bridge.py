@@ -45,6 +45,7 @@ class Qwen3MoEBridge(MegatronModelBridge):
 
     MODEL_CONFIG_CLASS = BridgeGPTModelConfig
     USE_MODEL_CONFIG_FOR_CONVERSION = True
+    SUPPORTED_HF_ROPE_TYPES = ("default", "linear", "yarn")
 
     @classmethod
     def megatron_to_hf_config(cls, provider) -> dict:
