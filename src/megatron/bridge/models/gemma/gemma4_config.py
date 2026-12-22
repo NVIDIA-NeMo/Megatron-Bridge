@@ -59,6 +59,9 @@ def validate_gemma4_moe_orchestration(config: TransformerConfig) -> None:
 class Gemma4DenseTransformerConfig(TransformerConfig):
     """Gemma 4 dense decoder fields not represented by MCore's base config."""
 
+    # Gemma 4 dense attention always constructs Q/K norms. Core uses this
+    # flag to include their replicated weights in tensor-parallel gradient reduction.
+    qk_layernorm: bool = True
     scale_embeddings_by_hidden_size: bool = True
     global_kv_channels: int = 512
     num_global_query_groups: int = 2
