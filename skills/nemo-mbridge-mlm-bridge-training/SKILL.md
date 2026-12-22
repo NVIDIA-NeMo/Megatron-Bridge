@@ -7,10 +7,6 @@ when_to_use: Running training, comparing MLM vs Bridge loss curves, translating 
 
 # MLM vs Bridge Training
 
-For how they differ, the arg mapping tables, gotchas, and translation script, see:
-
-- @docs/megatron-lm-to-megatron-bridge.md
-
 ## First Answer Checklist
 
 For MLM-vs-Bridge correlation questions, always name these items up front:
@@ -119,9 +115,6 @@ Common recipes (use with `--recipe`):
 SFT/PEFT variants use `_sft_config` / `_peft_config` suffix.
 
 ## Megatron-Core Submodule
-
-For what the submodule is and why two versions exist, see
-@docs/megatron-lm-to-megatron-bridge.md.
 
 ### Check current version
 
