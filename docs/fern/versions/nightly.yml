@@ -16,16 +16,15 @@ navigation:
   - page: Unified Megatron-LM
     path: ./nightly/unified-megatron.mdx
     slug: unified-megatron
+  - page: Unified Megatron Migration Guide
+    path: ./nightly/unified-megatron-migration-guide.mdx
+    slug: unified-megatron-migration-guide
   - page: Parallelisms Guide
     path: ./nightly/pages/parallelisms.mdx
   - page: Performance Tuning Guide
     path: ./nightly/pages/performance-guide.mdx
   - page: Using Recipes
     path: ./nightly/pages/recipe-usage.mdx
-  - page: NeMo 2.0 to Megatron Bridge Migration Guide
-    path: ./nightly/pages/nemo2-migration-guide.mdx
-  - page: Megatron-LM to Megatron Bridge Guide
-    path: ./nightly/pages/megatron-lm-to-megatron-bridge.mdx
 - section: Bridge with 🤗 Hugging Face
   contents:
   - page: Get Started with 🤗 Hugging Face Conversion

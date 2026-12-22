@@ -63,10 +63,8 @@
 "./versions/nightly/pages/models/glm/glm5-2.mdx": 5
 "./versions/nightly/pages/models/nemotron/nemotron3-super.mdx": 6
 "./versions/nightly/pages/models/qwen/qwen2.5-vl.mdx": 6
-"./versions/nightly/pages/nemo2-migration-guide.mdx": 4
 "./versions/nightly/pages/releases/changelog.mdx": 4
 "./versions/nightly/pages/training/training-loop-settings.mdx": 4
-"./versions/nightly/pages/megatron-lm-to-megatron-bridge.mdx": 5
 "./versions/nightly/pages/models/gemma/gemma4-vl.mdx": 5
 "./versions/nightly/pages/models/gemma/index.mdx": 5
 "./versions/nightly/pages/models/nemotron/nemotron3.5-lightning.mdx": 6
