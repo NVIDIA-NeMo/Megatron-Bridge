@@ -347,10 +347,8 @@ Or with a helper script:
 ./scripts/conversion/convert.sh export --hf-model meta-llama/Llama-3.2-1B --megatron-path ./megatron_checkpoints/llama32_1b --hf-path ./hf_exports/llama32_1b
 ```
 
-Megatron-LM training checkpoints do not normally contain the Bridge
-`run_config.yaml` required by this export command. See
-[Best-effort export of an existing Megatron-LM checkpoint](megatron-lm-to-megatron-bridge.md#best-effort-export-of-an-existing-megatron-lm-checkpoint)
-for the configuration generation and validation workflow.
+This export command requires the Bridge `run_config.yaml`. Megatron-LM training
+checkpoints typically store their configuration in `common.pt` instead.
 
 ### Create Megatron models and run locally
 

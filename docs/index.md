@@ -15,11 +15,10 @@ performance-summary-archive.md
 :hidden:
 
 unified-megatron.md
+unified-megatron-migration-guide.md
 parallelisms.md
 performance-guide.md
 recipe-usage.md
-nemo2-migration-guide.md
-megatron-lm-to-megatron-bridge.md
 ```
 
 ```{toctree}
