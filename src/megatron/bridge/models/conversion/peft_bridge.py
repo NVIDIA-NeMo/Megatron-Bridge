@@ -30,6 +30,7 @@ from megatron.core.utils import get_pg_rank, unwrap_model
 from megatron.bridge.models.conversion.gtp import _gather_gtp_weight
 from megatron.bridge.models.conversion.param_mapping import (
     ColumnParallelMapping,
+    FusedGatedExpertMapping,
     MambaInProjMapping,
     ReplicatedMapping,
     RowParallelMapping,
@@ -544,10 +545,21 @@ class MegatronPeftBridge:
         linear_out_weight: torch.Tensor,
         *,
         is_expert: bool,
+        expert_tp_gathered: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Split fused FC1 LoRA linear_out into gate/up with TP-aware ordering."""
+        """Split fused FC1 LoRA linear_out into gate/up with TP-aware ordering.
 
-        tp_size = 1 if is_expert else parallel_state.get_tensor_model_parallel_world_size()
+        ``linear_out_weight`` is gathered across the tensor-parallel group of its layer (the
+        expert-TP group for routed experts), so it holds one ``[gate shard; up shard]`` block per
+        rank, as a gated linear_fc1 is sharded. A shared-outer expert adapter's per-expert B is
+        built at full width on every expert-TP rank instead, so it is already ``[gate; up]``; pass
+        ``expert_tp_gathered=False`` for it.
+        """
+
+        if is_expert:
+            tp_size = _expert_tp_size() if expert_tp_gathered else 1
+        else:
+            tp_size = parallel_state.get_tensor_model_parallel_world_size()
         if tp_size <= 1:
             return torch.chunk(linear_out_weight, 2, dim=0)
 
@@ -1227,8 +1239,9 @@ class MegatronPeftBridge:
 
                 per_base = None
                 if side_suffix == ".linear_out.weight" and adapter_task.adapter_key is None:
+                    # The per-expert B is built at full width on every expert-TP rank.
                     per_base = self._get_fused_adapter_linear_out_slices(
-                        megatron_model, base_hf_weight_names, current, is_expert=is_expert
+                        megatron_model, base_hf_weight_names, current, is_expert=is_expert, expert_tp_gathered=False
                     )
                 if per_base is None:
                     yield emit(side_hf_names[0], current)
@@ -1339,12 +1352,15 @@ class MegatronPeftBridge:
         base_hf_weight_names: List[str],
         linear_out_tensor: torch.Tensor,
         is_expert: bool = False,
+        expert_tp_gathered: bool = True,
     ) -> Optional[Dict[str, torch.Tensor]]:
         """Return per-base-name linear_out slices for fused adapters, else None.
 
         This supports fused QKV adapters (split into q/k/v) and fused FC1 adapters
         (split into gate/up along dim=0). The returned dict is keyed by the HF
         base weight name (e.g. `...q_proj.weight` or `...gate_proj.weight`).
+        ``expert_tp_gathered`` is False for a shared-outer expert adapter's B, which
+        is not split over expert TP (see :meth:`_split_fused_fc1_linear_out_weight`).
         """
 
         if self._is_fused_qkv(base_hf_weight_names):
@@ -1367,11 +1383,25 @@ class MegatronPeftBridge:
                 per_base[base_name] = gdn_linear_out_weights[projection_key]
             return per_base
 
+        if (
+            is_expert
+            and expert_tp_gathered
+            and len(base_hf_weight_names) == 1
+            and _FUSED_EXPERT_GATE_UP.search(base_hf_weight_names[0])
+            and linear_out_tensor.ndim == 2
+            and _expert_tp_size() > 1
+        ):
+            # A fused HF gate_up_proj stores gate then up; expert-TP gathering interleaves
+            # them by rank, so put B's rows back in that order.
+            gate_weight, up_weight = self._split_fused_fc1_linear_out_weight(linear_out_tensor, is_expert=True)
+            return {base_hf_weight_names[0]: torch.cat([gate_weight, up_weight], dim=0)}
+
         is_fused_fc1 = self._is_fused_fc1_gate_up(base_hf_weight_names, linear_out_tensor)
         if is_fused_fc1:
             gate_weight, up_weight = self._split_fused_fc1_linear_out_weight(
                 linear_out_tensor,
                 is_expert=is_expert,
+                expert_tp_gathered=expert_tp_gathered,
             )
             per_base = {}
             for base_name in base_hf_weight_names:
@@ -1409,6 +1439,8 @@ class MegatronPeftBridge:
         num_moe_experts = megatron_model[0].config.num_moe_experts
         is_expert = is_expert_linear(adapter_weight.global_base_prefix)
         is_grouped_expert = is_expert and ".local_experts." not in adapter_weight.global_base_prefix
+        # A shared-outer adapter shares one side across experts; its per-expert B is not split over expert TP.
+        is_shared_outer = is_grouped_expert and linear_in_weight.ndim != linear_out_weight.ndim
         expert_linear_in_gathered = None
         expert_linear_out_gathered = None
         if is_grouped_expert:
@@ -1493,6 +1525,7 @@ class MegatronPeftBridge:
                     fc1_gate_weight, fc1_up_weight = self._split_fused_fc1_linear_out_weight(
                         current_linear_out_weight,
                         is_expert=is_expert,
+                        expert_tp_gathered=not is_shared_outer,
                     )
                 if self._is_fused_fc1_gate_proj(hf_name):
                     current_linear_out_weight = fc1_gate_weight
@@ -1567,6 +1600,17 @@ class MegatronPeftBridge:
             expert_idx,
             num_moe_experts,
         )
+        if (
+            isinstance(task.mapping, FusedGatedExpertMapping)
+            and linear_in_weight.ndim == linear_out_weight.ndim
+            and _expert_tp_size() > 1
+        ):
+            # The fused base holds the expert's gate rows, then its up rows, while B gathered over
+            # expert TP holds one [gate shard; up shard] block per rank. (A shared-outer adapter,
+            # one side 2D, builds its per-expert B at full width, already in gate/up order.)
+            current_linear_out_weight = torch.cat(
+                self._split_fused_fc1_linear_out_weight(current_linear_out_weight, is_expert=True), dim=0
+            )
 
         for hf_name, base_weight in list(converted_weights_dict.items()):
             converted_weights_dict[hf_name] = self._merge_single_adapter_weight(
@@ -1678,6 +1722,15 @@ class MegatronPeftBridge:
 
 
 _HF_LORA_SUFFIXES = (".lora_A.weight", ".lora_B.weight")
+
+# HF names of a routed-expert gate+up projection stored as one tensor, gate first
+# (FusedGatedExpertMapping); GPT-OSS's alternating layout is handled by its own bridge.
+_FUSED_EXPERT_GATE_UP = re.compile(r"\.experts\.gate_up_proj(?:\.weight)?$")
+
+
+def _expert_tp_size() -> int:
+    """Size of the expert tensor-parallel group, 1 when model parallelism is not set up."""
+    return parallel_state.get_expert_tensor_parallel_world_size() or 1
 
 
 # Expert projections on which a shared-outer MoE LoRA shares lora_A (the first expert
