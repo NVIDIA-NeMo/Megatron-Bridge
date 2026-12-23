@@ -106,6 +106,26 @@ def _existing_safetensors_files(path: Path) -> set[str]:
             # Unlink the named file, never a target outside the output directory.
             if (path / filename).parent.resolve().is_relative_to(path):
                 files.add(filename)
+    manifest_file = path / "ergo_export_manifest.json"
+    if manifest_file.is_file():
+        files.add(manifest_file.name)
+        try:
+            with manifest_file.open() as f:
+                manifest = json.load(f)
+        except json.JSONDecodeError:
+            return files
+        shards = manifest.get("shards")
+        if isinstance(shards, list):
+            for entry in shards:
+                if not isinstance(entry, dict):
+                    continue
+                key = entry.get("tensor")
+                filename = entry.get("shard")
+                if not isinstance(key, str):
+                    continue
+                filename = _validate_safetensors_shard_filename(filename, tensor_key=key, index_file=manifest_file)
+                if (path / filename).parent.resolve().is_relative_to(path):
+                    files.add(filename)
     return files
 
 
@@ -224,17 +244,17 @@ class StateDict(Mapping[str, torch.Tensor]):
 
     def _match_keys(self, pattern: Union[str, Pattern]) -> List[str]:
         """Match keys against a glob pattern or regex."""
-        all_keys = self._get_all_keys()
-
         if isinstance(pattern, Pattern):
             # Regex pattern
-            return [k for k in all_keys if pattern.search(k)]
-        elif "*" in pattern or "?" in pattern or "[" in pattern:
+            return [k for k in self._get_all_keys() if pattern.search(k)]
+        if pattern in self._get_key_set():
+            # Exact match takes precedence over glob syntax (e.g. literal brackets
+            # like ``layers.1.feed_forward.up_proj[0:8]``).
+            return [pattern]
+        if "*" in pattern or "?" in pattern or "[" in pattern:
             # Glob pattern
-            return [k for k in all_keys if fnmatch.fnmatch(k, pattern)]
-        else:
-            # Exact match
-            return [pattern] if pattern in self._get_key_set() else []
+            return [k for k in self._get_all_keys() if fnmatch.fnmatch(k, pattern)]
+        return []
 
     @overload
     def __getitem__(self, key: str) -> Union[torch.Tensor, Dict[str, torch.Tensor]]: ...
@@ -306,15 +326,14 @@ class StateDict(Mapping[str, torch.Tensor]):
                 raise KeyError(f"No keys match regex pattern: {key.pattern}")
             return self._load_tensors(matched_keys)
         elif isinstance(key, str):
+            if key in self._get_key_set():
+                return self._load_tensors([key])[key]
             if "*" in key or "?" in key or "[" in key:
                 matched_keys = self._match_keys(key)
                 if not matched_keys:
                     raise KeyError(f"No keys match pattern: {key}")
                 return self._load_tensors(matched_keys)
-            else:
-                if key not in self._get_key_set():
-                    raise KeyError(f"Key not found: {key}")
-                return self._load_tensors([key])[key]
+            raise KeyError(f"Key not found: {key}")
         elif isinstance(key, list):
             all_keys_set = self._get_key_set()
             missing_keys = [k for k in key if k not in all_keys_set]
@@ -436,7 +455,7 @@ class StateSource(ABC, Mapping[str, torch.Tensor]):
         import fnmatch
 
         for key in self.get_all_keys():
-            if fnmatch.fnmatch(key, pattern):
+            if key == pattern or fnmatch.fnmatch(key, pattern):
                 return True
         return False
 
@@ -865,6 +884,8 @@ class SafeTensorsStateSource(StateSource):
 
         key_to_filename_map = self.key_to_filename_map
         if key_to_filename_map:
+            if pattern in key_to_filename_map:
+                return True
             for key in key_to_filename_map.keys():
                 if fnmatch.fnmatch(key, pattern):
                     return True
@@ -879,7 +900,7 @@ class SafeTensorsStateSource(StateSource):
             try:
                 with safe_open(safetensor_file, framework="pt", device="cpu") as f:
                     for key in f.keys():
-                        if fnmatch.fnmatch(key, pattern):
+                        if key == pattern or fnmatch.fnmatch(key, pattern):
                             return True
             except Exception:
                 # Ignore files that are not valid safetensors
@@ -1143,6 +1164,7 @@ class SafeTensorsStateSource(StateSource):
 
         # Create index file for the saved shards.
         original_index_file = self.path / "model.safetensors.index.json"
+        original_manifest_file = self.path / "ergo_export_manifest.json"
         if original_index_file.exists():
             with open(original_index_file, "r") as f:
                 original_index_data = json.load(f)
@@ -1158,6 +1180,23 @@ class SafeTensorsStateSource(StateSource):
                 with open(output_index_file, "w") as f:
                     json.dump(new_index_data, f, indent=4)
                 saved_filenames.add("model.safetensors.index.json")
+        elif original_manifest_file.exists():
+            with open(original_manifest_file, "r") as f:
+                original_manifest_data = json.load(f)
+            original_shards = original_manifest_data.get("shards")
+            if isinstance(original_shards, list):
+                new_shards = [
+                    entry
+                    for entry in original_shards
+                    if isinstance(entry, dict) and entry.get("tensor") in all_saved_keys
+                ]
+                if new_shards:
+                    new_manifest_data = dict(original_manifest_data)
+                    new_manifest_data["shards"] = new_shards
+                    output_manifest_file = output_path / "ergo_export_manifest.json"
+                    with open(output_manifest_file, "w") as f:
+                        json.dump(new_manifest_data, f, indent=2)
+                    saved_filenames.add("ergo_export_manifest.json")
 
         return saved_filenames
 
@@ -1165,7 +1204,8 @@ class SafeTensorsStateSource(StateSource):
     @lru_cache(maxsize=None)
     def _cached_get_key_to_filename_map(model_name_or_path: Union[str, Path]) -> Optional[Dict[str, str]]:
         """Static, cached method to get the key-to-filename map."""
-        index_file = Path(model_name_or_path) / "model.safetensors.index.json"
+        base_path = Path(model_name_or_path)
+        index_file = base_path / "model.safetensors.index.json"
         if index_file.exists():
             with open(index_file, "r") as f:
                 try:
@@ -1179,6 +1219,30 @@ class SafeTensorsStateSource(StateSource):
                             )
                             for key, filename in index_data["weight_map"].items()
                         }
+                except json.JSONDecodeError:
+                    return None
+        manifest_file = base_path / "ergo_export_manifest.json"
+        if manifest_file.exists():
+            with open(manifest_file, "r") as f:
+                try:
+                    manifest_data = json.load(f)
+                    shards = manifest_data.get("shards")
+                    if isinstance(shards, list):
+                        weight_map: Dict[str, str] = {}
+                        for entry in shards:
+                            if not isinstance(entry, dict):
+                                continue
+                            key = entry.get("tensor")
+                            filename = entry.get("shard")
+                            if not isinstance(key, str) or not key:
+                                continue
+                            weight_map[key] = _validate_safetensors_shard_filename(
+                                filename,
+                                tensor_key=key,
+                                index_file=manifest_file,
+                            )
+                        if weight_map:
+                            return weight_map
                 except json.JSONDecodeError:
                     return None
         return None
@@ -1462,6 +1526,7 @@ class SafeTensorsStateSource(StateSource):
 
         if rank == 0:
             original_index_file = self.path / "model.safetensors.index.json"
+            original_manifest_file = self.path / "ergo_export_manifest.json"
             if original_index_file.exists():
                 with open(original_index_file, "r") as f:
                     original_index_data = json.load(f)
@@ -1478,6 +1543,23 @@ class SafeTensorsStateSource(StateSource):
                 with open(output_index_file, "w") as f:
                     json.dump(new_index_data, f, indent=4)
                 saved_filenames_aggregated.add("model.safetensors.index.json")
+            elif original_manifest_file.exists():
+                with open(original_manifest_file, "r") as f:
+                    original_manifest_data = json.load(f)
+                original_shards = original_manifest_data.get("shards")
+                if isinstance(original_shards, list):
+                    new_shards = [
+                        entry
+                        for entry in original_shards
+                        if isinstance(entry, dict) and entry.get("tensor") in all_saved_keys_aggregated
+                    ]
+                    if new_shards:
+                        new_manifest_data = dict(original_manifest_data)
+                        new_manifest_data["shards"] = new_shards
+                        output_manifest_file = output_path / "ergo_export_manifest.json"
+                        with open(output_manifest_file, "w") as f:
+                            json.dump(new_manifest_data, f, indent=2)
+                        saved_filenames_aggregated.add("ergo_export_manifest.json")
 
         if is_distributed:
             torch.distributed.barrier()
