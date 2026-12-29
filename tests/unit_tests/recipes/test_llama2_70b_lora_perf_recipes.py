@@ -71,6 +71,7 @@ class _MlperfLlama2_70bLoraExpected:
     fp8_param_gather: bool
     seed: int
     cpu_offloading_num_layers: int | None = None
+    start_eval_at_iter: int | None = None
 
 
 _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _MlperfLlama2_70bLoraExpected], ...] = (
@@ -159,6 +160,7 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             cpu_offloading=False,
             fp8_param_gather=True,
             seed=10710,
+            start_eval_at_iter=192,
         ),
     ),
     (
@@ -176,6 +178,7 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             cpu_offloading=False,
             fp8_param_gather=True,
             seed=27208,
+            start_eval_at_iter=192,
         ),
     ),
     (
@@ -193,6 +196,7 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             cpu_offloading=False,
             fp8_param_gather=True,
             seed=14954,
+            start_eval_at_iter=172,
         ),
     ),
     (
@@ -210,6 +214,7 @@ _MLPERF_LLAMA2_70B_LORA_RECIPES: tuple[tuple[Callable[[], ConfigContainer], _Mlp
             cpu_offloading=False,
             fp8_param_gather=True,
             seed=8353,
+            start_eval_at_iter=66,
         ),
     ),
 )
@@ -258,6 +263,11 @@ def test_llama2_70b_lora_perf_recipes_apply_common_defaults(
     assert cfg.peft.dim == 16
     assert cfg.peft.alpha == 32
     assert cfg.peft.target_modules == ["linear_qkv", "linear_proj"]
+    assert cfg.model.calculate_per_token_loss is True
+    assert cfg.ddp.average_in_collective is False
+    assert cfg.train.skip_sync_grad_norm_across_mp is True
+    assert cfg.logger.log_timers_to_tensorboard is False
+    assert cfg.logger.tensorboard_log_interval == 1
 
     gpu_count = _gpu_count_from_recipe_name(recipe_factory.__name__)
     assert data_parallel_size(num_gpus=gpu_count, topology=topology_from_config(cfg.model)) >= 1
@@ -274,8 +284,6 @@ def test_llama2_70b_lora_mlperf_recipes_pin_layout(
 ) -> None:
     """GB200/GB300 70B LoRA recipes keep the restored MLPerf parallelism and offload settings."""
     cfg = recipe_factory()
-    is_nvfp4 = "nvfp4" in recipe_factory.__name__
-
     assert cfg.model.context_parallel_size == expected.context_parallel_size
     assert cfg.train.global_batch_size == expected.global_batch_size
     assert cfg.train.micro_batch_size == expected.micro_batch_size
@@ -288,14 +296,12 @@ def test_llama2_70b_lora_mlperf_recipes_pin_layout(
     assert cfg.model.cpu_offloading is expected.cpu_offloading
     if expected.cpu_offloading_num_layers is not None:
         assert cfg.model.cpu_offloading_num_layers == expected.cpu_offloading_num_layers
+    if expected.start_eval_at_iter is not None:
+        assert cfg.validation.start_eval_at_iter == expected.start_eval_at_iter
     assert cfg.mixed_precision.fp8_param_gather is expected.fp8_param_gather
     assert cfg.rng.seed == expected.seed
     assert cfg.env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] == 1
     assert cfg.env_vars["NCCL_NVLS_ENABLE"] == 1
 
-    if is_nvfp4:
-        assert cfg.mixed_precision.fp4_recipe == "nvfp4"
-        assert cfg.mixed_precision.fp8_param is False
-    else:
-        assert cfg.mixed_precision.fp8_recipe == "delayed"
-        assert cfg.mixed_precision.fp8_param is True
+    assert cfg.mixed_precision.fp8_recipe == "delayed"
+    assert cfg.mixed_precision.fp8_param is True

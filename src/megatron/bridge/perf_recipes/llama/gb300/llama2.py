@@ -39,7 +39,7 @@ def llama2_70b_peft_4gpu_gb300_fp8ds_config() -> ConfigContainer:
     cfg.validation.eval_global_batch_size = 4
     cfg.validation.eval_interval = 48
     cfg.validation.eval_iters = 44
-    cfg.validation.start_at_eval_iter = 192
+    cfg.validation.start_eval_at_iter = 192
     cfg.scheduler.lr_decay_iters = 800
     cfg.scheduler.lr_decay_steps = 6400
     cfg.scheduler.wd_incr_steps = 6400
@@ -82,7 +82,7 @@ def llama2_70b_peft_8gpu_gb300_fp8ds_config() -> ConfigContainer:
     cfg.validation.eval_global_batch_size = 8
     cfg.validation.eval_interval = 48
     cfg.validation.eval_iters = 22
-    cfg.validation.start_at_eval_iter = 192
+    cfg.validation.start_eval_at_iter = 192
     cfg.scheduler.lr_decay_iters = 800
     cfg.scheduler.lr_decay_steps = 6400
     cfg.scheduler.wd_incr_steps = 6400
@@ -124,7 +124,7 @@ def llama2_70b_peft_72gpu_gb300_fp8ds_config() -> ConfigContainer:
     cfg.validation.eval_global_batch_size = 36
     cfg.validation.eval_interval = 43
     cfg.validation.eval_iters = 5
-    cfg.validation.start_at_eval_iter = 172
+    cfg.validation.start_eval_at_iter = 172
     cfg.scheduler.lr_decay_iters = 800
     cfg.scheduler.lr_decay_steps = 7200
     cfg.scheduler.wd_incr_steps = 7200
@@ -167,7 +167,7 @@ def llama2_70b_peft_512gpu_gb300_fp8ds_config() -> ConfigContainer:
     cfg.validation.eval_global_batch_size = 64
     cfg.validation.eval_interval = 6
     cfg.validation.eval_iters = 3
-    cfg.validation.start_at_eval_iter = 66
+    cfg.validation.start_eval_at_iter = 66
     cfg.scheduler.lr_decay_iters = 600
     cfg.scheduler.lr_decay_steps = 38400
     cfg.scheduler.wd_incr_steps = 38400

@@ -131,6 +131,8 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.model.use_te_rng_tracker = True
     cfg.rng.te_rng_tracker = True
     cfg.model.cp_comm_type = "a2a"
+    cfg.model.calculate_per_token_loss = True
+    cfg.ddp.average_in_collective = False
     cfg.model.cpu_offloading = False
     cfg.model.cuda_graph_modules = []
     cfg.model.cuda_graph_warmup_steps = 1
@@ -152,6 +154,8 @@ def _llama2_benchmark_common(cfg: ConfigContainer) -> None:
     cfg.train.manual_gc_eval = False
     cfg.train.manual_gc_interval = 10000
     cfg.train.skip_sync_grad_norm_across_mp = True
+    cfg.logger.log_timers_to_tensorboard = False
+    cfg.logger.tensorboard_log_interval = 1
     cfg.train.check_optimizer_step_success = False
     cfg.train.decrease_batch_size_if_needed = False
     cfg.train.empty_unused_memory_level = 0
@@ -251,6 +255,7 @@ def _llama31_8b_common(cfg: ConfigContainer) -> None:
     cfg.train.manual_gc_eval = False
     cfg.train.manual_gc_interval = 500
     cfg.train.skip_sync_grad_norm_across_mp = True
+    cfg.checkpoint.save_interval = 0
     cfg.scheduler.end_weight_decay = 0.1
     cfg.scheduler.lr_decay_style = "cosine"
     cfg.scheduler.lr_warmup_init = 0.0

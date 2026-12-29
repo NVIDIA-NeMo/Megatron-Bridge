@@ -80,7 +80,7 @@ def _apply_gpt_oss_20b_common_configs(cfg: ConfigContainer) -> None:
     """Apply legacy GPT-OSS 20B perf defaults."""
     cfg.mixed_precision.grad_reduce_in_fp32 = False
     cfg.ddp.grad_reduce_in_fp32 = False
-    cfg.model.apply_rope_fusion = False
+    cfg.model.apply_rope_fusion = True
     cfg.model.attention_backend = "auto"
     cfg.model.calculate_per_token_loss = False
     cfg.model.cpu_offloading_num_layers = 95
@@ -106,7 +106,10 @@ def _apply_gpt_oss_20b_common_configs(cfg: ConfigContainer) -> None:
     cfg.model.tp_only_amax_red = True
     cfg.model.vocab_size = 128256
     cfg.train.check_optimizer_step_success = False
-    cfg.train.skip_sync_grad_norm_across_mp = False
+    cfg.train.skip_sync_grad_norm_across_mp = True
+    cfg.logger.log_timers_to_tensorboard = False
+    cfg.logger.tensorboard_log_interval = 1
+    cfg.checkpoint.save_interval = 0
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.checkpoint.fully_parallel_load = True
     cfg.checkpoint.load_optim = False
